@@ -10,6 +10,8 @@
 #include <iterator>
 #include <sstream>
 
+#include "path.hpp"
+
 namespace qilin::platform {
 namespace {
 
@@ -304,20 +306,24 @@ Settings load_settings(const std::filesystem::path& folder) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         Settings s = default_settings();
-        if (!save_settings(folder, s)) std::printf("qilin_run: can't write the settings to %s\n", path.string().c_str());
+        if (!save_settings(folder, s)) std::printf("qilin_run: can't write the settings to %s\n", qilin::utf8_path(path).c_str());
         return s;
     }
     const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     std::vector<std::string> warnings;
     Settings s = parse_settings(text, warnings);
-    for (const std::string& w : warnings) std::printf("qilin_run: %s, %s\n", path.string().c_str(), w.c_str());
+    for (const std::string& w : warnings) std::printf("qilin_run: %s, %s\n", qilin::utf8_path(path).c_str(), w.c_str());
     return s;
 }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
-    const std::filesystem::path path = settings_file(folder), temp = path.string() + ".new";
+    // The temporary name as a path, never through path.string(): on Windows
+    // that is the code page, which loses a user name outside it.
+    const std::filesystem::path path = settings_file(folder);
+    std::filesystem::path temp = path;
+    temp += ".new";
     {
         std::ofstream f(temp, std::ios::binary | std::ios::trunc);
         if (!(f << settings_text(s))) return false;
