@@ -20,6 +20,7 @@
 
 #include "clock.hpp"
 #include "crypto.hpp"
+#include "path.hpp"
 #include "strf.hpp"
 #include "host.hpp"
 
@@ -397,7 +398,7 @@ int main() {
         guest.ram = std::make_unique<uint8_t[]>(16 * 1024 * 1024);
         guest.c.mem = guest.ram.get(); guest.c.mem_size = 16 * 1024 * 1024;
         host::vm().init(guest.ram.get(), 0x10000, 0x80000);
-        host::register_dsound(wav_path.string(), nullptr);
+        host::register_dsound(qilin::utf8_path(wav_path), nullptr);
         const auto* create = host::xdk_symbol("DirectSoundCreate");
         CHECK(create != nullptr);
         if (create) {

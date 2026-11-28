@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "audio.hpp"
+#include "path.hpp"
 
 namespace qilin::audio {
 
@@ -686,7 +687,7 @@ void le32(std::FILE* f, uint32_t v) {
 }  // namespace
 
 WavWriter::WavWriter(const std::string& path) {
-    file_ = std::fopen(path.c_str(), "wb");
+    file_ = qilin::open_file(qilin::native_path(path), "wb");  // a UTF-8 name
     if (file_) finish();
 }
 

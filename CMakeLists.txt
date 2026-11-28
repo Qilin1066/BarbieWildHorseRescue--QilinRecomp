@@ -187,7 +187,7 @@ set_tests_properties(qilin_gfx_tests PROPERTIES SKIP_RETURN_CODE 77)
 
 # ---- Audio engine: voices and the software mixer ----
 add_library(qilin_audio STATIC recomp/runtime/audio/voice.cpp recomp/runtime/audio/reverb.cpp)
-target_include_directories(qilin_audio PUBLIC recomp/runtime/audio)
+target_include_directories(qilin_audio PUBLIC recomp/runtime/audio PRIVATE recomp/runtime)
 target_link_libraries(qilin_audio PRIVATE qilin_warnings)
 add_executable(qilin_audio_tests recomp/runtime/audio/audio_tests.cpp)
 target_link_libraries(qilin_audio_tests PRIVATE qilin_audio qilin_warnings)
@@ -234,7 +234,7 @@ endif()
 find_package(Threads REQUIRED)
 add_library(qilin_platform STATIC recomp/runtime/platform/window.cpp recomp/runtime/platform/input.cpp recomp/runtime/platform/settings.cpp
     recomp/runtime/platform/audio_out.cpp)
-target_include_directories(qilin_platform PUBLIC recomp/runtime/platform)
+target_include_directories(qilin_platform PUBLIC recomp/runtime/platform PRIVATE recomp/runtime)
 target_link_libraries(qilin_platform PUBLIC SDL3::SDL3 PRIVATE qilin_warnings)
 
 # ---- The settings menu: Dear ImGui (MIT, vendored as ApbArcade--QilinRecomp has it) over the window ----
@@ -251,16 +251,18 @@ else()
     target_compile_options(qilin_imgui PRIVATE -w)
 endif()
 add_library(qilin_ui STATIC recomp/runtime/ui/menu.cpp)
-target_include_directories(qilin_ui PUBLIC recomp/runtime/ui)
+target_include_directories(qilin_ui PUBLIC recomp/runtime/ui PRIVATE recomp/runtime)
 target_link_libraries(qilin_ui PUBLIC qilin_gfx qilin_platform qilin_imgui PRIVATE qilin_warnings)
 target_compile_definitions(qilin_ui PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 # The menu on a test card, without the game: for trying the menu and the picture settings.
 add_executable(qilin_menu_preview recomp/runtime/ui/menu_preview.cpp)
+target_include_directories(qilin_menu_preview PRIVATE recomp/runtime)
 target_link_libraries(qilin_menu_preview PRIVATE qilin_ui qilin_warnings)
 # Run for a few frames with the menu open, where there is a display and Vulkan (else skipped).
 add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 30 --open-menu)
 set_tests_properties(qilin_menu_preview PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 add_executable(qilin_settings_tests recomp/runtime/platform/settings_tests.cpp)
+target_include_directories(qilin_settings_tests PRIVATE recomp/runtime)
 target_link_libraries(qilin_settings_tests PRIVATE qilin_platform qilin_warnings)
 add_test(NAME qilin_settings_tests COMMAND qilin_settings_tests)
 

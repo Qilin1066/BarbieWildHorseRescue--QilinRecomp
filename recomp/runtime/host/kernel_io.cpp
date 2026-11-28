@@ -31,6 +31,7 @@
 
 #include "host.hpp"
 #include "file_io.hpp"
+#include "path.hpp"
 #include "sched.hpp"
 #include "strf.hpp"
 
@@ -241,7 +242,7 @@ std::optional<Resolved> resolve_attributes(const rt::Context& c, uint32_t oa, ui
         return v && *v && *v != '0';
     }();
     if (trace) std::fprintf(stderr, " [%s%s -> %s]", base.empty() ? "" : (base + " + ").c_str(), object.c_str(),
-                            r ? (r->host.empty() ? r->object.c_str() : r->host.string().c_str()) : "unresolved");
+                            r ? (r->host.empty() ? r->object.c_str() : qilin::utf8_path(r->host).c_str()) : "unresolved");
     return r;
 }
 
