@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "gfx.hpp"
+#include "path.hpp"
 
 namespace qilin::gfx {
 namespace {
@@ -77,7 +78,7 @@ bool write_png(const std::string& path, const Image& image) {
     chunk(out, "IHDR", ihdr);
     chunk(out, "IDAT", z);
     chunk(out, "IEND", {});
-    std::FILE* f = std::fopen(path.c_str(), "wb");
+    std::FILE* f = qilin::open_file(qilin::native_path(path), "wb");  // a UTF-8 name
     if (!f) return false;
     const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
     return std::fclose(f) == 0 && ok;

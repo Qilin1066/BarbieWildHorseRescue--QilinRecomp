@@ -2,14 +2,48 @@
 // there, and a line that can't be read is named and left at its default.
 // No window, no game files.
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "path.hpp"
 #include "settings.hpp"
 
 using namespace qilin::platform;
 
 namespace {
+
+// The variable default_data_folder() starts from on this platform, set to
+// a folder for the test and put back afterwards.
+#if defined(_WIN32)
+const wchar_t* const kDataVar = L"LOCALAPPDATA";
+#elif defined(__APPLE__)
+const char* const kDataVar = "HOME";  // + Library/Application Support
+#else
+const char* const kDataVar = "XDG_DATA_HOME";
+#endif
+struct DataVar {
+    std::optional<std::filesystem::path::string_type> old;
+    DataVar() {
+#if defined(_WIN32)
+        if (const wchar_t* v = _wgetenv(kDataVar)) old = v;
+#else
+        if (const char* v = std::getenv(kDataVar)) old = v;
+#endif
+    }
+    static void set(const std::filesystem::path::value_type* v) {
+#if defined(_WIN32)
+        _wputenv_s(kDataVar, v ? v : L"");
+#else
+        if (v) setenv(kDataVar, v, 1);
+        else unsetenv(kDataVar);
+#endif
+    }
+    ~DataVar() { set(old ? old->c_str() : nullptr); }
+};
 
 int failures = 0;
 #define CHECK(cond)                                                              \
@@ -109,6 +143,42 @@ int main() {
     }
     // The keys the program keeps for itself can't be given to the game.
     CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F11") && !key_reserved("Space"));
+
+    // A data folder outside the code page (on Windows, a Japanese or accented
+    // user name in LOCALAPPDATA): the folder is the one named, the settings
+    // are saved there and read back, and a log written there reads back.
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / fs::path(u8"qilin-テスト-éè");
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        {
+            const DataVar keep;
+            DataVar::set(base.c_str());
+            const fs::path folder = default_data_folder();
+            CHECK(qilin::utf8_path(folder).starts_with(qilin::utf8_path(base)));
+            CHECK(folder.filename() == "wildhorserescue");
+            Settings s = default_settings();
+            s.volume = 5;
+            s.sharpness = 35;
+            CHECK(save_settings(folder, s));
+            CHECK(fs::is_regular_file(settings_file(folder), ec));
+            CHECK(!fs::exists(fs::path(settings_file(folder)).concat(".new"), ec));
+            const Settings b = load_settings(folder);
+            CHECK(b.volume == 5 && b.sharpness == 35);
+            if (std::FILE* f = qilin::open_file(folder / "run.log", "wb")) {
+                CHECK(std::fputs("a log line\n", f) >= 0);
+                std::fclose(f);
+            } else {
+                CHECK(!"the log opens");
+            }
+            std::string line;
+            std::getline(std::ifstream(folder / "run.log", std::ios::binary), line);
+            CHECK(line == "a log line");
+        }
+        CHECK(fs::exists(base, ec));
+        fs::remove_all(base, ec);
+    }
 
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

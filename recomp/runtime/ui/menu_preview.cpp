@@ -23,6 +23,7 @@
 #include "gfx.hpp"
 #include "input.hpp"
 #include "menu.hpp"
+#include "path.hpp"
 #include "settings.hpp"
 #include "window.hpp"
 
@@ -90,7 +91,7 @@ int main(int argc, char** argv) {
         }
     }
     static platform::Settings settings = platform::load_settings(folder);
-    std::printf("qilin_menu_preview: settings in %s\n", platform::settings_file(folder).string().c_str());
+    std::printf("qilin_menu_preview: settings in %s\n", qilin::utf8_path(platform::settings_file(folder)).c_str());
 
     const float aspect = platform::aspect_ratio(settings, platform::Window::main_screen_aspect());
     std::string why;
