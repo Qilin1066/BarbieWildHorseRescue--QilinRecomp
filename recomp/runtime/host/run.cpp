@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
                      "                   every time, however fast the host (for --press scripts; no sound device)\n"
                      "  --gpu N          the Vulkan device to draw with, by index (default: the best)\n"
                      "  --any-build      run an executable that is not the supported build\n",
-                     host::kRetailRamMb, platform::default_data_folder().string().c_str());
+                     host::kRetailRamMb, qilin::utf8_path(platform::default_data_folder()).c_str());
         return 2;
     }
     // The executable, and that it is the one the lifted code was made from.

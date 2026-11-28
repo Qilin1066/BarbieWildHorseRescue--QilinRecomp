@@ -2429,7 +2429,7 @@ void VulkanRenderer::write_library_entry(std::ostream& out, const PipelineKey& k
 
 void VulkanRenderer::start_library() {
     if (config_.pipeline_cache.empty()) return;
-    library_.path = std::filesystem::path(config_.pipeline_cache).replace_filename("pipeline_library.bin");
+    library_.path = qilin::native_path(config_.pipeline_cache).replace_filename("pipeline_library.bin");  // a UTF-8 name
     const uint32_t layout[2] = {34, uint32_t(sizeof(nv2a::CombinerSetup))};
     std::string data;
     if (std::ifstream in(library_.path, std::ios::binary); in) data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
