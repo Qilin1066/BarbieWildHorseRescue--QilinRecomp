@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-11-29
+
+### Added
+
+- The launcher supports controller navigation. Use the D-pad or left stick to move and A/Cross to select Play, build options, or updates.
+
 ### Fixed
 - **Saving the settings on Windows with a user name outside the code page** (Japanese or Cyrillic on an English Windows, many accented names elsewhere): the settings file's temporary name went through `path.string()`, which can't hold such a name, so saving them stopped the program (at the first start too, which writes the defaults); it is now formed as a path. The pipeline library beside the pipeline cache is found from its UTF-8 name (it was read in the code page, a mangled folder), `--dump-frames` and `--dump-audio` open their files by their UTF-16 names (`qilin::open_file`, `path.hpp`), and messages and the menu name the settings file in UTF-8. `qilin_settings_tests` saves and reads back the settings and a log in a data folder named in Japanese and accented letters, through `LOCALAPPDATA` (`XDG_DATA_HOME` on Linux, `HOME` on macOS). Linux and macOS behave as before.
 
