@@ -24,7 +24,7 @@ A static recompilation of **Barbie Horse Adventures: Wild Horse Rescue** (Blitz 
 | DirectSound | 🔨 native over the mixer, with 3D positioning |
 | Direct3D | 🔨 native over the renderer, with fixed-function lighting ([`docs/graphics.md`](docs/graphics.md)) |
 | XMV movie player | ✅ lifted whole, through the video overlay |
-| Enhancements | ✅ widescreen (Hor+, up to 4:1), HUD placement, 1× to 4× resolution, anisotropic filtering, frame rate, five text languages |
+| Enhancements | ✅ widescreen (Hor+, up to 4:1), HUD placement, 1× to 4× resolution, anisotropic filtering, frame rate, five text languages; texture packs and dumps (`textures/` in the data folder, [`docs/graphics.md`](docs/graphics.md)) |
 | Downloads for Windows, Linux (x86-64, ARM64) and macOS, with the shared launcher | ✅ built and checked by CI on every push; not yet run by a player |
 | iPad and iPhone (iOS 16 or later), built and installed from a Mac by the macOS app's "Play on iPad" | 🔨 the runtime is ported and CI runs its self test in an iPad Simulator; never run on a real iPad ([`docs/platforms.md`](docs/platforms.md)) |
 
