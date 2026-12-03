@@ -40,6 +40,9 @@ Two debugging aids for scripted runs, set in the environment and never in normal
 
 This is how every trail was reached (v0.14.0) without playing the stables' tutorial: the game keeps which trails are unlocked in an array of words at `0x266000`, indexed by level (2 is Forest Trail 1 … 10 is Shoreline Trail 3; the check is at `0xCF27D`), and the stables' level triggers, read from the stables' script, as records 0x60 bytes apart from `0x18D18C0` (Forest Trail 1's; position, then the radius squared at +0x14 and the radius at +0x18). Unlocking a trail and widening its trigger at frame 5600 of the yard script brings up "Do you want to explore …?" in the yard; A loads the trail. the project notes has the presses.
 
+## Read-only data
+The XBE's preloaded sections that are neither writable nor code (`.rdata`, after the kernel thunks at its start are filled, and `DOLBY`) are mapped read-only at address 0 once loaded (`host::protect_guest_pages`, whole host pages only, so on a host with 16 KB pages a page shared with a writable neighbour stays writable). They are exactly what `qilin lift` reads x87 constants from at lift time and folds into the code (`lifter.cpp`, `read_only`), so a write there would leave the lifted code out of step with memory. The console has no such protection: if the game ever writes there, the run stops at the write with `qilin: stopped: the game wrote to read-only data at <address>`. The kernel's windows onto RAM (`0x80000000`, `0xF0000000`) stay writable: only D3D's and DirectSound's data are reached through them. From The Simpsons: Road Rage.
+
 ## End-to-end tests without the game
 `recomp/tests/make_test_xbe.cpp` writes small hand-assembled Xbox programs as XBE files. CMake lifts each with `qilin lift`, builds it with `run.cpp` and the runtime exactly as the game is built (`qilin_add_program`), and CTest runs it:
 
