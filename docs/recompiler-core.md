@@ -69,5 +69,26 @@ A second run, float-heavy heaps included (`--variants 4 --trials 16 --seed 2`): 
 
 Unchecked: an ARM64 host, a UBSan build (`--sanitize`), and mutation checks on this build (the sister's showed planted lifter bugs are caught).
 
+## The lifted code's shape (from The Simpsons: Road Rage)
+The lifter is The Simpsons: Road Rage's (its rounds 3 to 10; that project's `docs/recompiler-core.md` has the design and its own measurements), brought over commit by commit:
+- **Registers in locals across calls.** The x87 stack is a set of locals wherever its depth is known at lift time (`plan_x87`); every register (general, xmm, x87 control and status, the stack's) is stored at a call or exit only if written since the last one and loaded after it only if read next (`sync_x87`); and a direct callee that provably can't touch a register leaves it in the caller's locals (`Lifter::Refs`, `Lifter::close`: `qilin lift` lifts twice, the first pass recording what each function's code reaches).
+- **Fused conditions**: `jbe`, `jl`, `jg` and the like whose flags come from `cmp`, `sub`, `test` or a logic operation on every path read a bool computed from the operands (`plan_fusion`).
+- **Small leaves inline** (`Lifter::inlinable`, `lift_inline`, `--inline n`): `il_XXXXXXXX` copies in each file that calls them.
+- **x87 tags relative to TOP**, TOP and the tags stored only when changed; **esp computed after a call** whose stack effect is proven (`stack_pops`, `stack_effects`).
+- **x87 constants** at fixed addresses in read-only sections read at lift time (`read_only`; `qilin_run` maps those sections read-only, `docs/runtime.md`); **x87 fast paths** that skip tests on operands proven narrow (`fnar_`, `rt::x87_binop`); **a register plus a displacement** (1 to 0x7FFF) added in 64 bits, guest RAM's first 64 KB mapped again at 4 GB so that a sum the x86 wraps lands on the same bytes.
+
+Measured here, on the yard script (the project notes, virtual time, frames 5,400 to 6,300, the game thread's cycles by Simpsons' outside sampler, medians of three to six runs side by side on a shared machine; MSVC x64):
+
+| Step | Lifted code (.text) | Game thread |
+|---|---|---|
+| Before | 14.70 MB | 20.3 G cycles |
+| x87 constants, read-only data | 14.63 MB | no measurable change |
+| Registers in locals, callee summaries, fused conditions | 11.37 MB | 18.1 G |
+| Small leaves inline (380 leaves, 3,448 sites) | 11.41 MB | 17.6 G |
+| Tags relative to TOP, esp after proven calls (2,030 functions) | 10.70 MB | no measurable change |
+| x87 fast paths, displacements folded | 9.10 MB | 16.2 G |
+
+Every step's frames (every 300th to 6,300) are byte-identical to before's, and the differential test (zig's Clang 22 on Windows, `--trials 8`: 40,632 trials) has no mismatch at any step.
+
 ## Next
 All of the steps (the first analysis, `game.hpp`, the decoder cross-check, coverage to zero, every function lifting, the differential test) are done. Left: the difftest under UBSan, on an ARM64 host, and mutation checks on this build.
