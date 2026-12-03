@@ -110,13 +110,13 @@ void host_free(uint8_t* p, size_t n) { VirtualFree(p, n, MEM_DECOMMIT); }
 size_t host_page() { return 0x1000; }
 #elif defined(QILIN_IOS)
 // iPadOS and iOS: an app's sandbox has no shared-memory objects to map
-// twice (shm_open), so RAM is anonymous shared memory at 0 in the
-// reservation and the kernel's two windows are Mach remappings of it
-// (vm_remap without a copy: the same pages, as the desktops' second and
-// third mappings of one object are). Shared, not private: a private
-// mapping's remap gets its own copy of a page at the first write through it
-// (the Simulator's self test showed it). The rest is as on the desktops: one
-// reservation, the virtual memory its own pages.
+// twice (shm_open), so RAM is a Mach memory entry (a named, anonymous memory
+// object of the task's own) mapped at each of its three addresses in the
+// reservation with vm_map, as the desktops map one object three times.
+// (Not vm_remap of an anonymous mapping, which the earlier version used:
+// in the Simulator's self test a write through a remapped window wasn't seen
+// at 0, whether the mapping at 0 was private or shared.) The rest is as on
+// the desktops: one reservation, the virtual memory its own pages.
 uint8_t* map(uint32_t ram, std::string* error) {
     void* r = mmap(nullptr, kReservation, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (r == MAP_FAILED) {
@@ -126,25 +126,24 @@ uint8_t* map(uint32_t ram, std::string* error) {
         return nullptr;
     }
     auto* base = static_cast<uint8_t*>(r);
-    const std::vector<View> all = views(ram);
-    if (mmap(base, all[0].size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
-        *error = std::string("can't map guest RAM: ") + std::strerror(errno);
+    memory_object_size_t size = ram;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &size, 0, MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE, &object,
+                                                 MACH_PORT_NULL);
+    if (kr != KERN_SUCCESS || size < ram) {
+        *error = std::string("can't create guest RAM (mach_make_memory_entry_64: ") + mach_error_string(kr) + ")";
         return nullptr;
     }
-    for (size_t k = 1; k < all.size(); ++k) {
-        vm_address_t at = vm_address_t(base + all[k].at);
-        vm_prot_t cur = VM_PROT_NONE, max = VM_PROT_NONE;
-        const kern_return_t kr = vm_remap(mach_task_self(), &at, vm_size_t(all[k].size), 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                                          mach_task_self(), vm_address_t(base), FALSE, &cur, &max, VM_INHERIT_NONE);
-        if (kr != KERN_SUCCESS || at != vm_address_t(base + all[k].at)) {
-            *error = "can't map guest RAM's window at " + std::to_string(all[k].at) + " (vm_remap: " + mach_error_string(kr) + ")";
-            return nullptr;
-        }
-        if ((cur & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) {
-            *error = "guest RAM's window at " + std::to_string(all[k].at) + " isn't writable";
+    for (const View& v : views(ram)) {
+        vm_address_t at = vm_address_t(base + v.at);
+        kr = vm_map(mach_task_self(), &at, vm_size_t(v.size), 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, object, 0, FALSE,
+                    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+        if (kr != KERN_SUCCESS || at != vm_address_t(base + v.at)) {
+            *error = "can't map guest RAM at " + std::to_string(v.at) + " (vm_map: " + mach_error_string(kr) + ")";
             return nullptr;
         }
     }
+    mach_port_deallocate(mach_task_self(), object);  // the mappings keep it
     return base;
 }
 

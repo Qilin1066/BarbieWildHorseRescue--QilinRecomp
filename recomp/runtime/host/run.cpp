@@ -383,7 +383,7 @@ std::string disc_folder_in_documents() {
 
 // The self test's look at the guest's address space, which the game makes
 // first thing: 4 GB reserved, RAM at 0 and at the kernel's two windows (the
-// Mach remappings guest_ram.cpp makes on iOS), a byte written through each
+// Mach memory entry guest_ram.cpp maps on iOS), a byte written through each
 // seen through the others, in RAM's first and last pages; and a page of the
 // virtual memory above RAM committed, written and freed.
 bool self_test_memory() {
