@@ -482,9 +482,7 @@ void init_device_state(rt::Context& c) {
     host::call_guest(c, 0x16C5D0, {});
 }
 
-#if defined(QILIN_IOS)
-void ios_pause(std::chrono::milliseconds t);
-#endif
+void guest_pause(std::chrono::milliseconds t);
 
 void create_device(rt::Context& c) {
     const uint32_t pp = arg(c, 4), out = arg(c, 5);
@@ -545,7 +543,7 @@ void create_device(rt::Context& c) {
 #if defined(QILIN_IOS)
     // From here the app's going to the background waits for the game to
     // park (window.hpp), giving it the processor to get there.
-    if (platform::Window* w = d->config.window) w->set_park_pause([] { ios_pause(std::chrono::milliseconds(5)); });
+    if (platform::Window* w = d->config.window) w->set_park_pause([] { guest_pause(std::chrono::milliseconds(5)); });
 #endif
     for (int k = 0; k < 3; ++k)
         for (int i = 0; i < 256; ++i) d->gamma[k][i] = uint8_t(i);
@@ -1027,15 +1025,17 @@ void pump_window(const Device& d) {
     }
 }
 
+// A pause in a loop that holds the game still (under the settings menu, or
+// on iPadOS parked in the background). The window's events (the menu's keys,
+// the window's closing, the app's coming and going) are read by the host's
+// first thread (run.cpp's last loop), which needs the guest's processor to do
+// it; this game draws from another thread (the title's main thread, which
+// XAPI's start-up creates). So the pause is the guest's kind, which hands the
+// processor on: a host sleep here would keep it, and the events would never
+// be read again (the menu could not be closed, nor the window).
+void guest_pause(std::chrono::milliseconds t) { host::sched::sleep_until(host::clock::now() + t); }
+
 #if defined(QILIN_IOS)
-// A pause in a loop that holds the game still (parked in the background, or
-// under the settings menu). The window's events, the app's coming and going
-// among them, are read by the host's first thread (run.cpp's last loop),
-// which needs the guest's processor to do it; this game draws from another
-// thread (the title's main thread, which XAPI's start-up creates). So the
-// pause is the guest's kind, which hands the processor on: a host sleep here
-// would keep it, and the events would never be read again.
-void ios_pause(std::chrono::milliseconds t) { host::sched::sleep_until(host::clock::now() + t); }
 
 // iPadOS allows no GPU work in the background (platform::Window's
 // in_background, from SDL's "will enter background" to "did enter
@@ -1074,7 +1074,7 @@ void park_in_background(Device& d) {
     pause_audio(true);
     while (parked_now(d)) {
         pump_window(d);  // (where the drawing thread is the events' own)
-        ios_pause(std::chrono::milliseconds(20));
+        guest_pause(std::chrono::milliseconds(20));
     }
     pause_audio(false);
     d.epoch += host::clock::now() - paused;
@@ -1191,23 +1191,19 @@ void swap(rt::Context& c) {
         const auto paused = host::clock::now();
         pause_audio(true);
         while (d.menu->open()) {
-            pump_window(d);
+            pump_window(d);  // (where the drawing thread is the events' own)
 #if defined(QILIN_IOS)
             if (parked_now(d)) {
-                ios_pause(std::chrono::milliseconds(20));
+                guest_pause(std::chrono::milliseconds(20));
                 continue;
             }
-            d.menu->tick();
-            d.renderer->present_again();
-            ios_pause(std::chrono::milliseconds(15));  // the events' thread takes its turn (ios_pause)
-#else
-            d.menu->tick();
-            d.renderer->present_again();
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
 #endif
+            d.menu->tick();
+            d.renderer->present_again();
+            guest_pause(std::chrono::milliseconds(15));  // the events' thread takes its turn (guest_pause)
         }
         pause_audio(false);
-        d.epoch += host::clock::now() - paused;  // (no time passes in virtual time)
+        d.epoch += host::clock::now() - paused;  // (in virtual time, the pauses' time)
         host::tsc_skip(std::chrono::duration_cast<std::chrono::nanoseconds>(host::clock::now() - paused));  // the game's frame timer
         d.last_shown = {};
         d.menu->restart_frame_times();
