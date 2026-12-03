@@ -468,7 +468,11 @@ int main(int argc, char** argv) {
     if (platform::ios::self_test()) {
         // On a stack of the game's size, switched to as the game's start-up is (below).
         platform::ios::log_endings();
-        return platform::ios::run_on_big_stack([](void*) { return self_test_memory() ? self_test_display() : 1; }, nullptr, size_t(16) << 20);
+        platform::ios::run_on_big_stack([](void*) { return self_test_memory() ? self_test_display() : 1; }, nullptr, size_t(16) << 20);
+        // (A pass ends the program itself. Returning would leave UIKit's app running.)
+        std::fprintf(stderr, "QILIN_IOS_SELFTEST: ended by a failed check\n");
+        std::fflush(nullptr);
+        std::_Exit(1);
     }
     g_program = argc > 0 && argv[0] ? argv[0] : "qilin_run";
     g_args[0] = g_program.data(), g_args[1] = g_folder.data(), g_args[2] = nullptr;

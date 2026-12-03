@@ -110,11 +110,13 @@ void host_free(uint8_t* p, size_t n) { VirtualFree(p, n, MEM_DECOMMIT); }
 size_t host_page() { return 0x1000; }
 #elif defined(QILIN_IOS)
 // iPadOS and iOS: an app's sandbox has no shared-memory objects to map
-// twice (shm_open), so RAM is ordinary memory at 0 in the reservation and
-// the kernel's two windows are Mach remappings of it (vm_remap without a
-// copy: the same pages, as the desktops' second and third mappings of one
-// object are). The rest is as on the desktops: one reservation, the virtual
-// memory its own pages.
+// twice (shm_open), so RAM is anonymous shared memory at 0 in the
+// reservation and the kernel's two windows are Mach remappings of it
+// (vm_remap without a copy: the same pages, as the desktops' second and
+// third mappings of one object are). Shared, not private: a private
+// mapping's remap gets its own copy of a page at the first write through it
+// (the Simulator's self test showed it). The rest is as on the desktops: one
+// reservation, the virtual memory its own pages.
 uint8_t* map(uint32_t ram, std::string* error) {
     void* r = mmap(nullptr, kReservation, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (r == MAP_FAILED) {
@@ -125,7 +127,7 @@ uint8_t* map(uint32_t ram, std::string* error) {
     }
     auto* base = static_cast<uint8_t*>(r);
     const std::vector<View> all = views(ram);
-    if (mmap(base, all[0].size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+    if (mmap(base, all[0].size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
         *error = std::string("can't map guest RAM: ") + std::strerror(errno);
         return nullptr;
     }
