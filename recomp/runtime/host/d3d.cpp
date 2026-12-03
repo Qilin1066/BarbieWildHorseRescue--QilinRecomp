@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <unordered_map>
 #include <memory>
@@ -2642,7 +2643,10 @@ void lighting_program(gfx::vsh::Program& p, const Lighting& l) {
     }
 }
 
-FixedFunction fixed_function_program(rt::Context& c, const char* fn, bool points) {
+// `known(key)`: whether a program of that key is made already; then only
+// the key is returned (the program was built afresh for every draw, its
+// vector of instructions 7% of The Simpsons: Road Rage's game thread).
+FixedFunction fixed_function_program(rt::Context& c, const char* fn, bool points, const std::function<bool(uint64_t)>& known) {
     using namespace gfx::vsh;
     const uint32_t fvf = ld(c, kDeviceStorage + kDevVertexShader + 4);
     auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
@@ -2672,7 +2676,8 @@ FixedFunction fixed_function_program(rt::Context& c, const char* fn, bool points
     FixedFunction f;
     const bool point_scale = points && rs(kRsPointScaleEnable);
     {  // the key: everything the program depends on
-        std::vector<uint32_t> k = {fvf, fog_gen, uint32_t(points) | uint32_t(point_scale) << 1, uint32_t(transforms), uint32_t(transforms >> 32),
+        thread_local std::vector<uint32_t> k;  // kept from draw to draw: no allocation each time
+        k = {fvf, fog_gen, uint32_t(points) | uint32_t(point_scale) << 1, uint32_t(transforms), uint32_t(transforms >> 32),
                                    uint32_t(lit.on) | uint32_t(lit.normalize) << 1 | uint32_t(lit.diffuse[0]) << 2 | uint32_t(lit.ambient[0]) << 4 |
                                        uint32_t(lit.emissive[0]) << 6 | uint32_t(lit.specular_source[0]) << 8 | uint32_t(lit.diffuse[1]) << 10 |
                                        uint32_t(lit.ambient[1]) << 12 | uint32_t(lit.emissive[1]) << 14 | uint32_t(lit.specular_source[1]) << 16 |
@@ -2680,6 +2685,7 @@ FixedFunction fixed_function_program(rt::Context& c, const char* fn, bool points
         for (uint8_t t : lit.types) k.push_back(t);
         f.key = (hash_bytes(reinterpret_cast<const uint8_t*>(k.data()), k.size() * 4) & 0x0FFFFFFFFFFFFFFFull) | 0xF000000000000000ull;
     }
+    if (known && known(f.key)) return f;
     auto input = [](uint8_t i) { Operand o; o.kind = Src::Input; o.index = i; return o; };
     auto temp = [](uint8_t i) { Operand o; o.kind = Src::Temp; o.index = i; return o; };
     auto konst = [] { Operand o; o.kind = Src::Const; return o; };
@@ -3065,9 +3071,13 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         }
         passthrough_constants(c, d);
     } else if (fixed_function) {
-        FixedFunction f = fixed_function_program(c, fn, prim == 1);
-        vs_key = f.key ^ (uint64_t(v.mask) << 40);
-        prog = std::move(f.program);
+        const uint64_t mask_bits = uint64_t(v.mask) << 40;
+        FixedFunction f = fixed_function_program(c, fn, prim == 1, [&](uint64_t key) {
+            const auto it = d.shaders.find(key ^ mask_bits);
+            return it != d.shaders.end() && !it->second.empty();
+        });
+        vs_key = f.key ^ mask_bits;
+        if (!f.program.code.empty()) prog = std::move(f.program);  // else made already: d.vs_programs has it
     } else {
         const uint32_t start = ld(c, dev + kDevVertexShader + 8);
         if (start >= 136) unmodelled(fn, strf("a vertex program at slot %u", start));
