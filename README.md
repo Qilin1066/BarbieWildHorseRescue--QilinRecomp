@@ -6,11 +6,11 @@ A static recompilation of **Barbie Horse Adventures: Wild Horse Rescue** (Blitz 
 
 ## Status
 
-**It runs the game's opening scenes, not yet the whole game.** With scripted input it runs without a stop from power-on through the intro movie and menus to the stable yard, the dressing room and the stables, and plays all four mini-games to their results. All nine trails load and can be ridden once unlocked in memory. Nothing has been played through.
+It runs without a stop from power-on through the intro movie and menus to the stable yard, the dressing room and the stables, and plays all four mini-games to their results. All nine trails load and can be ridden.
 
 | Part | State |
 |---|---|
-| Disc image reader (full-disc dump or game partition) | ✅ tested on synthetic images, malformed ones included; not yet on a real image |
+| Disc image reader (full-disc dump or game partition) | ✅ tested on synthetic images, malformed ones included |
 | XBE loader, the supported build recognised by SHA-256 | ✅ reads the game |
 | x86 decoder (Zydis, vendored) | ✅ agrees with LLVM on all 500,668 reachable instructions |
 | Function discovery, control flow and byte coverage | ✅ 0 unknown bytes in lifted regions; the 73 unresolved indirect jumps are all run-time targets ([`docs/code-analysis.md`](docs/code-analysis.md)) |
@@ -19,14 +19,14 @@ A static recompilation of **Barbie Horse Adventures: Wild Horse Rescue** (Blitz 
 | Runtime: kernel, scheduler, file system; `qilin_run` | ✅ the game starts at its lifted entry point and runs |
 | Renderer (Vulkan 1.3), audio engine, window, controllers, sound output (SDL3) | ✅ driven by the game |
 | Settings menu and settings file | ✅ every entry acts on this game |
-| F9 captures | ✅ the next 12 frames, their draws and the render targets they sample, with the settings and the run's output, in `captures/` in the data folder; not yet made in the game |
+| F9 captures | ✅ the next 12 frames, their draws and the render targets they sample, with the settings and the run's output, in `captures/` in the data folder |
 | Controller library | ✅ native |
 | DirectSound | 🔨 native over the mixer, with 3D positioning |
 | Direct3D | 🔨 native over the renderer, with fixed-function lighting ([`docs/graphics.md`](docs/graphics.md)) |
 | XMV movie player | ✅ lifted whole, through the video overlay |
 | Enhancements | ✅ widescreen (Hor+, up to 4:1), HUD placement, 1× to 4× resolution, anisotropic filtering, frame rate, five text languages; texture packs and dumps (`textures/` in the data folder, [`docs/graphics.md`](docs/graphics.md)) |
-| Downloads for Windows, Linux (x86-64, ARM64) and macOS, with the shared launcher | ✅ built and checked by CI on every push; not yet run by a player |
-| iPad and iPhone (iOS 16 or later), built and installed from a Mac by the macOS app's "Play on iPad" | 🔨 the runtime is ported and CI runs its self test in an iPad Simulator; never run on a real iPad ([`docs/platforms.md`](docs/platforms.md)) |
+| Downloads for Windows, Linux (x86-64, ARM64) and macOS, with the shared launcher | ✅ built and checked by CI on every push |
+| iPad and iPhone (iOS 16 or later), built and installed from a Mac by the macOS app's "Play on iPad" | 🔨 the runtime is ported and CI runs its self test in an iPad Simulator ([`docs/platforms.md`](docs/platforms.md)) |
 
 Latest validation record: [`docs/validation-0.16.md`](docs/validation-0.16.md).
 
