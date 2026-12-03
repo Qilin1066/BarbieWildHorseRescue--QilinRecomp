@@ -35,6 +35,9 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND CMAKE_CXX_COMPILER_VERSIO
 elseif(MSVC AND MSVC_VERSION LESS 1940)
     message(FATAL_ERROR "MSVC ${MSVC_VERSION} is too old: needs Visual Studio 2022 17.10 or newer")
 endif()
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "64-bit hosts only (see docs/roadmap-and-design-targets.md)")
+endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
 option(QILIN_REQUIRE_LAUNCHER_TESTS "Require the launcher's build test (CI): a native build, not a cross-compile" OFF)
@@ -270,6 +273,13 @@ add_executable(qilin_settings_tests recomp/runtime/platform/settings_tests.cpp)
 target_include_directories(qilin_settings_tests PRIVATE recomp/runtime)
 target_link_libraries(qilin_settings_tests PRIVATE qilin_platform qilin_warnings)
 add_test(NAME qilin_settings_tests COMMAND qilin_settings_tests)
+# The scripts a player double-clicks through the .bat files, parsed on every
+# machine with PowerShell: a syntax error there is found here, not by a player.
+find_program(QILIN_POWERSHELL NAMES pwsh powershell)
+if(QILIN_POWERSHELL)
+    add_test(NAME qilin_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+             -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
+endif()
 # The player's files replaced whole, rumble stopped, a fifth controller taking a
 # freed port, the sound output through an outage (SDL's virtual controllers and
 # dummy audio: no window, device or game files).
@@ -327,8 +337,13 @@ function(qilin_runner target)   # ARGN: the generated sources
         # under Visual Studio's own generator the files compiled in parallel.
         target_compile_options(${target} PRIVATE /bigobj /permissive- /utf-8 /Zc:__cplusplus /Zc:preprocessor)
         target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+        # QILIN_MSVC_MP caps the files compiled at once: each lifted file
+        # takes about a gigabyte to compile, and an unbounded /MP on a
+        # 16-thread machine ran a 32 GB one out of memory (The Simpsons:
+        # Road Rage's measurement, the same generated code's shape).
+        set(QILIN_MSVC_MP 6 CACHE STRING "Lifted files MSVC compiles at once (/MP<n>)")
         if(CMAKE_GENERATOR MATCHES "Visual Studio")
-            target_compile_options(${target} PRIVATE /MP)
+            target_compile_options(${target} PRIVATE /MP${QILIN_MSVC_MP})
         endif()
     endif()
 endfunction()
