@@ -973,7 +973,7 @@ inline double fyl2x(double y, double x) {  // y * log2(x)
 // fsin, fcos, fsincos and fptan leave a finite operand of magnitude 2^63 or
 // more unchanged (C2 = 1). A NaN or an infinity is in range: an invalid
 // operation, whose NaN results are written (and pushed) like any others.
-inline bool x87_trig_in_range(double a) {
+QILIN_HOT bool x87_trig_in_range(double a) {
     const double m = std::fabs(a);
     return !(m >= 0x1p63) || m == std::numeric_limits<double>::infinity();
 }
