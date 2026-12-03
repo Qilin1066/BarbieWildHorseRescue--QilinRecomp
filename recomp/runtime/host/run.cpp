@@ -278,11 +278,13 @@ int main(int argc, char** argv) {
         // Outside the partitions, so the game's disk never sees it.
         d3d.pipeline_cache = qilin::utf8_path(data_folder / "vulkan_pipelines.cache");
         host::register_d3d(d3d);
-        // Sound: the mixer's output to the default playback device, unless asked not to.
+        // Sound: the mixer's output to the playback device the settings name
+        // (or the system's default), unless asked not to. A device that fails
+        // to open, or goes away, is tried again each second while mixing.
         static std::unique_ptr<platform::AudioOut> sound;
         if (!headless && !mute) {
             sound = std::make_unique<platform::AudioOut>();
-            if (!sound->start(audio::kOutputRate, audio_channels)) sound.reset();
+            sound->start(audio::kOutputRate, audio_channels, settings.sound_device);
         }
         host::set_audio_surround(sound && sound->channels() == 6);
         host::register_dsound(dump_audio, sound.get());
@@ -323,7 +325,7 @@ int main(int argc, char** argv) {
     // (macOS), so it stays: it gives the processor up for good, waking only
     // to do the host's housekeeping. QILIN_EXIT_AFTER_ENTRY=1 ends the
     // process instead (the test programs, which create no thread).
-    if (const char* v = std::getenv("QILIN_EXIT_AFTER_ENTRY"); v && *v && *v != '0') { host::shutdown_dsound(); std::_Exit(0); }
+    if (const char* v = std::getenv("QILIN_EXIT_AFTER_ENTRY"); v && *v && *v != '0') { host::shutdown_player(); std::_Exit(0); }
     for (;;) {
         host::sched::sleep_until(host::clock::now() + std::chrono::milliseconds(10));
         host::idle(c);

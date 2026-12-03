@@ -1,3 +1,5 @@
+#include "path.hpp"
+#include "file_store.hpp"
 // The Vulkan 1.3 renderer (gfx.hpp). The Vulkan library is loaded at run time
 // through volk, so there's nothing to link against and a machine without
 // Vulkan gets a message.
@@ -34,7 +36,6 @@
 #include "fsr/fsr_constants.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
-#include "path.hpp"
 #include "spirv.hpp"
 #include "texture.hpp"
 #include "vsh.hpp"
@@ -1075,16 +1076,10 @@ void VulkanRenderer::save_pipeline_cache() {
     if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || !size) return;
     std::vector<char> data(size);
     if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data()) != VK_SUCCESS) return;
-    const std::filesystem::path to = qilin::native_path(config_.pipeline_cache);
-    const std::filesystem::path tmp = std::filesystem::path(to).concat(".new");
+    const auto to = qilin::native_path(config_.pipeline_cache);
     std::error_code ec;
     std::filesystem::create_directories(to.parent_path(), ec);
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out.write(data.data(), std::streamsize(size))) return;
-    }
-    std::filesystem::rename(tmp, to, ec);
-    if (!ec) unsaved_pipelines_ = 0;
+    if (!ec && platform::atomic_write(to, {data.data(), size})) unsaved_pipelines_ = 0;
 }
 
 void VulkanRenderer::present_again() {
