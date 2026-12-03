@@ -10,6 +10,7 @@
 #include <string>
 #include <utility>
 
+#include "capture.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
 #include "texture.hpp"
@@ -386,6 +387,36 @@ int main(int argc, char** argv) {
         CHECK(!gfx::write_png((dir / "none" / "x.png").string(), scene));  // no such folder
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
+    }
+
+    // A capture's folder packed as a ustar archive (capture.hpp): its files,
+    // each with a 512-byte header whose checksum adds up, the folder gone.
+    {
+        const std::filesystem::path base = std::filesystem::temp_directory_path() / "qilin_capture_test";
+        std::error_code ec;
+        std::filesystem::remove_all(base, ec);
+        CHECK(!gfx::capture::active());
+        CHECK(gfx::capture::begin(base, 100, "header"));
+        CHECK(gfx::capture::active() && gfx::capture::until() == 100 + gfx::capture::kFrames);
+        CHECK(gfx::capture::line("draw 100 x rt=00ABC000 zs=0\n"));
+        CHECK(gfx::capture::want_target(0xABC000) && !gfx::capture::want_target(0xABC000));
+        CHECK(gfx::capture::line("clear 100 rt=00ABC000\n") && gfx::capture::want_target(0xABC000));
+        const std::filesystem::path folder = gfx::capture::dir();
+        CHECK(!gfx::capture::end_if_done(100 + gfx::capture::kFrames - 1).has_value());
+        CHECK(gfx::capture::end_if_done(100 + gfx::capture::kFrames).has_value() && !gfx::capture::active());
+        CHECK(!std::filesystem::exists(folder));
+        std::ifstream in(std::filesystem::path(folder).concat(".tar"), std::ios::binary);
+        const std::string tar((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(tar.size() == 512 + 512 + 1024 && tar.compare(0, 9, "trace.txt") == 0 && tar[9] == 0 && tar.compare(257, 5, "ustar") == 0);
+        if (tar.size() >= 512) {
+            unsigned sum = 0;
+            for (size_t i = 0; i < 512; ++i) sum += (i >= 148 && i < 156) ? unsigned(' ') : static_cast<unsigned char>(tar[i]);
+            CHECK(std::strtoul(tar.c_str() + 148, nullptr, 8) == sum);
+            CHECK(tar.compare(512, 6, "header") == 0);
+        }
+        CHECK(!gfx::capture::line("not captured\n"));
+        in.close();
+        std::filesystem::remove_all(base, ec);
     }
 
     // Vertex programs, before the renderer (no GPU needed): one of the game's

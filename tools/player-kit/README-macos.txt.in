@@ -76,6 +76,9 @@ F1 or Esc, or Back and Start together on a controller: the settings menu
 (the game pauses): the display, the controls and the game's sound and
 language. On a Mac keyboard F1 may need the fn key. Option+Return, F11, or
 the window's green button: full screen.
+F9 (fn+F9): a capture of the next few frames, with the settings and the
+game's output so far (run.log), in one file in the captures folder beside
+your saves (below), to send with a report of something drawn wrong.
 
 Saves and settings are kept in ~/Library/Application
 Support/qilin/@GAME@ (the settings in wildhorserescue.ini), with the disc folder

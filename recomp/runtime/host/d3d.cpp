@@ -40,6 +40,7 @@
 #include <utility>
 #include <vector>
 
+#include "capture.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
 #include "texture.hpp"
@@ -461,6 +462,23 @@ void deliver_frame(Device& d) {
         }
         const std::string path = (d.config.dump_dir.empty() ? std::string(trace_dir) : d.config.dump_dir) + strf("/frame_%05llu.png", (unsigned long long)n);
         if (!gfx::write_png(path, im)) std::fprintf(stderr, "qilin: can't write %s\n", path.c_str());
+    }
+    // A capture (F9): every frame it spans, as the TV gets it, at the game's
+    // size, and the first four at the render resolution too (full_NNNNN.png):
+    // what the reduction to the game's size averages away (thin stripes,
+    // edges) shows there. Written on the PNG thread: compressing takes longer
+    // than a frame at high resolutions.
+    if (gfx::capture::active()) {
+        const std::string dir = qilin::utf8_path(gfx::capture::dir());
+        const bool full = gfx::capture::until() - d.swaps > gfx::capture::kFrames - 4;
+        for (int pass = 0; pass < (full ? 2 : 1); ++pass) {
+            gfx::Image im = pass ? d.renderer->read_front_buffer_full() : d.renderer->read_front_buffer();
+            for (size_t i = 0; i < im.rgba.size(); i += 4) {
+                for (int k = 0; k < 3; ++k) im.rgba[i + k] = d.gamma[k][im.rgba[i + k]];
+                im.rgba[i + 3] = 255;
+            }
+            gfx::write_png_later(dir + strf(pass ? "/full_%05llu.png" : "/frame_%05llu.png", (unsigned long long)n), std::move(im));
+        }
     }
     if (d.config.max_frames && n >= d.config.max_frames) {
         std::fflush(stderr);
@@ -1090,7 +1108,7 @@ bool trace_draws(const Device& d) {
         const uint32_t a = uint32_t(std::strtoul(e, &end, 10));
         return std::pair<uint32_t, uint32_t>{a, *end == ',' ? uint32_t(std::strtoul(end + 1, nullptr, 10)) : a};
     }();
-    return d.swaps >= range.first && d.swaps <= range.second;
+    return gfx::capture::active() || (d.swaps >= range.first && d.swaps <= range.second);
 }
 
 // QILIN_TRACE_MATCH=a|b: only the lines with one of them in.
@@ -1105,7 +1123,41 @@ bool trace_wanted(const std::string& line) {
     return false;
 }
 void trace_line(const std::string& line) {
+    if (gfx::capture::line(line)) return;  // a capture's (F9), into its trace
     if (trace_wanted(line)) std::fputs(line.c_str(), stderr), g_trace_matched = true;
+}
+
+// F9 (the settings menu takes it): a capture of the next frames, begun at
+// the Swap after it and ended kFrames later (gfx/capture.hpp), the menu
+// showing where it went. As The Simpsons: Road Rage has it (from
+// GBTGhoulies); here the capture also takes the settings file as it is at
+// F9 and the program's output so far (run.log, run-errors.log).
+void capture_step(Device& d) {
+    if (std::optional<std::string> done = gfx::capture::end_if_done(d.swaps)) {
+        if (d.menu) d.menu->banner(*done);
+        d.frame_began = {};  // its frames aren't long frames
+        return;
+    }
+    // QILIN_CAPTURE=N: a capture as F9 makes one, from swap N (headless test runs, which have no menu).
+    static const uint32_t scripted = [] {
+        const char* e = std::getenv("QILIN_CAPTURE");
+        return e && *e ? uint32_t(std::strtoul(e, nullptr, 10)) : 0u;
+    }();
+    const bool asked = (d.menu && d.menu->take_capture()) || (scripted && d.swaps == scripted);
+    if (gfx::capture::active() || !asked) return;
+    const platform::Settings* s = d.config.settings;
+    const std::string header =
+        strf("BarbieWildHorseRescue--QilinRecomp on %s; render scale %ux%u, aspect %u:%u, frame rate setting %d, vsync %d, smaa %d, fsr %d; "
+             "draws numbered %u to %u, each shown in the frame numbered one more\n",
+             d.renderer->device_name().c_str(), d.renderer->resolution_scale_x(), d.renderer->resolution_scale_y(), s ? s->aspect_w : 0u,
+             s ? s->aspect_h : 0u, s ? int(s->frame_rate) : -1, s ? int(s->vsync) : -1, s ? int(s->smaa) : -1, s ? int(s->fsr) : -1, d.swaps,
+             d.swaps + gfx::capture::kFrames - 1);
+    const std::filesystem::path folder = qilin::native_path(d.config.settings_folder);
+    if (gfx::capture::begin(folder, d.swaps, header, true)) {
+        const std::filesystem::path ini = platform::settings_file(folder);
+        std::error_code ec;
+        std::filesystem::copy_file(ini, gfx::capture::dir() / ini.filename(), ec);  // the settings as they are (none yet: nothing)
+    }
 }
 
 void clear(rt::Context& c) {
@@ -1368,6 +1420,7 @@ void swap(rt::Context& c) {
         d.last_shown = {};
     }
     ++d.swaps;
+    capture_step(d);
     // The settings menu, once the window has shown a frame (it draws with the window's images).
     if (!d.menu && d.config.window && d.config.settings) {
         auto m = std::make_unique<ui::Menu>(*d.config.window, *d.renderer, *d.config.settings, qilin::native_path(d.config.settings_folder),
@@ -3621,10 +3674,22 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                  rs(kRsStencilEnable), ld(c, kRsZBiasSlot), cw, rs(kRsAlphaTestEnable), rs(kRsAlphaRef), cull, cs.texture_modes,
                  rs(kRsPsRgbInputs), rs(kRsPsRgbOutputs), ld(c, dev + kDevVertexShader),
                  flat ? strf(" flat=%.0f..%.0f", double(flat_x0), double(flat_x1)).c_str() : "");
-        trace_line(line);
+        // A capture (F9) has every draw of its first frame, and of the others
+        // those that draw into a texture, sample one the game draws into, or
+        // have a depth bias (the shadows, the effects), with their details: a
+        // whole frame's details are megabytes.
+        const bool capturing = gfx::capture::active();
+        bool noteworthy = true;
+        if (capturing) {
+            noteworthy = ld(c, kRsZBiasSlot) != 0 || std::ranges::find(d.frame_buffers, target) == d.frame_buffers.end();
+            for (uint32_t stage = 0; stage < 4 && !noteworthy; ++stage)
+                for (const auto& [addr, tt] : d.targets)
+                    if (cmd.textures[stage] && tt.texture.id == cmd.textures[stage]) noteworthy = true;
+        }
+        if (noteworthy || d.swaps + gfx::capture::kFrames == gfx::capture::until()) trace_line(line);
         // QILIN_TRACE_DETAIL=1: each logged draw's stencil, alpha test, combiners and positions too.
         static const bool detail = std::getenv("QILIN_TRACE_DETAIL") != nullptr;
-        if (detail && trace_wanted(line)) {
+        if (capturing ? noteworthy : (detail && trace_wanted(line))) {
             std::string x = strf("  stencil f=%u ref=%u mask=%x/%x ops=%u/%u/%u alpha f=%u ref=%u combiners=%u final=%08X/%08X modes=%x in=%x dot=%x\n",
                                  rs(kRsStencilFunc), rs(kRsStencilRef), rs(kRsStencilMask), rs(kRsStencilWriteMask), rs(kRsStencilFail),
                                  rs(kRsStencilZFail), rs(kRsStencilPass), rs(kRsAlphaFunc), rs(kRsAlphaRef), cs.combiner_count, cs.final_abcd,
@@ -3671,15 +3736,31 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                     }
                 x += "\n";
             }
-            std::fputs(x.c_str(), stderr);
+            if (capturing) {  // the program's first constants and the viewport's (c-38, c-37)
+                for (int k : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -38, -37}) {
+                    const float* q = &vsu[size_t(96 + k) * 4];
+                    x += strf("%sc%d=(%.9g %.9g %.9g %.9g)", k % 4 == 0 || k == -38 ? "\n  " : " ", k, double(q[0]), double(q[1]), double(q[2]), double(q[3]));
+                }
+                x += "\n";
+                gfx::capture::write(x);
+            } else {
+                std::fputs(x.c_str(), stderr);
+            }
         }
-        if (const char* dir = std::getenv("QILIN_TRACE_DUMP"); dir && *dir && trace_wanted(line)) {
+        const std::string capture_dir = capturing ? qilin::utf8_path(gfx::capture::dir()) : std::string();
+        static const std::string trace_dump = qilin::environment_utf8("QILIN_TRACE_DUMP");  // a folder, in UTF-8
+        if (const char* dir = capturing ? capture_dir.c_str() : trace_dump.c_str(); *dir && (capturing || trace_wanted(line))) {
             static uint32_t n = 0;
             for (uint32_t stage = 0; stage < 4; ++stage)
                 for (const auto& [addr, tt] : d.targets)
                     if (cmd.textures[stage] && tt.texture.id == cmd.textures[stage]) {
+                        // In a capture, once for each state of the target, and not without end.
+                        if (capturing) {
+                            if (!gfx::capture::want_target(addr)) continue;
+                            gfx::capture::write(strf("  target %08X as %u_%04u_%08X.pam\n", addr, d.swaps, n, addr));
+                        }
                         const gfx::Image im = d.renderer->read_render_target(tt.texture.id);
-                        if (FILE* f = std::fopen(strf("%s/%u_%04u_%08X.pam", dir, d.swaps, n++, addr).c_str(), "wb")) {
+                        if (FILE* f = qilin::open_file(qilin::native_path(strf("%s/%u_%04u_%08X.pam", dir, d.swaps, n++, addr)), "wb")) {
                             std::fprintf(f, "P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", im.width, im.height);
                             std::fwrite(im.rgba.data(), 1, im.rgba.size(), f);
                             std::fclose(f);
@@ -4659,6 +4740,8 @@ void shutdown_d3d() {
     if (!owned) return;
     if (owned->config.input) owned->config.input->stop_rumble();
     owned.reset();
+    gfx::finish_png_writes();  // captured frames still being compressed
+    gfx::capture::abandon();   // an F9 capture not finished: its trace closed, its folder named
 }
 
 void shutdown_player() {

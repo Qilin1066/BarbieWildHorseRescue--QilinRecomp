@@ -19,6 +19,7 @@ A static recompilation of **Barbie Horse Adventures: Wild Horse Rescue** (Blitz 
 | Runtime: kernel, scheduler, file system; `qilin_run` | ✅ the game starts at its lifted entry point and runs |
 | Renderer (Vulkan 1.3), audio engine, window, controllers, sound output (SDL3) | ✅ driven by the game |
 | Settings menu and settings file | ✅ every entry acts on this game |
+| F9 captures | ✅ the next 12 frames, their draws and the render targets they sample, with the settings and the run's output, in `captures/` in the data folder; not yet made in the game |
 | Controller library | ✅ native |
 | DirectSound | 🔨 native over the mixer, with 3D positioning |
 | Direct3D | 🔨 native over the renderer, with fixed-function lighting ([`docs/graphics.md`](docs/graphics.md)) |
