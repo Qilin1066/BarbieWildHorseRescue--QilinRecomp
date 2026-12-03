@@ -10,6 +10,7 @@
 #include <iterator>
 #include <sstream>
 
+#include "file_store.hpp"
 #include "path.hpp"
 
 namespace qilin::platform {
@@ -175,7 +176,10 @@ std::string settings_text(const Settings& s) {
          "# 0-100.\n"
          "volume = " << s.volume << "\n"
          "# 0: the device's own (5.1 where it has six speakers), 2: stereo, 6: 5.1. From the next start.\n"
-         "channels = " << s.channels << "\n\n";
+         "channels = " << s.channels << "\n"
+         "# The playback device, by its name as the settings menu lists it; empty: the\n"
+         "# system's default, followed when that changes. From the next start.\n"
+         "device = " << s.sound_device << "\n\n";
     o << "[console]\n"
          "# The game's text: 1 English, 3 German, 4 French, 5 Spanish, 6 Italian\n"
          "# (the disc's own tables; the voices stay English). From the next start.\n"
@@ -185,7 +189,7 @@ std::string settings_text(const Settings& s) {
 
 Settings parse_settings(const std::string& text, std::vector<std::string>& warnings) {
     Settings s = default_settings();
-    std::istringstream in(text);
+    std::istringstream in(text.starts_with("\xef\xbb\xbf") ? text.substr(3) : text);  // a byte-order mark from an editor
     std::string line, section;
     for (int n = 1; std::getline(in, line); ++n) {
         line = trim(line.substr(0, line.find('#')));
@@ -258,6 +262,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 uint32_t asked = 0;
                 ok = read_uint(v, 0, 6, &asked) && (asked == 0 || asked == 2 || asked == 6);
                 if (ok) s.channels = asked;
+            } else if (key == "device") {
+                s.sound_device = v;
             }
             else ok = false;
         } else if (section == "console") {
@@ -303,13 +309,22 @@ std::filesystem::path settings_file(const std::filesystem::path& folder) { retur
 
 Settings load_settings(const std::filesystem::path& folder) {
     const std::filesystem::path path = settings_file(folder);
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
+    std::string text;
+    if (!read_file(path, text)) {
+        // Written with the defaults only when there's no file: one that is
+        // there but can't be read (locked, a folder, no permission) is kept
+        // as it is, never replaced with the defaults.
         Settings s = default_settings();
-        if (!save_settings(folder, s)) std::printf("qilin_run: can't write the settings to %s\n", qilin::utf8_path(path).c_str());
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(path, ec);
+        if (!exists && !ec) {
+            if (!save_settings(folder, s)) std::printf("qilin_run: can't write the settings to %s\n", qilin::utf8_path(path).c_str());
+        } else {
+            std::printf("qilin_run: can't read the settings in %s; using the defaults, the file left as it is\n",
+                        qilin::utf8_path(path).c_str());
+        }
         return s;
     }
-    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     std::vector<std::string> warnings;
     Settings s = parse_settings(text, warnings);
     for (const std::string& w : warnings) std::printf("qilin_run: %s, %s\n", qilin::utf8_path(path).c_str(), w.c_str());
@@ -319,17 +334,10 @@ Settings load_settings(const std::filesystem::path& folder) {
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
-    // The temporary name as a path, never through path.string(): on Windows
-    // that is the code page, which loses a user name outside it.
-    const std::filesystem::path path = settings_file(folder);
-    std::filesystem::path temp = path;
-    temp += ".new";
-    {
-        std::ofstream f(temp, std::ios::binary | std::ios::trunc);
-        if (!(f << settings_text(s))) return false;
-    }
-    std::filesystem::rename(temp, path, ec);
-    return !ec;
+    if (ec) return false;
+    // Replaced whole through a checked, synced temporary (file_store.hpp): a
+    // full disk or a crash leaves the settings that were there.
+    return atomic_write(settings_file(folder), settings_text(s));
 }
 
 }  // namespace qilin::platform

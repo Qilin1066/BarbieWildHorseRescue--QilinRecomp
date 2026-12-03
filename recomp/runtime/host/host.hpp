@@ -186,6 +186,16 @@ void pause_audio(bool paused);
 // DirectSound (dsound.cpp), over the software mixer; dump_wav non-empty
 // writes everything mixed there (--dump-audio).
 void shutdown_dsound();
+// The Direct3D device destroyed (the menu, then the renderer: the GPU idle,
+// the pipeline cache saved, the surface gone before the window). Safe to
+// call again, and before any device.
+void shutdown_d3d();
+// The player's orderly end, on every way a run stops (the window or the
+// menu's Quit, --frames, a renderer that can't start) before std::exit: the
+// controllers' motors stopped, the mixer joined and a --dump-audio file
+// finished (shutdown_dsound), then shutdown_d3d; the window, controllers and
+// sound device go after it, at exit. Safe to call again.
+void shutdown_player();
 void register_dsound(const std::string& dump_wav, platform::AudioOut* out);
 // Brings the mix up to now (DirectSound calls do this too); Swap calls it, so
 // sound keeps playing while the game doesn't reach DirectSound.
