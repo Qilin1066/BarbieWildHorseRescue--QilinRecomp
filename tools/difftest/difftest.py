@@ -114,7 +114,10 @@ def x802d(v):
     if mant == 0:
         return (-0.0 if sign else 0.0), True
     q = fractions.Fraction(mant, 1 << 63) * fractions.Fraction(2) ** (e - 16383)
-    d = float(q)  # correctly rounded
+    try:
+        d = float(q)  # correctly rounded
+    except OverflowError:  # beyond a double's range (the x87 reaches 2^16384): an infinity, inexactly
+        return math.copysign(math.inf, -1 if sign else 1), False
     return (-d if sign else d), fractions.Fraction(d) == q
 
 
@@ -286,6 +289,14 @@ class EmuFixups:
         mulps, shufps …) don't check its alignment; the hardware raises #GP,
         and the lifted code traps. A misaligned one is sent to an unmapped
         address, so the original faults too;
+      - SSE add, sub, mul and div (scalar and packed single) with a NaN in both
+        operands return the second operand's: Intel returns the first's (the
+        destination), quietened, as the lifted code does (rt::sse_nan);
+      - fsin, fcos and fsincos of an infinity set C2 and leave the stack as
+        it is, as for a finite operand out of range; the hardware raises an
+        invalid operation, masked: the indefinite NaN in ST(0), fsincos
+        pushing a second, C2 clear. That is written instead (fptan, whose
+        masked response for an infinity isn't documented, is left alone);
       - after each x87 instruction of the C runtime's maths, a register value
         outside double's exponent range (pow's underflow and overflow paths
         rescale such values by 2^1536) is a known, documented limitation of
@@ -311,6 +322,8 @@ class EmuFixups:
         self.fprem = []
         self.other_x87 = []  # after each x87 instruction outside the C runtime (Runner.watch_range)
         self.sse_aligned = []  # (address, operand text) of SSE instructions that need a 16-byte aligned m128
+        self.sse_arith = []  # (address, next address, lanes, destination, source text) of add/sub/mul/div ss/ps
+        self.trig_inf = []  # (address, next, mnemonic) of fsin, fcos and fsincos
         for line in open(insns_path):
             parts = line.split(None, 3)
             a, n, m = int(parts[0], 16), int(parts[1]), parts[3].split("\t")[0]
@@ -322,7 +335,13 @@ class EmuFixups:
                 self.fyl2x.append(a)
             if m.startswith("f") and m not in ("fwait", "fnstcw", "fldcw", "fnstsw"):
                 (self.crt_x87 if CRT_LO <= a < CRT_HI else self.other_x87).append(a + n)
-            text = parts[3].split("\t")[1] if "\t" in parts[3] else ""
+            text = parts[3].split("\t")[1].rstrip() if "\t" in parts[3] else ""  # split() leaves the newline on
+            if m in ("addss", "subss", "mulss", "divss", "addps", "subps", "mulps", "divps"):
+                ops = text.split(None, 1)[1].split(", ", 1)
+                if ops[0].startswith("xmm"):
+                    self.sse_arith.append((a, a + n, 1 if m.endswith("ss") else 4, int(ops[0][3:]), ops[1].strip()))
+            if m in ("fsin", "fcos", "fsincos"):
+                self.trig_inf.append((a, a + n, m))
             if "xmmword ptr [" in text and m not in ("movups", "movupd", "movdqu", "lddqu"):
                 self.sse_aligned.append((a, text[text.index("xmmword ptr [") + 13:text.index("]", text.index("xmmword ptr ["))]))
             if m == "fnsave":
@@ -432,6 +451,62 @@ class EmuFixups:
         for a, expr in self.sse_aligned:
             uc.hook_add(UC_HOOK_CODE, on_sse_aligned, expr, a, a)
 
+        # Both operands NaN: the destination's NaN, quietened (Intel); Unicorn gives the source's.
+        def is_nan32(v):
+            return (v & 0x7FFFFFFF) > 0x7F800000
+
+        arith_at = {ins[0]: ins for ins in self.sse_arith}
+
+        # One hook at every such instruction and every one after: first the
+        # correction the instruction just run needs (consecutive SSE
+        # instructions are common), then a look at this one's operands.
+        def on_sse_arith(u, a, size, ud):
+            pending = state.get("sse_nan")
+            if pending and pending[0] == a:
+                _, dst, fix = pending
+                v = u.reg_read(UC_X86_REG_XMM0 + dst)
+                for k, lane in fix.items():
+                    v = v & ~(0xFFFFFFFF << (32 * k)) | lane << (32 * k)
+                u.reg_write(UC_X86_REG_XMM0 + dst, v)
+            state["sse_nan"] = None
+            ins = arith_at.get(a)
+            if ins is None:
+                return
+            _, nxt, lanes, dst, src = ins
+            d = u.reg_read(UC_X86_REG_XMM0 + dst)
+            if src[:3] == "xmm" and src[3:].isdigit():  # a register (not "xmmword ptr [...]")
+                s = u.reg_read(UC_X86_REG_XMM0 + int(src[3:]))
+            else:
+                expr = src[src.index("[") + 1:src.index("]")]
+                ea = 0
+                for term in expr.replace("-", "+-").split("+"):
+                    term = term.strip()
+                    if not term:
+                        continue
+                    neg = term.startswith("-")
+                    term = term.lstrip("-")
+                    if "*" in term:
+                        r, k = term.split("*")
+                        v = u.reg_read(regs[r]) * int(k, 0)
+                    elif term in regs:
+                        v = u.reg_read(regs[term])
+                    else:
+                        v = int(term, 16)
+                    ea += -v if neg else v
+                try:
+                    s = int.from_bytes(bytes(u.mem_read(ea & 0xFFFFFFFF, 4 * lanes)), "little")
+                except UcError:
+                    return  # the instruction faults on its own
+            fix = {}
+            for k in range(lanes):
+                x, y = d >> (32 * k) & 0xFFFFFFFF, s >> (32 * k) & 0xFFFFFFFF
+                if is_nan32(x) and is_nan32(y):
+                    fix[k] = x | 0x00400000
+            if fix:
+                state["sse_nan"] = (nxt, dst, fix)
+        for a in sorted({ins[0] for ins in self.sse_arith} | {ins[1] for ins in self.sse_arith}):
+            uc.hook_add(UC_HOOK_CODE, on_sse_arith, None, a, a)
+
         def after_crt_x87(u, a, size, ud):
             self_.check_range(u, a)
         self.after_x87 = after_crt_x87
@@ -463,6 +538,36 @@ class EmuFixups:
         for a, nxt, m in self.trans:
             uc.hook_add(UC_HOOK_CODE, on_trans, m, a, a)
             uc.hook_add(UC_HOOK_CODE, after_trans, None, nxt, nxt)
+
+        # An infinity is an invalid operation for fsin, fcos and fsincos;
+        # masked, the result is the indefinite NaN (fsincos pushes a second
+        # one) and C2 is clear. Unicorn takes it for out of range: C2 set,
+        # the stack unchanged.
+        INDEFINITE = (0xC000000000000000, 0xFFFF)
+
+        def on_trig(u, a, size, mnem):
+            top = (u.reg_read(UC_X86_REG_FPSW) >> 11) & 7
+            mant, se = u.reg_read(UC_X86_REG_FP0 + top)
+            inf = se & 0x7FFF == 0x7FFF and mant & ((1 << 63) - 1) == 0
+            state["trig"] = (a + size, top, mnem) if inf else None
+
+        def after_trig(u, a, size, ud):
+            t = state.get("trig")
+            if not (t and t[0] == a):
+                return
+            state["trig"] = None
+            top = t[1]
+            u.reg_write(UC_X86_REG_FP0 + top, INDEFINITE)
+            sw = u.reg_read(UC_X86_REG_FPSW) & ~0x0400
+            if t[2] == "fsincos":
+                top = (top - 1) & 7
+                u.reg_write(UC_X86_REG_FP0 + top, INDEFINITE)
+                u.reg_write(UC_X86_REG_FPTAG, u.reg_read(UC_X86_REG_FPTAG) & ~(3 << (2 * top)))
+                sw = (sw & ~0x3800) | (top << 11)
+            u.reg_write(UC_X86_REG_FPSW, sw)
+        for a, nxt, m in self.trig_inf:
+            uc.hook_add(UC_HOOK_CODE, on_trig, m, a, a)
+            uc.hook_add(UC_HOOK_CODE, after_trig, None, nxt, nxt)
 
         def on_fprem(u, a, size, ud):
             top = (u.reg_read(UC_X86_REG_FPSW) >> 11) & 7
@@ -745,7 +850,7 @@ class Runner:
         x87_write(uc, self.fpcw, 0, ftop, fvalid, fst)
         self.wide_from_unlifted = self.wide_reg = False
         for st in (self.fix_uc, self.fix_uc2):
-            st["tsc"], st["fix_at"], st["trans"], st["fprem"] = 0, None, None, None
+            st["tsc"], st["fix_at"], st["trans"], st["fprem"], st["sse_nan"], st["trig"] = 0, None, None, None, None, None
         self.fixups.quirk = ""
         self.uc_writes = []
         self.uc2_writes = []
