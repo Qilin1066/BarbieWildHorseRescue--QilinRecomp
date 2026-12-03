@@ -4,6 +4,18 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- **A sound device setting** (the settings menu's Game page, `device` under `[sound]`): the playback device by name, or the system's default, which is followed when it changes. From the next start. From GBTGhoulies 0.43.0.
+
+### Fixed
+
+- **Sound that stopped for good when the playback device went away** (headphones unplugged, a driver restarting, no device at the start): the output is opened again once a second while the game mixes, every SDL call is checked, and a device that stops taking samples for a second is treated the same way. Before, the first failure left the run silent until the game was started again. From GBTGhoulies 0.44.0 (`platform/audio_out.cpp`, now the same file as GBTGhoulies' and The Simpsons: Road Rage's).
+- **A controller left rumbling**: rumble is now asked for 250 ms at a time and renewed while the game holds it (it was asked for 65 seconds, so a stall or a crash left the pad buzzing), and the motors are stopped when rumble is switched off in the settings, when the settings menu opens (the game is paused) and on every way out of the game. From GBTGhoulies 0.45.0.
+- **A fifth controller ignored for the rest of the run**: one plugged in while all four ports were taken now takes the port of the next controller unplugged. From GBTGhoulies 0.46.0.
+- **A settings file that could not be read was replaced with the defaults.** A `wildhorserescue.ini` that is there but can't be opened (locked by an editor or a backup, no permission) is now left as it is, with a message, and the run uses the defaults; only a missing file is written. A file an editor saved with a byte-order mark no longer fails on its first line. The settings and the Vulkan pipeline cache are written through a checked, flushed and synced temporary file that replaces the old one only when complete (`platform/file_store.cpp`), so a full disk, a crash or a power cut leaves the file that was there. From GBTGhoulies 0.44.0 and 0.46.0, in The Simpsons: Road Rage's form, with its `qilin_platform_tests` (file replacement, rumble, a fifth controller, sound through an outage).
+- **Leaving the game without shutting the renderer down**: closing the window, the menu's Quit, `--frames` and a renderer that can't start ended the process with the Direct3D device never destroyed, so the pipeline cache was saved or not by chance and the window could go before its Vulkan surface. Every way out now stops the controllers' motors, joins the mixer and destroys the device first (`host::shutdown_player`). From GBTGhoulies 0.45.0, in The Simpsons: Road Rage's form.
+
 ## [0.17.1] - 2026-11-29
 
 ### Added

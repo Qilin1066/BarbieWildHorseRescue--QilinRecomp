@@ -438,7 +438,8 @@ void deliver_frame(Device& d) {
         std::fflush(stderr);
         std::printf("qilin_run: %llu frames presented; stopping as asked (--frames)\n", (unsigned long long)n);
         std::fflush(stdout);
-        host::shutdown_dsound(); std::exit(0);
+        host::shutdown_player();
+        std::exit(0);
     }
 }
 
@@ -528,6 +529,7 @@ void create_device(rt::Context& c) {
     if (!d->renderer) {
         std::fflush(stdout);
         std::fprintf(stderr, "qilin: can't start the renderer: %s\n", error.c_str());
+        host::shutdown_player();  // the sound and controllers, which are up already
         std::exit(3);
     }
     for (int k = 0; k < 3; ++k)
@@ -998,7 +1000,8 @@ void pump_window(const Device& d) {
         std::fflush(stderr);
         std::printf("qilin_run: the window was closed after %u frames\n", d.swaps);
         std::fflush(stdout);
-        host::shutdown_dsound(); std::exit(0);
+        host::shutdown_player();
+        std::exit(0);
     }
 }
 
@@ -1101,6 +1104,7 @@ void swap(rt::Context& c) {
     // with the menu over it until it closes; the time it was open is taken off
     // the game's clock (its vblanks) and the sound's, so nothing jumps.
     if (d.menu && d.menu->open()) {
+        if (d.config.input) d.config.input->stop_rumble();  // the game paused: its motors stop with it
         const auto paused = host::clock::now();
         pause_audio(true);
         while (d.menu->open()) {
@@ -4297,6 +4301,24 @@ D3dConfig& config_storage() {
 
 
 const D3dConfig& d3d_config() { return config_storage(); }
+
+void shutdown_d3d() {
+    // The device belongs to the process through g_device, a raw pointer that
+    // nothing destroyed: std::exit, which ends a run, runs no destructor
+    // for it. Destroyed here, the menu goes first, then the renderer, which
+    // waits for the GPU, saves the pipeline cache and frees its Vulkan
+    // objects, the surface before the window.
+    std::unique_ptr<Device> owned(std::exchange(g_device, nullptr));
+    if (!owned) return;
+    if (owned->config.input) owned->config.input->stop_rumble();
+    owned.reset();
+}
+
+void shutdown_player() {
+    if (platform::Input* input = config_storage().input) input->stop_rumble();
+    shutdown_dsound();  // the mixer joined and a --dump-audio file finished, before the sound device goes
+    shutdown_d3d();     // before the window and the controllers
+}
 
 void register_d3d(const D3dConfig& config) {
     config_storage() = config;
