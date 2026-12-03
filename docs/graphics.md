@@ -105,3 +105,21 @@ The 2D is laid out in 640×480 and placed by the HUD setting, as the sister's (`
 
 ### The frame clock (v0.13.0)
 The game times its frames itself: its end of frame (`0xF1E60`, after `Swap`) reads the time-stamp counter (`0xF60F0`), and `0xF6120` turns ticks into seconds by the clock rate it measured against `QueryPerformanceCounter` at start-up (`0xF6010`); updates scale by the step (normalised to 60 Hz: the many multiplies by 1/60). So at any frame rate the game moves by the time that passed, and the frame-rate settings need only the pacing. Time under the settings menu is taken off the counter (`host::tsc_skip`), so the step doesn't jump when the menu closes. "Original" is the game's own presentation interval (1: vsync, 60 at most).
+
+## What the CPU writes
+Textures and vertex runs are uploaded once and used again while their guest memory is unchanged. Until this change every one in use was compared with guest memory once a frame. Now `d3d.cpp` compares one again only after the game could have written it, which its own use of Direct3D says (`track_resource`, `texture_since`, `buffer_since`; The Simpsons: Road Rage's design, its `docs/graphics.md` has the full account). Nothing watches memory: it is the same on every platform.
+
+**Write events.** Each stamps a generation on the 4 KB pages it covers (a vertex buffer's on the buffer, by its data's address); a texture or vertex run is compared again only when its memory carries a stamp newer than its last comparison, and uploaded again only if the bytes differ.
+- Texture and surface locks: `D3DTexture_LockRect` (`0x174A50`) and `D3DSurface_LockRect` (`0x171AB0`) go through `Lock2DSurface` (`0x16E000`), which calls `D3D_BlockOnResource` (native) unless the flags have `0x20`. The game's lock sites pass 0 (`0xF4D8A`, `0x129EA2`), `0x80` (read only, `0x129E91`) and `0x40` (the XMV player's surface, `0x1DC80E`): never `0x20`.
+- The game's own waits before it writes a resource: `D3DResource_BlockUntilNotBusy` (`0x16D740`, a jump to `D3D_BlockOnResource`), called from `0xF0EC4`, `0xF1639`, `0xF4CE6`, `0xFA78E` and `0x12107B`.
+- Vertex buffer locks: `D3DVertexBuffer_Lock2` is native.
+- Destroys: `D3D_DestroyResource` (`0x16D440`) calls `D3D_BlockOnResource` before it frees the memory; the call's return address (`0x16D462`, against the lock's `0x16E016`) tells them apart.
+- `D3DResource_Register` (native): a resource made over memory the game has just read an XPR bundle into.
+- `CopyRects` into a surface in guest memory (its CPU copy).
+- Index buffers aren't kept (a draw reads its indices), and a palettized texture's key has its palette's entries, read at each use.
+
+Where the tracking can't vouch for memory it is compared once a frame, as before: a destroyed resource's memory until a resource there is locked again (anything may write freed memory), memory locked by a thread that doesn't draw, and everything once a second thread draws (with a message). Textures the GPU draws into and depth surfaces keep their own hashes, compared once a frame.
+
+**Checked:** `QILIN_CHECK_TRACKING=1` compares everything as well and stops, naming the address, at the first texture or vertex run whose memory changed with no write event since its last comparison. Under it the yard script (`--virtual-time`, to frame 6300: the intro, the menus, the dressing room, the stables, riding in the yard) and Forest Trail 1 (reached with `QILIN_POKE` as the project notes says, ridden to frame 8000) ran with no stop and no draw from a second thread. `QILIN_TRACE_LOCKS=1` logs each write event with its thread and the game's return addresses. The yard script's frames (every 300th) are byte-identical to before. A mode or place that draws a texture or vertex run stale would be a writer the reading above missed: run it with `QILIN_CHECK_TRACKING=1`.
+
+**Measured** (GTX 1080 Ti, the yard script's frames 5400-6300 sampled on the game thread, two rounds of the old and new builds side by side), together with the fixed-function program built once, the hash dispatch, the MMX vector forms and the priority boost: 35.3 G and 32.4 G cycles before, 30.2 G and 28.2 G after (13% to 14% fewer); the C runtime's `memcmp` and `memcpy` (`VCRUNTIME140.dll`) from 11% of the thread's samples to 3%.
