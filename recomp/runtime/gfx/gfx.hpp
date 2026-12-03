@@ -27,6 +27,7 @@ struct Config {
     uint32_t scale_x = 1, scale_y = 1;
     bool depth_stencil = true;           // a 24-bit depth, 8-bit stencil buffer
     int gpu = -1;                        // index among the Vulkan devices; -1 picks the best one
+    uint32_t descriptor_sets = 8192;  // per-submission pool capacity, at least 16; small for rollover tests
     bool validation = false;             // Vulkan validation layers, if installed (also QILIN_VK_VALIDATION=1)
     // Where compiled pipelines are kept between runs (Vulkan's pipeline
     // cache, saved as the driver gives it); empty for none.
@@ -106,7 +107,7 @@ struct SamplerDesc {
     Address u = Address::Wrap, v = Address::Wrap, w = Address::Wrap;
     uint32_t border = 0;  // A8R8G8B8
     float lod_bias = 0;
-    uint32_t max_level = 0, anisotropy = 1;
+    uint32_t min_level = 0, max_level = 0, anisotropy = 1;  // min_level: D3DTSS_MAXMIPLEVEL
     bool operator==(const SamplerDesc&) const = default;
 };
 
@@ -221,6 +222,8 @@ public:
     // Reads a frame buffer back: the front buffer (the last frame presented)
     // or the back buffer as drawn so far.
     virtual Image read_front_buffer() = 0;
+    // The front buffer as rendered, at the render resolution (read_front_buffer gives it at the game's size).
+    virtual Image read_front_buffer_full() { return read_front_buffer(); }
     virtual Image read_back_buffer() = 0;
     // Frame buffer `index` (0 … back_buffers, as back_index and front_index
     // number them), read back or written from the CPU: on the Xbox they're
