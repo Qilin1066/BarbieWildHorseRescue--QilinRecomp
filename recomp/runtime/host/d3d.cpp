@@ -52,6 +52,9 @@
 #include "path.hpp"
 #include "settings.hpp"
 #include "strf.hpp"
+#if defined(QILIN_IOS)
+#include "ios.hpp"
+#endif
 
 namespace qilin::host {
 namespace {
@@ -479,6 +482,10 @@ void init_device_state(rt::Context& c) {
     host::call_guest(c, 0x16C5D0, {});
 }
 
+#if defined(QILIN_IOS)
+void ios_pause(std::chrono::milliseconds t);
+#endif
+
 void create_device(rt::Context& c) {
     const uint32_t pp = arg(c, 4), out = arg(c, 5);
     if (g_device) unmodelled("Direct3D_CreateDevice", "creating a second device");
@@ -530,8 +537,16 @@ void create_device(rt::Context& c) {
         std::fflush(stdout);
         std::fprintf(stderr, "qilin: can't start the renderer: %s\n", error.c_str());
         host::shutdown_player();  // the sound and controllers, which are up already
+#if defined(QILIN_IOS)
+        platform::ios::show_fatal(("The game can't draw: " + error).c_str());
+#endif
         std::exit(3);
     }
+#if defined(QILIN_IOS)
+    // From here the app's going to the background waits for the game to
+    // park (window.hpp), giving it the processor to get there.
+    if (platform::Window* w = d->config.window) w->set_park_pause([] { ios_pause(std::chrono::milliseconds(5)); });
+#endif
     for (int k = 0; k < 3; ++k)
         for (int i = 0; i < 256; ++i) d->gamma[k][i] = uint8_t(i);
     if (d->config.settings) apply_settings(*d, *d->config.settings);
@@ -588,6 +603,10 @@ void get_display_mode(rt::Context& c) {
 
 void pump_window(const Device& d);
 std::pair<uint32_t, uint32_t> surface_size(const rt::Context& c, uint32_t surf);
+#if defined(QILIN_IOS)
+bool parked_now(Device& d);
+void park_in_background(Device& d);
+#endif
 
 // VOID D3DDevice_KickPushBuffer(): the original (0x167260) has the GPU start
 // on the commands queued so far (CDevice_KickOff). Draws reach the renderer
@@ -638,6 +657,9 @@ void get_overlay_update_status(rt::Context& c) {
 void update_overlay(rt::Context& c) {
     const char* fn = "D3DDevice_UpdateOverlay";
     Device& d = device(fn);
+#if defined(QILIN_IOS)
+    park_in_background(d);
+#endif
     const uint32_t surf = arg(c, 0), src = arg(c, 1), dst = arg(c, 2), keyed = arg(c, 3), key = arg(c, 4) & 0xFFFFFFu;
     d.overlay_vblank = vblanks_elapsed(d);
     if (!surf || !src || !dst) unmodelled(fn, "a null surface or rectangle");
@@ -1005,6 +1027,64 @@ void pump_window(const Device& d) {
     }
 }
 
+#if defined(QILIN_IOS)
+// A pause in a loop that holds the game still (parked in the background, or
+// under the settings menu). The window's events, the app's coming and going
+// among them, are read by the host's first thread (run.cpp's last loop),
+// which needs the guest's processor to do it; this game draws from another
+// thread (the title's main thread, which XAPI's start-up creates). So the
+// pause is the guest's kind, which hands the processor on: a host sleep here
+// would keep it, and the events would never be read again.
+void ios_pause(std::chrono::milliseconds t) { host::sched::sleep_until(host::clock::now() + t); }
+
+// iPadOS allows no GPU work in the background (platform::Window's
+// in_background, from SDL's "will enter background" to "did enter
+// foreground"). parked_now: whether the app is there, having let what was
+// submitted finish the first time it's asked (the renderer's park), and said
+// so to the window (whose "did enter background" waits for it).
+bool parked_now(Device& d) {
+    platform::Window* w = d.config.window;
+    if (!w) return false;
+    static bool parked = false;
+    if (w->in_background()) {
+        if (!parked) {
+            d.renderer->park(true);
+            parked = true;
+            w->set_parked(true);
+        }
+        return true;
+    }
+    if (parked) {
+        parked = false;
+        d.renderer->park(false);
+        w->set_parked(false);
+    }
+    return false;
+}
+
+// At a frame's end (Swap, a movie's frame): in the background the game
+// stands still here until the app is in front again, its sound paused and
+// the time it was away taken off its clocks (its vblanks, its frame timer,
+// the sound's), as the settings menu does. The window's images are made
+// again at the next present (the renderer's park).
+void park_in_background(Device& d) {
+    if (!parked_now(d)) return;
+    if (d.config.input) d.config.input->stop_rumble();
+    const auto paused = host::clock::now();
+    pause_audio(true);
+    while (parked_now(d)) {
+        pump_window(d);  // (where the drawing thread is the events' own)
+        ios_pause(std::chrono::milliseconds(20));
+    }
+    pause_audio(false);
+    d.epoch += host::clock::now() - paused;
+    host::tsc_skip(std::chrono::duration_cast<std::chrono::nanoseconds>(host::clock::now() - paused));
+    d.last_shown = {};
+    d.frame_began = {};
+    if (d.menu) d.menu->restart_frame_times();
+}
+#endif
+
 // Each frame over 50 ms is logged (stderr, which the player kit keeps in
 // run.log), with where its time went: the game's own work up to Swap
 // (and, within it, pipelines the GPU's compiler made for its draws and
@@ -1039,6 +1119,9 @@ void swap(rt::Context& c) {
         ret(c, d.swaps, 4);
         return;
     }
+#if defined(QILIN_IOS)
+    park_in_background(d);
+#endif
     // The surface objects by role, as the device's array holds them: the
     // back buffer, the front buffer, the next (with two back buffers).
     const uint32_t n_fb = uint32_t(d.frame_buffers.size()), was_back = d.renderer->back_index();
@@ -1109,9 +1192,19 @@ void swap(rt::Context& c) {
         pause_audio(true);
         while (d.menu->open()) {
             pump_window(d);
+#if defined(QILIN_IOS)
+            if (parked_now(d)) {
+                ios_pause(std::chrono::milliseconds(20));
+                continue;
+            }
+            d.menu->tick();
+            d.renderer->present_again();
+            ios_pause(std::chrono::milliseconds(15));  // the events' thread takes its turn (ios_pause)
+#else
             d.menu->tick();
             d.renderer->present_again();
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
+#endif
         }
         pause_audio(false);
         d.epoch += host::clock::now() - paused;  // (no time passes in virtual time)
@@ -4331,6 +4424,9 @@ void register_d3d(const D3dConfig& config) {
         Device& d = *g_device;
         pump_window(d);
         // Pixels the title writes into a frame buffer while it waits (no draws, no Swap).
+#if defined(QILIN_IOS)
+        if (d.config.window && d.config.window->in_background()) return;
+#endif
         const auto now = host::clock::now();
         if (!d.cpu_frames.empty() && now - d.cpu_frames_checked >= std::chrono::milliseconds(16)) {
             d.cpu_frames_checked = now;
