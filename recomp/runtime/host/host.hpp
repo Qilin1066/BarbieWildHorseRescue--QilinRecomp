@@ -147,6 +147,7 @@ void register_game_fixes();
 // Direct3D (d3d.cpp), over the Vulkan renderer.
 struct D3dConfig {
     std::string dump_dir;     // write each presented frame there as frame_NNNNN.png (--dump-frames)
+    uint64_t dump_every = 1;  // with dump_dir, only every this many frames (--dump-every)
     uint64_t max_frames = 0;  // stop after this many frames, 0 for never (--frames)
     int gpu = -1;             // Vulkan device index, -1 for the best one (--gpu)
     std::string pipeline_cache;  // the renderer's compiled pipelines between runs, in the data directory
