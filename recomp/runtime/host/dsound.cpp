@@ -168,6 +168,7 @@ struct DirectSound {
             wake.notify_all();
             mixer.join();
         }
+        if (wav && !wav->close()) std::fprintf(stderr, "qilin: %s: %s\n", dump_path.c_str(), wav->error().c_str());
         wav.reset();
         out = nullptr;
     }
@@ -283,7 +284,10 @@ void mix_block(DirectSound& d, uint32_t n) {
         d.stereo[2 * i + 1] = fr[i] + fc[i] * 0.70710678f + br[i];
     }
     d.limiter.process(d.stereo.data(), n);
-    if (d.wav) d.wav->write(d.stereo.data(), n);
+    if (d.wav && !d.wav->write(d.stereo.data(), n)) {
+        std::fprintf(stderr, "qilin: %s: %s; capture stopped, playback continues\n", d.dump_path.c_str(), d.wav->error().c_str());
+        d.wav.reset();
+    }
     for (float x : d.stereo) d.peak = std::max(d.peak, std::fabs(x));
     const float v = d.volume;
     if (d.out && d.out->channels() == 6) {
@@ -467,7 +471,10 @@ void direct_sound_create(rt::Context& c) {
         if (!host::clock::is_virtual()) d.mixer = std::thread(mixer_thread);
         if (!d.dump_path.empty()) {
             d.wav = std::make_unique<audio::WavWriter>(d.dump_path);
-            if (!d.wav->ok()) std::fprintf(stderr, "qilin: can't write %s\n", d.dump_path.c_str());
+            if (!d.wav->ok()) {
+                std::fprintf(stderr, "qilin: %s: %s\n", d.dump_path.c_str(), d.wav->error().c_str());
+                d.wav.reset();
+            }
         }
         std::printf("qilin_run: DirectSound: %u Hz software mix on its own thread, to %s%s%s\n", audio::kOutputRate,
                     d.out && d.out->channels() == 6 ? "5.1" : "stereo", d.wav ? ", written to " : "", d.wav ? d.dump_path.c_str() : "");
