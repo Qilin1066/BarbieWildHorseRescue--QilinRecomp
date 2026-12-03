@@ -8,6 +8,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - **A sound device setting** (the settings menu's Game page, `device` under `[sound]`): the playback device by name, or the system's default, which is followed when it changes. From the next start. From GBTGhoulies 0.43.0.
 
+### Changed
+
+- **Texture memory and frame read-back, as GBTGhoulies' renderer.** Textures' memory comes out of shared 16 MB blocks instead of one allocation from the driver each (GBTGhoulies measured 0.3 to 0.4 ms saved per new texture on Windows), and a frame read back for `--dump-frames` is copied out of cached host memory in one pass (a 3200x1440 frame took 2 s to read from write-combined memory on a GTX 1080 Ti). `Renderer::read_front_buffer_full` and the sampler's `min_level` (D3DTSS_MAXMIPLEVEL) come with the file; nothing sets the second yet. From GBTGhoulies 0.42 to 0.49.
+
 ### Fixed
 
 - **Sound that stopped for good when the playback device went away** (headphones unplugged, a driver restarting, no device at the start): the output is opened again once a second while the game mixes, every SDL call is checked, and a device that stops taking samples for a second is treated the same way. Before, the first failure left the run silent until the game was started again. From GBTGhoulies 0.44.0 (`platform/audio_out.cpp`, now the same file as GBTGhoulies' and The Simpsons: Road Rage's).
@@ -23,6 +27,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - **Virtual memory at its edges.** `NtAllocateVirtualMemory` answered success when the commit after a new reservation failed, leaving the game with memory it couldn't use and a reservation nobody owned; the reservation is now taken back and the call fails. A range ending past 4 GB wrapped in 32 bits; it is refused. A reservation at a fixed base rounded the base down to 64 KB without covering the end of the range asked for. `NtFreeVirtualMemory` with MEM_DECOMMIT now gives the caller the page-aligned range it decommitted, and a size of 0 is the whole reservation only from its base. From GBTGhoulies 0.46.0, with its tests.
 - **The final combiner's arithmetic.** `V1R0_SUM` is the signed sum of its two inputs (they were clamped to 0..1 before being added, so a negative term could not cancel), the final combiner's inputs are not clamped before its own arithmetic (the sum may pass 1 until then), and the alpha of `V1R0_SUM` and `EF_PROD` is 0, as on the NV2A. From GBTGhoulies 0.49.0.
 - **Vertex programs: LOG of 0 or infinity, and LIT with no highlight.** LOG's mantissa was 0/0 or infinity/infinity (NaN) for those operands; it is 1, as the hardware's. LIT took `pow(0, power)`, which SPIR-V leaves undefined (NaN on some GPUs), when N.H was 0; there is no specular term unless it is above 0. From GBTGhoulies 0.49.0.
+- **A swapchain semaphore used again too soon.** An image acquired early with one submission slot's semaphore and presented from the other, after a flush in between, left that semaphore's wait still queued when its slot acquired again (Vulkan's VUID-vkAcquireNextImageKHR-semaphore-01779; possible with vsync and low latency together). Acquire semaphores now come from their own pool and go back to it only when the submission that waited on them has finished. From GBTGhoulies 0.42.2.
+- **Two passes into the same image with nothing ordering them.** A pass that ended and one that began on an attachment whose layout didn't change had no barrier between them (dynamic rendering has no implicit dependency), so the second could start before the first's writes were done. From GBTGhoulies 0.49.0.
+- **A draw's data in the wrong submission after the descriptor pool filled.** When a draw's texture set was the one that made the pool roll over to the other submission slot, its vertices, indices and uniforms had already been put in the first slot's ring; they are uploaded after the roll-over now. From GBTGhoulies 0.49.0, with its test (a small pool, `Config::descriptor_sets`).
 
 ## [0.17.1] - 2026-11-29
 
