@@ -161,6 +161,15 @@ public:
         end_pass();
         submit();
     }
+    void park(bool parked) override {
+        if (!parked) {
+            swap_stale_ = true;  // the layer may have changed while away
+            return;
+        }
+        flush();
+        drop_early_image();
+        vkDeviceWaitIdle(device_);
+    }
     uint32_t create_texture(const TextureData& data) override;
     void destroy_texture(uint32_t id) override;
     bool arena_alloc(uint64_t bytes, uint64_t* offset, void** write) override;
