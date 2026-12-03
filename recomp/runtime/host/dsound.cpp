@@ -384,9 +384,9 @@ void deliver(rt::Context& c) {
         }
     }
     // Outside the lock: the event can switch threads, the callback is guest code.
-    for (uint32_t e : events) sched::set_event(e);
+    for (uint32_t e : events) sched::set_event(e, 0);  // (no boost: as before; this build's increment unread)
     for (const Call& k : calls) {
-        if (k.event) sched::set_event(k.event);  // as KeSetEvent: what waits on it wakes
+        if (k.event) sched::set_event(k.event, 0);  // as KeSetEvent: what waits on it wakes
         if (k.callback) call_guest(c, k.callback, {k.context, k.packet_context, k.status});
     }
 }
