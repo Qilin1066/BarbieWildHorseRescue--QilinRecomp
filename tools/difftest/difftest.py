@@ -23,6 +23,10 @@ lifted function in a call tree is compared, whatever its callees are.
 Usage:
   difftest.py --qilin build/qilin --xbe default.xbe [--work /tmp/qd]
               [--trials 24] [--only ADDR] [--cxx g++-14] [--sanitize]
+              [--jobs N] [--build-jobs N]
+
+Written for Linux (GCC or Clang); it also runs on Windows with a Clang that
+makes DLLs (`python -m ziglang c++` behind a .bat wrapper as --cxx).
 
 Exit status 1 if any function mismatches. Needs: pip install unicorn mpmath
 """
@@ -34,13 +38,17 @@ import math
 import mmap
 import os
 import random
-import resource
 import struct
 import subprocess
 import sys
 import threading
 import time
 from collections import Counter
+
+try:
+    import resource  # POSIX: the workers' peak memory in the log
+except ImportError:
+    resource = None
 
 import mpmath  # pip install mpmath: the reference for x87 transcendentals (EmuFixups)
 
@@ -55,6 +63,8 @@ from unicorn.x86_const import (UC_X86_REG_CR0, UC_X86_REG_CR4, UC_X86_REG_CS, UC
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+
+LIB_NAME = "difftest.dll" if os.name == "nt" else "libdifftest.so"
 
 MEM_SIZE = 64 << 20
 SCRATCH = 0x01000000
@@ -240,7 +250,7 @@ def build(args, work):
     srcs.append(os.path.join(ROOT, "recomp", "runtime", "dispatch.cpp"))
     # Production optimisation level and FP rules; warnings are errors, so a
     # generator regression that produces sloppy C++ fails here too.
-    flags = ["-std=c++23", "-O2", "-fPIC", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
+    flags = ["-std=c++23", "-O2", *([] if os.name == "nt" else ["-fPIC"]), "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
              "-DQILIN_CHECKED_MEMORY", "-DQILIN_TRACE_WRITES", "-DQILIN_TEST_HOOKS",
              "-I", os.path.join(ROOT, "recomp", "runtime")]
     if args.sanitize:
@@ -253,9 +263,9 @@ def build(args, work):
         subprocess.run([args.cxx, *flags, "-c", src, "-o", obj], check=True)
         return obj
 
-    with cf.ThreadPoolExecutor(os.cpu_count() or 2) as ex:
+    with cf.ThreadPoolExecutor(args.build_jobs) as ex:
         objs = list(ex.map(cc, srcs))
-    lib = os.path.join(work, "libdifftest.so")
+    lib = os.path.join(work, LIB_NAME)
     link = ["-fsanitize=undefined"] if args.sanitize else []
     subprocess.run([args.cxx, "-shared", *link, "-o", lib, *objs], check=True)
     return img, lib
@@ -1056,7 +1066,7 @@ def worker(job):
     """Run all trials for a slice of functions in this process, on a thread
     with a large stack: lifted code recurses on the host stack as deeply as
     the guest does, and the harness stops runaway recursion at a fixed depth."""
-    threading.stack_size(512 << 20)
+    threading.stack_size((255 if os.name == "nt" else 512) << 20)  # Python on Windows: under 256 MB
     out = []
     t = threading.Thread(target=lambda: out.append(worker_body(job)))
     t.start()
@@ -1096,7 +1106,7 @@ def worker_body(job):
                 if time.time() - t0 > args.fn_seconds:
                     per[f]["timeout"] += 1
                     break
-            log.write(f"{f:08X} v{v} {dict(per[f])} rss={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 10}MB\n")
+            log.write(f"{f:08X} v{v} {dict(per[f])} rss={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 10 if resource else '?'}MB\n")
             log.flush()
     return per, first_fail
 
@@ -1115,11 +1125,13 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0, help="test only the first N functions")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
+    ap.add_argument("--build-jobs", type=int, default=os.cpu_count() or 1,
+                    help="parallel compiles of the lifted code (each can take a gigabyte or more)")
     ap.add_argument("--fn-seconds", type=float, default=3.0, help="time cap per function per variant")
     ap.add_argument("--sanitize", action="store_true", help="build the lifted code with UBSan (use GCC)")
     args = ap.parse_args()
     os.makedirs(args.work, exist_ok=True)
-    lib = os.path.join(args.work, "libdifftest.so")
+    lib = os.path.join(args.work, LIB_NAME)
     img = os.path.join(args.work, "image.bin")
     if not (args.reuse and os.path.exists(lib) and os.path.exists(img)):
         img, lib = build(args, args.work)
