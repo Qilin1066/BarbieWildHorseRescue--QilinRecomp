@@ -385,11 +385,15 @@ std::string disc_folder_in_documents() {
 // first thing: 4 GB reserved, RAM at 0 and at the kernel's two windows (the
 // Mach memory entry guest_ram.cpp maps on iOS), a byte written through each
 // seen through the others, in RAM's first and last pages; and a page of the
-// virtual memory above RAM committed, written and freed.
+// virtual memory above RAM committed, written and freed. Through a volatile
+// pointer: the compiler knows nothing of two addresses being one page, and
+// with a plain one it answered the comparisons itself, from the last value
+// it had stored at each address (the first three runs of this test in CI
+// failed that way, whatever the mapping).
 bool self_test_memory() {
     std::string why;
     const uint32_t ram = host::kRetailRamMb << 20;
-    uint8_t* const base = host::map_guest_ram(ram, &why);
+    volatile uint8_t* const base = host::map_guest_ram(ram, &why);
     if (!base) {
         std::fprintf(stderr, "QILIN_IOS_SELFTEST: guest memory: %s\n", why.c_str());
         return false;
