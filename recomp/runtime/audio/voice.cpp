@@ -8,6 +8,14 @@
 #include "audio.hpp"
 #include "path.hpp"
 
+// The mix is the same sample for sample on every platform: no multiply-add
+// contraction (Clang contracts within a statement by default, and on AArch64
+// would fuse the resampler's and the filters' sums; MSVC doesn't contract
+// under /fp:precise; GCC takes -ffp-contract=off only on its command line).
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 namespace qilin::audio {
 
 uint32_t Format::block_bytes() const {
@@ -383,10 +391,10 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
         // negated): positive delays the left ear. (Checked against the
         // filters over five minutes of play: in 7.96 million blocks with a
         // delay, the delayed ear's filter was the quieter one every time.)
-        const int far = three_d.itd > 0 ? 0 : 1;
+        const int far_ear = three_d.itd > 0 ? 0 : 1;  // (not `far`: a macro once a Windows header is in reach)
         hrtf_out_.assign(size_t(frames) * 2, 0.0f);
         for (int e = 0; e < 2; ++e) {
-            const uint32_t delay = e == far ? itd : 0;
+            const uint32_t delay = e == far_ear ? itd : 0;
             float* o = &hrtf_out_[size_t(e) * frames];
             for (uint32_t i = 0; i < frames; ++i) {
                 float acc = 0.0f;

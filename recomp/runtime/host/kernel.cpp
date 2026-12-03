@@ -142,22 +142,30 @@ void nt_allocate_virtual_memory(rt::Context& c) {
             status = base ? kStatusConflictingAddresses : kStatusNoMemory;
             if (!base) out_of_memory("NtAllocateVirtualMemory", size);
         } else {
-            if (type & kMemCommit) v.commit(at, bytes, protect);
-            st(c, pbase, at);
-            st(c, psize, bytes);
+            // A commit that fails takes its reservation back with it: never
+            // success with memory that can't be used, nor a reservation orphaned.
+            if ((type & kMemCommit) && !v.commit(at, bytes, protect)) {
+                v.release(at);
+                status = kStatusConflictingAddresses;
+            } else {
+                st(c, pbase, at);
+                st(c, psize, bytes);
+            }
         }
     } else {  // commit inside an existing reservation
         VirtualMemory& v = space_of(base);
         const uint32_t first = base & ~(VirtualMemory::kPage - 1);
-        const uint32_t end = uint32_t((uint64_t(base) + size + VirtualMemory::kPage - 1) & ~uint64_t(VirtualMemory::kPage - 1));
-        if (&v == &virtual_memory() && !physical_room(v.uncommitted_bytes(base, size))) {
+        const uint64_t end = (uint64_t(base) + size + VirtualMemory::kPage - 1) & ~uint64_t(VirtualMemory::kPage - 1);
+        if (end > uint64_t(UINT32_MAX) || end <= first) {  // past the address space
+            status = kStatusInvalidParameter;
+        } else if (&v == &virtual_memory() && !physical_room(v.uncommitted_bytes(base, size))) {
             out_of_memory("NtAllocateVirtualMemory (commit)", size);
             status = kStatusNoMemory;
         } else if (!v.commit(base, size, protect)) {
             status = kStatusConflictingAddresses;
         } else {
             st(c, pbase, first);
-            st(c, psize, end - first);
+            st(c, psize, uint32_t(end - first));
         }
     }
     ret(c, status, 20);
@@ -177,7 +185,15 @@ void nt_free_virtual_memory(rt::Context& c) {
             st(c, psize, bytes);
         }
     } else if (type == kMemDecommit) {
-        if (!v.decommit(base, size)) status = kStatusMemoryNotAllocated;
+        if (!v.decommit(base, size)) {
+            status = kStatusMemoryNotAllocated;
+        } else {  // the range decommitted, in whole pages, back to the caller
+            const uint32_t first = base & ~(VirtualMemory::kPage - 1);
+            const uint64_t end = size ? (uint64_t(base) + size + VirtualMemory::kPage - 1) & ~uint64_t(VirtualMemory::kPage - 1)
+                                      : uint64_t(base) + v.region_size(base);
+            st(c, pbase, first);
+            st(c, psize, uint32_t(end - first));
+        }
     } else {
         status = kStatusInvalidParameter;
     }
@@ -386,6 +402,11 @@ constexpr StatusMap kDosErrors[] = {
     {0xC0000033, 123}, {0xC0000034, 2},   {0xC0000035, 183}, {0xC000003A, 3},   {0xC0000043, 32},
     {0xC000007F, 112}, {0xC00000A0, 487}, {0xC00000A2, 19}, {0xC00000BA, 5},   {0xC0000101, 145}, {0xC0000103, 267},
     {0xC0000120, 995},
+    // Statuses the runtime returns only to a call made wrongly (too short a
+    // buffer, a handle of another type, a mutant released by a thread that
+    // doesn't own it, a thread resumed past its limit): XAPI turns them into
+    // its last error like any other.
+    {0xC0000004, 24},  {0xC0000024, 6},   {0xC0000046, 288}, {0xC000004A, 156},
 };
 uint32_t dos_error(uint32_t status) {
     const auto it = std::ranges::find(kDosErrors, status, &StatusMap::status);

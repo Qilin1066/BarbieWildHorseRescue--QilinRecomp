@@ -56,6 +56,8 @@ struct CombinerSetup {
     // take the position within the point, (0, 0) top left to (1, 1), for
     // their texture coordinates; stage 3 keeps its own.
     uint32_t point_sprite = 0;
+    // D3DTSS_ALPHAKILL per stage (bit n for stage n): pixels whose texel there has alpha 0 are discarded.
+    uint32_t alpha_kill = 0;
     // Two-sided lighting (the GPU's method 0x17C4): v0 and v1 are the back
     // colours (kVaryB0, kVaryB1) on triangles facing away. 0 off, 1 when the
     // pipeline's front faces (gl_FrontFacing) are the game's, 2 when they

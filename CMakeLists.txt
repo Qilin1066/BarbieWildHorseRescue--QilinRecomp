@@ -35,6 +35,9 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND CMAKE_CXX_COMPILER_VERSIO
 elseif(MSVC AND MSVC_VERSION LESS 1940)
     message(FATAL_ERROR "MSVC ${MSVC_VERSION} is too old: needs Visual Studio 2022 17.10 or newer")
 endif()
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "64-bit hosts only (see docs/roadmap-and-design-targets.md)")
+endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
 option(QILIN_REQUIRE_LAUNCHER_TESTS "Require the launcher's build test (CI): a native build, not a cross-compile" OFF)
@@ -176,10 +179,15 @@ add_test(NAME qilin_x87_consistency COMMAND qilin_x87_consistency 200000)
 add_library(qilin_volk STATIC third_party/volk/volk.c)
 target_include_directories(qilin_volk PUBLIC third_party/volk third_party/vulkan-headers/include)
 target_link_libraries(qilin_volk PUBLIC ${CMAKE_DL_LIBS})
+# The player's files (settings, pipeline cache, save history), replaced whole
+# through a checked, synced temporary (recomp/runtime/platform/file_store.hpp).
+add_library(qilin_file_store STATIC recomp/runtime/platform/file_store.cpp)
+target_include_directories(qilin_file_store PUBLIC recomp/runtime/platform)
+target_link_libraries(qilin_file_store PRIVATE qilin_warnings)
 add_library(qilin_gfx STATIC recomp/runtime/gfx/renderer.cpp recomp/runtime/gfx/fsr/fsr_constants.cpp recomp/runtime/gfx/png.cpp recomp/runtime/gfx/vsh.cpp
     recomp/runtime/gfx/spirv.cpp recomp/runtime/gfx/nv2a_vs.cpp recomp/runtime/gfx/nv2a_ps.cpp recomp/runtime/gfx/texture.cpp)
 target_include_directories(qilin_gfx PUBLIC recomp/runtime/gfx PRIVATE recomp/runtime)
-target_link_libraries(qilin_gfx PUBLIC qilin_volk PRIVATE qilin_warnings)
+target_link_libraries(qilin_gfx PUBLIC qilin_volk qilin_file_store PRIVATE qilin_warnings)
 add_executable(qilin_gfx_tests recomp/runtime/gfx/gfx_tests.cpp)
 target_link_libraries(qilin_gfx_tests PRIVATE qilin_gfx qilin_warnings)
 add_test(NAME qilin_gfx_tests COMMAND qilin_gfx_tests)
@@ -189,6 +197,15 @@ set_tests_properties(qilin_gfx_tests PROPERTIES SKIP_RETURN_CODE 77)
 add_library(qilin_audio STATIC recomp/runtime/audio/voice.cpp recomp/runtime/audio/reverb.cpp)
 target_include_directories(qilin_audio PUBLIC recomp/runtime/audio PRIVATE recomp/runtime)
 target_link_libraries(qilin_audio PRIVATE qilin_warnings)
+# The mix is exact on every processor only without fused multiply-adds (GCC
+# fuses by default in GNU mode; Clang is also held by voice.cpp's pragma).
+# qilin_runtime's -ffp-contract=off is an INTERFACE option this library
+# doesn't link, so it is given here.
+if(MSVC)
+    target_compile_options(qilin_audio PRIVATE /fp:precise)
+else()
+    target_compile_options(qilin_audio PRIVATE -ffp-contract=off -fno-fast-math)
+endif()
 add_executable(qilin_audio_tests recomp/runtime/audio/audio_tests.cpp)
 target_link_libraries(qilin_audio_tests PRIVATE qilin_audio qilin_warnings)
 add_test(NAME qilin_audio_tests COMMAND qilin_audio_tests)
@@ -235,7 +252,7 @@ find_package(Threads REQUIRED)
 add_library(qilin_platform STATIC recomp/runtime/platform/window.cpp recomp/runtime/platform/input.cpp recomp/runtime/platform/settings.cpp
     recomp/runtime/platform/audio_out.cpp)
 target_include_directories(qilin_platform PUBLIC recomp/runtime/platform PRIVATE recomp/runtime)
-target_link_libraries(qilin_platform PUBLIC SDL3::SDL3 PRIVATE qilin_warnings)
+target_link_libraries(qilin_platform PUBLIC SDL3::SDL3 qilin_file_store PRIVATE qilin_warnings)
 
 # ---- The settings menu: Dear ImGui (MIT, vendored as ApbArcade--QilinRecomp has it) over the window ----
 add_library(qilin_imgui STATIC
@@ -265,6 +282,20 @@ add_executable(qilin_settings_tests recomp/runtime/platform/settings_tests.cpp)
 target_include_directories(qilin_settings_tests PRIVATE recomp/runtime)
 target_link_libraries(qilin_settings_tests PRIVATE qilin_platform qilin_warnings)
 add_test(NAME qilin_settings_tests COMMAND qilin_settings_tests)
+# The scripts a player double-clicks through the .bat files, parsed on every
+# machine with PowerShell: a syntax error there is found here, not by a player.
+find_program(QILIN_POWERSHELL NAMES pwsh powershell)
+if(QILIN_POWERSHELL)
+    add_test(NAME qilin_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+             -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
+endif()
+# The player's files replaced whole, rumble stopped, a fifth controller taking a
+# freed port, the sound output through an outage (SDL's virtual controllers and
+# dummy audio: no window, device or game files).
+add_executable(qilin_platform_tests recomp/runtime/platform/platform_tests.cpp)
+target_include_directories(qilin_platform_tests PRIVATE recomp/runtime)
+target_link_libraries(qilin_platform_tests PRIVATE qilin_platform qilin_warnings)
+add_test(NAME qilin_platform_tests COMMAND qilin_platform_tests)
 
 # The downloads' launcher, `Play Wild Horse Rescue` (Windows: .exe; macOS: the
 # app's program): Dear ImGui over SDL_Renderer, with the vendored Dear ImGui's
@@ -315,8 +346,13 @@ function(qilin_runner target)   # ARGN: the generated sources
         # under Visual Studio's own generator the files compiled in parallel.
         target_compile_options(${target} PRIVATE /bigobj /permissive- /utf-8 /Zc:__cplusplus /Zc:preprocessor)
         target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+        # QILIN_MSVC_MP caps the files compiled at once: each lifted file
+        # takes about a gigabyte to compile, and an unbounded /MP on a
+        # 16-thread machine ran a 32 GB one out of memory (The Simpsons:
+        # Road Rage's measurement, the same generated code's shape).
+        set(QILIN_MSVC_MP 6 CACHE STRING "Lifted files MSVC compiles at once (/MP<n>)")
         if(CMAKE_GENERATOR MATCHES "Visual Studio")
-            target_compile_options(${target} PRIVATE /MP)
+            target_compile_options(${target} PRIVATE /MP${QILIN_MSVC_MP})
         endif()
     endif()
 endfunction()
@@ -364,7 +400,7 @@ if(QILIN_PLAYER_KIT)
         target_compile_definitions(wildhorse_kit_main PRIVATE QILIN_CHECKED_MEMORY)
     endif()
     target_link_libraries(wildhorse_kit_main PRIVATE qilin_host qilin_xbe qilin_warnings)
-    set(kit_libraries wildhorse_kit_main qilin_host qilin_ui qilin_imgui qilin_gfx qilin_audio qilin_platform qilin_xbe qilin_volk SDL3-static)
+    set(kit_libraries wildhorse_kit_main qilin_host qilin_ui qilin_imgui qilin_gfx qilin_audio qilin_platform qilin_file_store qilin_xbe qilin_volk SDL3-static)
     set(kit_dir "${CMAKE_BINARY_DIR}/kit")
     set(kit_archive "${kit_dir}/libwildhorse_kit.a")
     if(APPLE)

@@ -187,8 +187,8 @@ inline uint64_t packuswb(uint64_t a, uint64_t b) {
 // pmaddwd: each pair of signed 16-bit products summed into a 32-bit lane.
 inline uint64_t pmaddwd(uint64_t a, uint64_t b) {
     auto w = [](uint64_t v, int k) { return int32_t(int16_t(uint16_t(v >> (16 * k)))); };
-    const uint32_t lo = uint32_t(w(a, 0) * w(b, 0) + w(a, 1) * w(b, 1));
-    const uint32_t hi = uint32_t(w(a, 2) * w(b, 2) + w(a, 3) * w(b, 3));
+    const uint32_t lo = uint32_t(w(a, 0) * w(b, 0)) + uint32_t(w(a, 1) * w(b, 1));  // unsigned: 0x8000 * 0x8000 twice wraps, as the CPU's
+    const uint32_t hi = uint32_t(w(a, 2) * w(b, 2)) + uint32_t(w(a, 3) * w(b, 3));
     return uint64_t(lo) | uint64_t(hi) << 32;
 }
 // Arithmetic shifts: past the lane's width, every bit the sign.
@@ -666,8 +666,13 @@ inline double fyl2x(double y, double x) {  // y * log2(x)
     const double r = y * l;
     return r == r ? r : x87_nan(y, x);
 }
-// fsin, fcos, fptan leave operands of magnitude 2^63 or more unchanged (C2 = 1).
-inline bool x87_trig_in_range(double a) { return std::fabs(a) < 9223372036854775808.0; }
+// fsin, fcos, fsincos and fptan leave a finite operand of magnitude 2^63 or
+// more unchanged (C2 = 1). A NaN or an infinity is in range: an invalid
+// operation, whose NaN results are written (and pushed) like any others.
+inline bool x87_trig_in_range(double a) {
+    const double m = std::fabs(a);
+    return !(m >= 0x1p63) || m == std::numeric_limits<double>::infinity();
+}
 
 // Round to an integer by the control word's rounding mode (fist, frndint).
 inline double x87_round(uint32_t cw, double a) {
