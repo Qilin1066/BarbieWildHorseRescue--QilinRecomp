@@ -236,7 +236,7 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
     auto sample = [&](uint32_t i, uint32_t dims, Id coords) {  // coords: vec2, vec3 or (cube) vec3; 0 with no texture
         if (!s.texture_dims[i]) return p.zero4;
         const Id sampler_type = dims == 6 ? b.t_sampler_cube() : dims == 3 ? b.t_sampler3d() : b.t_sampler2d();
-        const Id smp = b.load(sampler_type, b.sampler(sampler_type, 0, 2 + i));
+        const Id smp = b.load(sampler_type, b.sampler(sampler_type, 1, i));
         if (dims == 2) {
             const Id scale = p.uniform(kFsTexScale + i);
             coords = b.op(op::FMul, b.t_vec(2), {coords, b.shuffle(b.t_vec(2), scale, scale, {0, 1})});
@@ -324,7 +324,7 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
         } else if ((m == kProject2d || m == kProject3d || m == kCubemap) && s.texture_dims[i]) {
             const uint32_t dims = s.texture_dims[i];
             const Id sampler_type = dims == 6 ? b.t_sampler_cube() : dims == 3 ? b.t_sampler3d() : b.t_sampler2d();
-            const Id sampler = b.sampler(sampler_type, 0, 2 + i);
+            const Id sampler = b.sampler(sampler_type, 1, i);
             const Id smp = b.load(sampler_type, sampler);
             if (m == kCubemap) {
                 result = b.op(op::ImageSampleImplicitLod, p.v4, {smp, b.shuffle(p.v3, t[i], t[i], {0, 1, 2})});
@@ -438,9 +438,10 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
         Id v1 = p.regs[kV1], r0 = p.regs[kR0];
         if (efgh & 0x40) v1 = b.op(op::FSub, p.v4, {p.one4, v1});
         if (efgh & 0x20) r0 = b.op(op::FSub, p.v4, {p.one4, r0});
-        // Signed values must cancel before the input mapping is applied.
+        // Signed values cancel before the input mapping is applied.
         Id sum = b.op(op::FAdd, p.v4, {v1, r0});
         if (efgh & 0x80) sum = p.clamp01(sum);
+        // RGB-only inputs: their alpha is 0, not whatever the sum's would be.
         p.regs[kV1R0Sum] = b.vec4(p.comp(sum, 0), p.comp(sum, 1), p.comp(sum, 2), b.c_float(0));
         p.regs[kEfProd] = p.zero4;
         const Id E = p.input(efgh >> 24 & 0xFF, false), F = p.input(efgh >> 16 & 0xFF, false);
@@ -448,7 +449,7 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
         p.regs[kEfProd] = b.vec4(p.comp(prod, 0), p.comp(prod, 1), p.comp(prod, 2), b.c_float(0));
     }
     const uint32_t abcd = s.final_abcd;
-    // Unclamped V1R0_SUM may exceed one until the final arithmetic.
+    // An unclamped V1R0_SUM may exceed one until the final arithmetic.
     auto fin = [&](uint32_t code, bool alpha) { return p.input(code & 0xFF, alpha); };
     const Id A = fin(abcd >> 24, false), B = fin(abcd >> 16, false), C = fin(abcd >> 8, false), D = fin(abcd, false);
     const Id G = fin(efgh >> 8, true);

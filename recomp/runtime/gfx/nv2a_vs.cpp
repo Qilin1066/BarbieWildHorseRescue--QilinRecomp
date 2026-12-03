@@ -140,10 +140,10 @@ struct Vs {
                 const Id l = b.ext(glsl::Log2, f, {t});
                 const Id e = b.ext(glsl::Floor, f, {l});
                 // The mantissa is 1 for 0 and infinity, as the hardware's (0/0 and inf/inf here otherwise).
-                const Id finite = b.op(op::LogicalAnd, boolean,
-                                       {b.op(op::FOrdGreaterThan, boolean, {t, b.c_float(0)}),
-                                        b.op(op::FOrdLessThan, boolean, {t, b.c_float(std::numeric_limits<float>::infinity())})});
-                const Id m = b.op(op::Select, f, {finite, b.op(op::FDiv, f, {t, b.ext(glsl::Exp2, f, {e})}), b.c_float(1)});
+                const Id finite_t = b.op(op::LogicalAnd, boolean,
+                                         {b.op(op::FOrdGreaterThan, boolean, {t, b.c_float(0)}),
+                                          b.op(op::FOrdLessThan, boolean, {t, b.c_float(std::numeric_limits<float>::infinity())})});
+                const Id m = b.op(op::Select, f, {finite_t, b.op(op::FDiv, f, {t, b.ext(glsl::Exp2, f, {e})}), b.c_float(1)});
                 return b.vec4(e, m, l, b.c_float(1));
             }
             case vsh::Ilu::Lit: {
