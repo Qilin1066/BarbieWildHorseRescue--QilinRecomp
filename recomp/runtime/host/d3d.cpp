@@ -1461,7 +1461,7 @@ uint32_t attribute_bytes(uint32_t format) {
     switch (type) {
         case 0: case 4: return size;        // UB_D3D, UB_OGL
         case 1: case 5: return 2 * size;    // S1, S32K
-        case 2: return 4 * size;            // F
+        case 2: return size == 7 ? 12 : 4 * size;  // F; size 7 is "3W" (D3DVSDT_FLOAT2H): three floats
         case 6: return 4 * size;            // CMP (11:11:10)
         default: return 0;
     }
@@ -1536,6 +1536,11 @@ void convert_attribute(const uint8_t* p, uint32_t format, float* out) {
             }
             break;
         case 2:  // F
+            if (size == 7) {  // 3W, D3DVSDT_FLOAT2H: (x, y, 0, w) from three floats
+                std::memcpy(&out[0], p, 8);
+                std::memcpy(&out[3], p + 8, 4);
+                break;
+            }
             for (uint32_t k = 0; k < size && k < 4; ++k) std::memcpy(&out[k], p + 4 * k, 4);
             break;
         case 6: {  // CMP: 11, 11 and 10 signed bits, normalized
@@ -2127,16 +2132,20 @@ Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, 
 std::pair<uint32_t, uint32_t> apply_target(rt::Context& c, Device& d, const char* fn) {
     if (!d.cpu_frames.empty()) flush_cpu_frames(c, d);
     const uint32_t target = ld(c, kDeviceStorage + kDevRenderTarget), depth = ld(c, kDeviceStorage + kDevDepth);
-    if (target == d.frame_buffers[d.renderer->back_index()]) {
-        d.renderer->set_render_target(0, gfx::Renderer::kDeviceDepth);
+    // The back buffer takes the depth surface asked for too (GBTGhoulies'
+    // 0.49.0): none when the game set none, the device's own (whatever its
+    // format), or another surface's, found below as for a texture.
+    const bool back = target == d.frame_buffers[d.renderer->back_index()];
+    if (back && (!depth || depth == d.depth)) {
+        d.renderer->set_render_target(0, depth ? gfx::Renderer::kDeviceDepth : 0);
         return {d.width, d.height};
     }
     for (uint32_t fb : d.frame_buffers)
-        if (fb == target) unmodelled(fn, "drawing into the front buffer");
+        if (fb == target && !back) unmodelled(fn, "drawing into the front buffer");
     const uint32_t format = ld(c, target + 12), fmt = (format >> 8) & 0xFF;
-    if (fmt != kFmtA8R8G8B8 && fmt != kFmtX8R8G8B8 && fmt != kFmtLinA8R8G8B8 && fmt != kFmtLinX8R8G8B8)
+    if (!back && fmt != kFmtA8R8G8B8 && fmt != kFmtX8R8G8B8 && fmt != kFmtLinA8R8G8B8 && fmt != kFmtLinX8R8G8B8)
         unmodelled(fn, strf("rendering into a surface of format %#x", fmt));
-    const auto [w, h] = surface_size(c, target);
+    const auto [w, h] = back ? std::pair<uint32_t, uint32_t>{d.width, d.height} : surface_size(c, target);
     // The depth buffer with it, at least its size (as D3D requires): the
     // device's is the renderer's own; another D24S8 surface gets a depth
     // target of its own, made the first time, by the guest address of its
@@ -2147,8 +2156,8 @@ std::pair<uint32_t, uint32_t> apply_target(rt::Context& c, Device& d, const char
         const auto [dw, dh] = surface_size(c, depth);
         const uint32_t dfmt = (ld(c, depth + 12) >> 8) & 0xFF;
         if (dw < w || dh < h || (dfmt != kFmtD24S8 && dfmt != kFmtLinD24S8))
-            unmodelled(fn, strf("a depth buffer (%08X, %ux%u, format %#x) with a texture as the render target (%ux%u)", depth, dw, dh,
-                                dfmt, w, h));
+            unmodelled(fn, strf("a depth buffer (%08X, %ux%u, format %#x) with %s as the render target (%ux%u)", depth, dw, dh, dfmt,
+                                back ? "the back buffer" : "a texture", w, h));
         if (depth == d.depth) {
             depth_id = gfx::Renderer::kDeviceDepth;
         } else {
@@ -2178,6 +2187,10 @@ std::pair<uint32_t, uint32_t> apply_target(rt::Context& c, Device& d, const char
             }
             depth_id = dt.id;
         }
+    }
+    if (back) {
+        d.renderer->set_render_target(0, depth_id);
+        return {w, h};
     }
     const uint32_t data = ld(c, target + 4);
     if (size_t(data) + size_t(w) * h * 4 > c.mem_size) unmodelled(fn, strf("a render target past the end of memory (%08X)", data));
@@ -2923,6 +2936,20 @@ constexpr uint32_t kRsTextureFactor = 148;
 constexpr uint32_t kTsColorOp = 12, kTsAlphaOp = 16, kTsResultArg = 20;
 constexpr uint32_t kOne = 0x20;  // the zero register, inverted: 1
 
+// The final combiner the original's fog flush sets when the texture stages
+// run without a pixel shader, and when a pixel shader has no final combiner
+// of its own (the device's +0x784 is 0: both of the flush's paths, 0x1708E0
+// and 0x17094E, test the handle at +0x780 and then that flag): with
+// fog, rgb = fog.a × r0 + (1 − fog.a) × fog colour; without, r0; r0 + the
+// specular colour (V1R0_SUM) in place of r0 with D3DRS_SPECULARENABLE;
+// alpha r0's, the sum clamped.
+void default_final_combiner(const rt::Context& c, gfx::nv2a::CombinerSetup& cs) {
+    auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
+    const bool specular = rs(kRsSpecularEnable) != 0;
+    cs.final_abcd = rs(kRsFogEnable) ? 0x130C0300u | (specular ? 0x20000u : 0u) : (specular ? 0x0Eu : 0x0Cu);
+    cs.final_efgh = 0x1C80u;
+}
+
 void fixed_function_combiners(rt::Context& c, const char* fn, gfx::nv2a::CombinerSetup& cs, std::vector<float>& fsu) {
     auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
     auto ts = [&](uint32_t stage, uint32_t i) { return ld(c, kTextureStateTable + 4 * (32 * stage + i)); };
@@ -2983,13 +3010,7 @@ void fixed_function_combiners(rt::Context& c, const char* fn, gfx::nv2a::Combine
     }
     cs.combiner_count = stages | 0x1000u;  // each stage its own C0 (all the texture factor)
     cs.texture_modes = modes;
-    // The final combiner, as the original's fog flush (0x178AC0) sets it:
-    // with fog, rgb = fog.a × r0 + (1 − fog.a) × fog colour; without, r0;
-    // r0 + the specular colour (V1R0_SUM) in place of r0 with
-    // D3DRS_SPECULARENABLE; alpha r0's, the sum clamped.
-    const bool specular = rs(kRsSpecularEnable) != 0;
-    cs.final_abcd = rs(kRsFogEnable) ? 0x130C0300u | (specular ? 0x20000u : 0u) : (specular ? 0x0Eu : 0x0Cu);
-    cs.final_efgh = 0x1C80u;
+    default_final_combiner(c, cs);  // as the original's flush sets it
     for (uint32_t i = 0; i < 8; ++i) color_to_float(rs(kRsTextureFactor), &fsu[(gfx::nv2a::kFsC0 + i) * 4]);
 }
 
@@ -3095,6 +3116,8 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     if (fixed_pixels) {
         fixed_function_combiners(c, fn, cs, fsu);
         cs.alpha_func = rs(kRsAlphaTestEnable) ? rs(kRsAlphaFunc) : 0;
+    } else if (!ld(c, dev + 0x784)) {
+        default_final_combiner(c, cs);  // as the original's flush: fog and specular for shaders without one
     }
     const FogUnit fog = fog_unit(c);
     cs.fog_mode = fog.mode;
