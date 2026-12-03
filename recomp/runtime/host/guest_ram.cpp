@@ -112,11 +112,9 @@ size_t host_page() { return 0x1000; }
 // iPadOS and iOS: an app's sandbox has no shared-memory objects to map
 // twice (shm_open), so RAM is a Mach memory entry (a named, anonymous memory
 // object of the task's own) mapped at each of its three addresses in the
-// reservation with vm_map, as the desktops map one object three times.
-// (Not vm_remap of an anonymous mapping, which the earlier version used:
-// in the Simulator's self test a write through a remapped window wasn't seen
-// at 0, whether the mapping at 0 was private or shared.) The rest is as on
-// the desktops: one reservation, the virtual memory its own pages.
+// reservation with vm_map, as the desktops map one object three times. The
+// rest is as on the desktops: one reservation, the virtual memory its own
+// pages.
 uint8_t* map(uint32_t ram, std::string* error) {
     void* r = mmap(nullptr, kReservation, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (r == MAP_FAILED) {
