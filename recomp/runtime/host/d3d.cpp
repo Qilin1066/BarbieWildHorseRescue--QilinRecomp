@@ -1882,6 +1882,7 @@ gfx::SamplerDesc stage_sampler(rt::Context& c, const char* fn, uint32_t stage, c
     s.mipmaps = ts(5) != 0 && levels > 1;
     s.mip = ts(5) >= 2 ? gfx::Filter::Linear : gfx::Filter::Nearest;
     s.max_level = levels ? levels - 1 : 0;
+    s.min_level = s.mipmaps ? std::min(ts(7), s.max_level) : 0;  // D3DTSS_MAXMIPLEVEL: the most detailed level sampled
     s.lod_bias = std::bit_cast<float>(ts(6));
     s.border = ts(29);
     return s;
@@ -3023,6 +3024,9 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         const bool pipeline_front_cw = rs(kRsCullMode) != 0x900, game_front_cw = rs(kRsFrontFace) != 0x901;
         cs.two_sided = pipeline_front_cw == game_front_cw ? 1 : 2;
     }
+    // D3DTSS_ALPHAKILL (0xB; D3DTALPHAKILL_ENABLE is 4): a texel with alpha 0 in such a stage kills the pixel.
+    for (uint32_t stage = 0; stage < 4; ++stage)
+        if (ld(c, kTextureStateTable + 4 * (32 * stage + 0xB))) cs.alpha_kill |= 1u << stage;
     fsu[gfx::nv2a::kFsFogParams * 4 + 0] = fog.p0;
     fsu[gfx::nv2a::kFsFogParams * 4 + 1] = fog.p1;
     for (uint32_t stage = 0; stage < 4; ++stage) {
