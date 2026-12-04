@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-04
+
 ### Added
 
 - **Texture packs**, from The Simpsons: Road Rage (Ridge Racer 7's `texture_packs.*` class with Billy Hatcher's name hash), named as there: PNG files named `<width>x<height>_<hash>.png` in `textures/load` in the data folder (or folders in it) are drawn in their textures' place, at any size, mipmapped where the original is; `dump_textures` saves every texture drawn, so named, to `textures/dump`, once. The hash is of the texels, the texture's Format and Size words and its palette, a file format that stays the same everywhere. PNG files are read and written on a thread of their own, so a frame never waits for them (the original shows until its replacement is ready); Reload in the menu reads the folder again, and turning packs off puts the game's own textures back. 2D textures only, not cube, volume or linear ones, nor the game's render targets; a texture that keeps changing (a movie) isn't dumped frame by frame; a bad file is said in the log, never fatal. `wildhorserescue.ini`'s `texture_packs` (on) and `dump_textures` (off), on the menu's Display page (`docs/graphics.md`); on the iPad the `textures` folder is in the app's Documents data folder.
