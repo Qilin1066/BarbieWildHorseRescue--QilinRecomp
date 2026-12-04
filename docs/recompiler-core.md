@@ -50,7 +50,7 @@ The sister project's, brought over with this build's addresses; its `docs/recomp
 difftest.py --qilin build/qilin --xbe default.xbe --work /tmp/qd --cxx g++-14 --trials 8
 ```
 
-About 10 minutes for every function on the cloud workspace's two cores (v0.12.1), after a build of several minutes; `--test ADDR,...` runs some, `--reuse` keeps the built library.
+About 10 minutes for every function on two cores (v0.12.1), after a build of several minutes; `--test ADDR,...` runs some, `--reuse` keeps the built library.
 
 **This build's settings** (the top of `difftest.py`): the code pages (`0x11000`–`0x20C000`), the C runtime's range for its x87 checks, the shared epilogues that pop a caller's word (`GLUE_POPS`: `_NLG_Notify`'s body, `strchr`'s exit, the x87 maths' epilogues), the 17 C runtime helpers that take their operands on the x87 stack (`X87_ARGS`, found by walking each one's fall-through path, checked by reading them), and the helper that can return to its caller's caller (`RETURNS_PAST`).
 
@@ -77,7 +77,7 @@ The lifter is The Simpsons: Road Rage's (its rounds 3 to 10; that project's `doc
 - **x87 tags relative to TOP**, TOP and the tags stored only when changed; **esp computed after a call** whose stack effect is proven (`stack_pops`, `stack_effects`).
 - **x87 constants** at fixed addresses in read-only sections read at lift time (`read_only`; `qilin_run` maps those sections read-only, `docs/runtime.md`); **x87 fast paths** that skip tests on operands proven narrow (`fnar_`, `rt::x87_binop`); **a register plus a displacement** (1 to 0x7FFF) added in 64 bits, guest RAM's first 64 KB mapped again at 4 GB so that a sum the x86 wraps lands on the same bytes.
 
-Measured here, on the yard script (the project notes, virtual time, frames 5,400 to 6,300, the game thread's cycles by Simpsons' outside sampler, medians of three to six runs side by side on a shared machine; MSVC x64):
+Measured here, on the yard script (`docs/runtime.md`, virtual time, frames 5,400 to 6,300, the game thread's cycles by Simpsons' outside sampler, medians of three to six runs side by side on a shared machine; MSVC x64):
 
 | Step | Lifted code (.text) | Game thread |
 |---|---|---|

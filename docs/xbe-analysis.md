@@ -1,6 +1,6 @@
 # default.xbe: first analysis
 
-Source: the owner's `Barbie Horse Adventures - Wild Horse Rescue (USA)` dump, as an extracted disc; `default.xbe` is 2,453,504 bytes. Produced with `qilin info`, `imports`, `cfg`, `align`, `coverage`, `suspects` and `lift` (v0.4.0). The disc image itself has not been read yet (it is too large to bring to a cloud session), so `qilin disc` and `qilin extract` are still untried on a real image.
+Source: the owner's `Barbie Horse Adventures - Wild Horse Rescue (USA)` dump, as an extracted disc; `default.xbe` is 2,453,504 bytes. Produced with `qilin info`, `imports`, `cfg`, `align`, `coverage`, `suspects` and `lift` (v0.4.0). The disc image itself has not been read yet (it is too large to upload), so `qilin disc` and `qilin extract` are still untried on a real image.
 
 ## Identity
 - **Type:** retail XBE (the entry point and kernel thunk table decode with the retail keys).
