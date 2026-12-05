@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Changed
+
+- Forward byte searches and comparisons (`REPNE SCASB` and `REPE CMPSB`) scan guest RAM in native page-bounded batches. The guest keeps the original cursor, count and flags at the first match, difference or end of the scan.
+
 ## [0.18.0] - 2026-12-04
 
 ### Added
