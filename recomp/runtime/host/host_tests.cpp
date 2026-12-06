@@ -23,6 +23,7 @@
 #include "crypto.hpp"
 #include "path.hpp"
 #include "sched.hpp"
+#include "surface_memory.hpp"
 #include "strf.hpp"
 #include "time.hpp"
 #include "host.hpp"
@@ -114,6 +115,34 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
 }  // namespace
 
 int main() {
+    // Padded render surfaces track every pixel without consuming row padding.
+    {
+        const host::SurfaceMemory padded{17, 3, 128, true};
+        CHECK(padded.bytes() == 324 && padded.fits(64, 388) && !padded.fits(64, 387));
+        std::vector<uint8_t> pixels(324, 0xCC), expected;
+        for (uint32_t row = 0; row < 3; ++row)
+            for (uint32_t column = 0; column < 68; ++column) {
+                const uint8_t value = uint8_t(row * 68 + column);
+                pixels[row * 128 + column] = value;
+                expected.push_back(value);
+            }
+        const auto read_pixels = [&] {
+            std::vector<uint8_t> result;
+            padded.rows(pixels.data(), [&](const uint8_t* row, size_t count) { result.insert(result.end(), row, row + count); });
+            return result;
+        };
+        CHECK(read_pixels() == expected);
+        pixels[100] ^= 0xFF;  // padding is not a CPU pixel update
+        CHECK(read_pixels() == expected);
+        pixels[323] ^= 0xFF;  // the final pixel was beyond the old tightly packed span
+        CHECK(read_pixels() != expected);
+        const host::SurfaceMemory tightly_packed{17, 3, 68, true}, swizzled{16, 4, 0, false};
+        CHECK(tightly_packed.bytes() == 204 && tightly_packed.fits(0, 204));
+        CHECK(swizzled.bytes() == 256 && swizzled.fits(0, 256));
+        CHECK((!host::SurfaceMemory{17, 3, 64, true}.fits(0, 1024)));
+        CHECK((!host::SurfaceMemory{0, 3, 64, true}.fits(0, UINT64_MAX)));
+        CHECK((!host::SurfaceMemory{0x40000000, 1, 0, false}.fits(0, UINT64_MAX)));
+    }
     // NT time arithmetic (time.hpp): relative and absolute due times, the
     // extremes saturating, a periodic timer's missed expirations run together.
     {
@@ -395,6 +424,13 @@ int main() {
         CHECK(g.u32(buf + 8) == 10 && g.ram[buf + 21] == 0);                              // EndOfFile; not a directory
         CHECK(g.call("NtClose", {h}) == 0 && g.call("NtClose", {h}) == 0xC0000008);
 
+        const uint32_t disc_existing = g.attributes("D:\\bundles\\common.dat", kDos);
+        const uint32_t disc_missing = g.attributes("D:\\bundles\\new.dat", kDos);
+        CHECK(g.call("NtCreateFile", {handle, 0x80100000, disc_existing, iosb, 0, 0, 1, 3, 0x60}) == 0);
+        CHECK(g.u32(iosb + 4) == 1);
+        CHECK(g.call("NtClose", {g.u32(handle)}) == 0);
+        CHECK(g.call("NtCreateFile", {handle, 0x80100000, disc_missing, iosb, 0, 0, 1, 3, 0x60}) == 0xC00000A2);
+
         // The disc is read-only; names can't climb out of a device.
         CHECK(g.call("NtOpenFile", {handle, 0x40100000, g.attributes("D:\\bundles\\common.dat", kDos), iosb, 0, 0x60}) == 0xC00000A2);
         CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\..\\x", kDos), iosb, 1, 0x60}) == 0xC000003A);
@@ -545,6 +581,11 @@ int main() {
         CHECK(g.call("NtReadFile", {reader, 0, 0, 0, iosb, buf, 8, 0}) == 0 && g.u32(iosb + 4) == 4);
         CHECK(g.call("NtReadFile", {reader, 0, 0, 0, iosb, buf, 8, 0}) == 0xC0000011);
         CHECK(g.call("NtClose", {reader}) == 0);
+        const uint32_t permission_file = g.attributes("\\Device\\Harddisk0\\Partition3\\permission.dat");
+        CHECK(g.call("NtCreateFile", {handle, 0x80100000, permission_file, iosb, 0, 0, 1, 3, 0x60}) == 0);
+        const uint32_t created_for_reading = g.u32(handle);
+        CHECK(g.call("NtWriteFile", {created_for_reading, 0, 0, 0, iosb, text, 1, off}) == 0xC0000022);
+        CHECK(g.call("NtClose", {created_for_reading}) == 0);
         // Deleting a save keeps it in the history first.
         CHECK(g.call("NtOpenFile", {handle, 0xC0110000, save_name, iosb, 0, 0x60}) == 0);
         const uint32_t doomed = g.u32(handle), yes = g.alloc(4);
@@ -965,6 +1006,102 @@ int main() {
             CHECK(!packs.update() && !packs.ready(name) && packs.replacement(name, false) == nullptr);
         }
         std::filesystem::remove_all(dir, ec);
+    }
+
+    // Exercise guest dispatcher objects and thread exit on the virtual scheduler.
+    {
+        Guest g;
+        const host::MemoryMap map{uint32_t(g.c.mem_size)};
+        host::set_memory_map(map);
+        host::vm().init(g.ram.get(), 0x10000, 0x80000);
+        host::init_main_thread(g.c, map.kpcr(), map.kthread(), map.stack_top(), 0x10000, 0);
+        constexpr uint32_t return_thread = 0x12340000, exit_thread = 0x12340004, abandon_mutants = 0x12340008;
+        host::sched::init_main(g.c, map.kthread(),
+            [](rt::Context& thread_context, uint32_t fn, std::initializer_list<uint32_t> args) {
+                if (fn == return_thread) return;
+                const rt::Mem mem{thread_context.mem, thread_context.mem_size};
+                auto call_kernel = [&](const char* name, std::initializer_list<uint32_t> call_args) {
+                    thread_context.esp -= 4 * uint32_t(call_args.size() + 1);
+                    rt::st32(mem, thread_context.esp, 0x5555, 0);
+                    uint32_t p = thread_context.esp + 4;
+                    for (uint32_t arg : call_args) {
+                        rt::st32(mem, p, arg, 0);
+                        p += 4;
+                    }
+                    const auto* api = host::kernel_export(name);
+                    rt::call_unlifted(thread_context, host::kernel_addr(api->ordinal));
+                    return thread_context.eax;
+                };
+                if (fn == abandon_mutants) {
+                    const uint32_t handles = *args.begin();
+                    const uint32_t existing = rt::ld32(mem, handles + 4, 0);
+                    CHECK(call_kernel("NtCreateMutant", {handles, 0, 1}) == 0);
+                    CHECK(call_kernel("NtWaitForSingleObject", {existing, 0, 0}) == 0);
+                    CHECK(call_kernel("NtWaitForSingleObject", {existing, 0, 0}) == 0);
+                }
+                if (fn == exit_thread || fn == abandon_mutants) {
+                    call_kernel("PsTerminateSystemThread", {0});
+                    CHECK(false);  // the thread exits without returning
+                    return;
+                }
+            });
+
+        const uint32_t out = g.alloc(4), previous = g.alloc(4), immediate = g.alloc(8);
+        // The scheduler has reserved its DPC stack, but has not allocated a pool chunk yet.
+        const uint32_t occupied = host::vm().reserve(0, 0x60000, 4, false, 0x1000);
+        CHECK(occupied != 0);
+        const uint32_t event_name = g.attributes("RetriedEvent"), mutant_name = g.attributes("RetriedMutant");
+        g.put32(0, 0xA5A5A5A5);
+        g.put32(out, 0x1234);
+        CHECK(g.call("NtCreateEvent", {out, event_name, 0, 0}) == 0xC0000017);
+        CHECK(g.u32(out) == 0x1234 && g.u32(0) == 0xA5A5A5A5);
+        CHECK(g.call("NtCreateMutant", {out, mutant_name, 1}) == 0xC0000017);
+        CHECK(g.u32(out) == 0x1234 && g.u32(0) == 0xA5A5A5A5);
+        CHECK(host::vm().release(occupied));
+        CHECK(g.call("NtCreateEvent", {out, event_name, 0, 0}) == 0);
+        const uint32_t retried_event = g.u32(out);
+        CHECK(g.call("NtCreateMutant", {out, mutant_name, 1}) == 0);
+        const uint32_t retried_mutant = g.u32(out);
+        g.put32(previous, 0x5678);
+        CHECK(g.call("NtReleaseMutant", {retried_event, previous}) == 0xC0000024);
+        CHECK(g.call("NtSetEvent", {retried_mutant, previous}) == 0xC0000024);
+        CHECK(g.u32(previous) == 0x5678);
+        CHECK(g.call("NtReleaseMutant", {retried_mutant, previous}) == 0 && g.u32(previous) == 0);
+        CHECK(g.call("NtSetEvent", {retried_event, previous}) == 0 && g.u32(previous) == 0);
+        CHECK(g.call("NtWaitForSingleObject", {retried_event, 0, immediate}) == 0);
+        CHECK(g.call("NtClose", {retried_event}) == 0);
+        CHECK(g.call("NtClose", {retried_mutant}) == 0);
+
+        CHECK(g.call("NtCreateEvent", {out, 0, 1, 0}) == 0);
+        const uint32_t empty = g.u32(out);
+        const uint64_t thread_baseline = host::vm().reserved_bytes();
+        for (uint32_t routine : {return_thread, exit_thread, return_thread, exit_thread}) {
+            CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 32, 0, routine, 0, 0, 0, 0}) == 0);
+            const uint32_t thread = g.u32(out);
+            CHECK(host::vm().reserved_bytes() == thread_baseline + 0x5000);
+            CHECK(g.call("NtWaitForSingleObject", {thread, 0, 0}) == 0);
+            CHECK(host::vm().reserved_bytes() == thread_baseline);
+            CHECK(g.call("NtWaitForSingleObject", {thread, 0, immediate}) == 0);
+            CHECK(g.call("NtClose", {thread}) == 0);
+        }
+        const uint32_t mutant_handles = g.alloc(8);
+        CHECK(g.call("NtCreateMutant", {mutant_handles + 4, 0, 0}) == 0);
+        CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, abandon_mutants, mutant_handles, 0, 0, 0}) == 0);
+        const uint32_t owner = g.u32(out);
+        CHECK(g.call("NtWaitForSingleObject", {owner, 0, 0}) == 0);
+        CHECK(g.call("NtClose", {owner}) == 0);
+        const uint32_t abandoned_wait = g.alloc(8);
+        g.put32(abandoned_wait, empty);
+        for (uint32_t slot : {mutant_handles, mutant_handles + 4}) {
+            const uint32_t mutant = g.u32(slot);
+            g.put32(abandoned_wait + 4, mutant);
+            CHECK(g.call("NtWaitForMultipleObjectsEx", {2, abandoned_wait, 1, 0, 0, immediate}) == 0x81);
+            CHECK(g.call("NtReleaseMutant", {mutant, previous}) == 0 && g.u32(previous) == 0);
+            CHECK(g.call("NtWaitForSingleObject", {mutant, 0, immediate}) == 0);
+            CHECK(g.call("NtReleaseMutant", {mutant, 0}) == 0);
+            CHECK(g.call("NtClose", {mutant}) == 0);
+        }
+        CHECK(g.call("NtClose", {empty}) == 0);
     }
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);

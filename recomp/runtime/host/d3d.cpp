@@ -53,6 +53,7 @@
 #include "menu.hpp"
 #include "path.hpp"
 #include "settings.hpp"
+#include "surface_memory.hpp"
 #include "strf.hpp"
 #include "texture_packs.hpp"
 #if defined(QILIN_IOS)
@@ -231,6 +232,7 @@ struct Device {
         uint64_t guest = 0;     // hash of the guest bytes when last rendered
         uint32_t pitch = 0;     // bytes a row, for a linear one
         uint32_t checked_swap = ~0u, checked_epoch = ~0u;  // when guest was last compared with the memory
+        bool guest_current = false;  // the GPU image has no unmirrored writes
     };
     std::map<uint32_t, TargetTexture> targets;
     // Depth surfaces other than the device's, as the renderer's depth
@@ -858,15 +860,21 @@ bool ranges_overlap(const std::map<uint32_t, uint32_t>& set, uint32_t lo, uint32
     return it != set.begin() && std::prev(it)->second > lo;
 }
 
+uint64_t track_changed_pages(Device::Tracking& t, uint32_t lo, uint64_t bytes) {
+    const uint32_t gen = t.paged = ++t.gen;
+    const uint64_t hi = std::min<uint64_t>(uint64_t(lo) + bytes, uint64_t(t.page_gen.size()) << kTrackPageBits);
+    if (lo < hi)
+        for (uint64_t p = lo >> kTrackPageBits; p <= (hi - 1) >> kTrackPageBits; ++p) t.page_gen[size_t(p)] = gen;
+    return hi;
+}
+
 // Guest memory [lo, lo + bytes) written, or about to be, by the CPU.
 // `freed`: a destroy, after which anything may write it; `foreign`: by a
 // thread that doesn't draw, whose writes may come at any time.
 void track_write(Device& d, uint32_t lo, uint64_t bytes, bool freed, bool foreign) {
     Device::Tracking& t = d.track;
-    const uint32_t gen = t.paged = ++t.gen;
-    const uint64_t hi = std::min<uint64_t>(uint64_t(lo) + bytes, uint64_t(t.page_gen.size()) << kTrackPageBits);
+    const uint64_t hi = track_changed_pages(t, lo, bytes);
     if (lo >= hi) return;
-    for (uint64_t p = lo >> kTrackPageBits; p <= (hi - 1) >> kTrackPageBits; ++p) t.page_gen[size_t(p)] = gen;
     if (foreign) ranges_add(t.foreign, lo, uint32_t(hi));
     else if (freed) ranges_add(t.freed, lo, uint32_t(hi));
     else ranges_remove(t.freed, lo, uint32_t(hi));  // a resource there again, locked
@@ -1209,6 +1217,10 @@ void clear(rt::Context& c) {
                      ld(c, ld(c, kDeviceStorage + kDevRenderTarget) + 4), flags, color, double(z), stencil & 0xFF, list.size(), list[0].x, list[0].y,
                      list[0].w, list[0].h));
     d.renderer->clear(list.data(), uint32_t(list.size()), f, rgba, z, stencil & 0xFF);
+    if ((flags & kClearTarget) && !d.targets.empty()) {
+        const uint32_t surface = ld(c, kDeviceStorage + kDevRenderTarget);
+        if (auto target = d.targets.find(ld(c, surface + 4)); target != d.targets.end()) target->second.guest_current = false;
+    }
     ret(c, 0, 24);
 }
 
@@ -1270,7 +1282,9 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     }
     uint32_t sx = 1, sy = 1;
     platform::resolution_scale(*s, aspect, shown, &sx, &sy);
-    d.renderer->set_resolution_scale(sx, sy);  // nothing if it's the same
+    if (sx == d.renderer->resolution_scale_x() && sy == d.renderer->resolution_scale_y()) return;
+    d.renderer->set_resolution_scale(sx, sy);
+    for (auto& [data, target] : d.targets) target.guest_current = false;
 }
 
 // The window's events (the settings menu's first); closing the window, or
@@ -1605,6 +1619,7 @@ void copy_rects(rt::Context& c) {
         for (const Move& mv : moves)
             regions.push_back({uint32_t(mv.l), uint32_t(mv.t), uint32_t(mv.r - mv.l), uint32_t(mv.b - mv.t), uint32_t(mv.x), uint32_t(mv.y)});
         d.renderer->copy_frame_to_target(frame, t.texture.id, regions);
+        t.guest_current = false;
         ret(c, 0, 20);
         return;
     }
@@ -2388,6 +2403,8 @@ uint32_t texel_offset(uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool linea
     return linear ? y * pitch + x * 4 : gfx::swizzle_offset(x, y, 0, w, h, 1) * 4;
 }
 gfx::Image guest_image(const rt::Context& c, uint32_t data, uint32_t w, uint32_t h, bool linear, uint32_t pitch) {
+    if (!SurfaceMemory{w, h, pitch, linear}.fits(data, c.mem_size))
+        unmodelled("D3D surface upload", "a surface layout outside guest memory");
     gfx::Image im;
     im.width = w, im.height = h;
     im.rgba.resize(size_t(w) * h * 4);
@@ -2400,6 +2417,8 @@ gfx::Image guest_image(const rt::Context& c, uint32_t data, uint32_t w, uint32_t
     return im;
 }
 void image_to_guest(rt::Context& c, uint32_t data, bool linear, uint32_t pitch, const gfx::Image& im) {
+    if (!SurfaceMemory{im.width, im.height, pitch, linear}.fits(data, c.mem_size))
+        unmodelled("D3D surface readback", "a surface layout outside guest memory");
     for (uint32_t y = 0; y < im.height; ++y)
         for (uint32_t x = 0; x < im.width; ++x) {
             uint8_t* p = c.mem + data + texel_offset(x, y, im.width, im.height, linear, pitch);
@@ -2408,15 +2427,23 @@ void image_to_guest(rt::Context& c, uint32_t data, bool linear, uint32_t pitch, 
         }
 }
 
-// A texture the GPU drew into, handed back to guest memory: its image read
-// back into the texels, as the console's memory would hold them, and the
-// renderer's image dropped, so the memory is the texture again.
+void read_target_to_guest(rt::Context& c, Device& d, uint32_t data, const Device::TargetTexture& t) {
+    const gfx::Image pixels = d.renderer->read_render_target(t.texture.id);
+    image_to_guest(c, data, t.texture.linear, t.pitch, pixels);
+    // A cached sampling view may predate the render target. Record the
+    // readback as a memory write without changing the resource's lock state.
+    const SurfaceMemory layout{pixels.width, pixels.height, t.pitch, t.texture.linear};
+    track_changed_pages(d.track, data, layout.bytes());
+    ++d.memory_epoch;
+}
+
+// A texture the GPU drew into, handed back to guest memory so the CPU can use its texels.
 void hand_back_target(rt::Context& c, Device& d, uint32_t data) {
     auto it = d.targets.find(data);
     if (it == d.targets.end()) return;
     const Device::TargetTexture& t = it->second;
     if (trace_draws(d)) trace_line(strf("handback %u rt=%08X\n", d.swaps, data));
-    image_to_guest(c, data, t.texture.linear, t.pitch, d.renderer->read_render_target(t.texture.id));
+    read_target_to_guest(c, d, data, t);
     d.renderer->destroy_texture(t.texture.id);
     d.targets.erase(it);
 }
@@ -2426,13 +2453,31 @@ void hand_back_target(rt::Context& c, Device& d, uint32_t data) {
 // time, and starting from (or taking again) what the guest's memory holds
 // when the CPU has written it since: on the Xbox the GPU writes over the
 // texture's memory.
+uint64_t surface_hash(const rt::Context& c, uint32_t data, uint32_t w, uint32_t h, bool linear, uint32_t pitch) {
+    const SurfaceMemory layout{w, h, pitch, linear};
+    if (!layout.fits(data, c.mem_size)) unmodelled("D3D surface tracking", "a surface layout outside guest memory");
+    uint64_t hash = 0x9E3779B97F4A7C15ull;
+    layout.rows(c.mem + data, [&](const uint8_t* row, size_t bytes) { hash = hash_bytes(row, bytes, hash); });
+    return hash;
+}
+
+uint64_t target_guest_hash(const rt::Context& c, uint32_t data, const Device::TargetTexture& t) {
+    return surface_hash(c, data, t.texture.width, t.texture.height, t.texture.linear, t.pitch);
+}
+
 Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, uint32_t w, uint32_t h, uint32_t fmt, uint32_t pitch) {
     Device::TargetTexture& t = d.targets[data];
-    const bool compare = !t.texture.id || t.checked_swap != d.swaps || t.checked_epoch != d.memory_epoch;
-    const uint64_t guest = compare ? hash_bytes(c.mem + data, size_t(w) * h * 4, 0x9E3779B97F4A7C15ull) : t.guest;
     const bool linear = fmt == kFmtLinA8R8G8B8 || fmt == kFmtLinX8R8G8B8;
-    if (!t.texture.id || t.texture.width != w || t.texture.height != h || t.format != fmt) {
-        if (t.texture.id) d.renderer->destroy_texture(t.texture.id);
+    const bool recreate = !t.texture.id || t.texture.width != w || t.texture.height != h || t.format != fmt || (linear && t.pitch != pitch);
+    if (recreate && t.texture.id) {
+        // A new view of the same storage must start with the previous target's
+        // bytes, unless the guest has already put new pixels there.
+        if (!t.guest_current && target_guest_hash(c, data, t) == t.guest) read_target_to_guest(c, d, data, t);
+        d.renderer->destroy_texture(t.texture.id);
+    }
+    const bool compare = recreate || t.checked_swap != d.swaps || t.checked_epoch != d.memory_epoch;
+    const uint64_t guest = compare ? surface_hash(c, data, w, h, linear, pitch) : t.guest;
+    if (recreate) {
         // Its memory was a depth surface: that's over (as apply_target, the other way round).
         if (auto old = d.depth_targets.find(data); old != d.depth_targets.end()) {
             if (trace_draws(d)) trace_line(strf("dropped %u depth=%08X now colour\n", d.swaps, data));
@@ -2450,8 +2495,11 @@ Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, 
     }
     // The texels the image starts from, or that the CPU wrote since the GPU
     // last drew: on the Xbox the GPU draws over the texture's memory.
-    if (t.guest != guest && trace_draws(d)) trace_line(strf("upload %u rt=%08X id=%u\n", d.swaps, data, t.texture.id));
-    if (t.guest != guest) d.renderer->write_render_target(t.texture.id, guest_image(c, data, w, h, linear, pitch));
+    if (t.guest != guest) {
+        if (trace_draws(d)) trace_line(strf("upload %u rt=%08X id=%u\n", d.swaps, data, t.texture.id));
+        d.renderer->write_render_target(t.texture.id, guest_image(c, data, w, h, linear, pitch));
+        t.guest_current = true;
+    }
     t.guest = guest;
     t.checked_swap = d.swaps, t.checked_epoch = d.memory_epoch;
     return t;
@@ -2584,17 +2632,25 @@ const Device::CachedTexture* target_texture(rt::Context& c, Device& d, uint32_t 
     Device::TargetTexture& t = it->second;
     const uint32_t format = ld(c, tex + 12), fmt = (format >> 8) & 0xFF;
     const auto [w, h] = surface_size(c, tex);
-    const bool same_shape = fmt == t.format && w == t.texture.width && h == t.texture.height && ((format >> 16) & 0xF) <= 1;
-    const bool compare = t.checked_swap != d.swaps || t.checked_epoch != d.memory_epoch;
-    const bool cpu_wrote = compare && hash_bytes(c.mem + data, size_t(t.texture.width) * t.texture.height * 4, 0x9E3779B97F4A7C15ull) != t.guest;
-    if ((!same_shape || cpu_wrote) && trace_draws(d)) trace_line(strf("dropped %u rt=%08X shape=%d cpu=%d\n", d.swaps, data, same_shape, cpu_wrote));
-    if (!same_shape || cpu_wrote) {  // the memory holds something else now
+    const uint32_t pitch = ((ld(c, tex + 16) >> 24) + 1) * 64;
+    const bool same_shape = fmt == t.format && w == t.texture.width && h == t.texture.height &&
+                            (!t.texture.linear || pitch == t.pitch) && ((format >> 16) & 0xF) <= 1;
+    const bool compare = !same_shape || t.checked_swap != d.swaps || t.checked_epoch != d.memory_epoch;
+    if (compare && target_guest_hash(c, data, t) != t.guest) {
+        if (trace_draws(d)) trace_line(strf("dropped %u rt=%08X after guest write\n", d.swaps, data));
         d.renderer->destroy_texture(t.texture.id);
         d.targets.erase(it);
         return nullptr;
     }
+    if (!same_shape && !t.guest_current) {
+        // Decode the alias through guest memory, keeping the attachment alive
+        // in case the draw still has it selected as its render target.
+        read_target_to_guest(c, d, data, t);
+        t.guest = target_guest_hash(c, data, t);
+        t.guest_current = true;
+    }
     t.checked_swap = d.swaps, t.checked_epoch = d.memory_epoch;
-    return &t.texture;
+    return same_shape ? &t.texture : nullptr;
 }
 
 // ---------------------------------------------------------------- the fixed-function vertex pipeline
@@ -3822,6 +3878,10 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         }
     }
     d.renderer->draw(cmd);
+    if (cmd.write_mask && !d.targets.empty()) {
+        const uint32_t surface = ld(c, dev + kDevRenderTarget);
+        if (auto target = d.targets.find(ld(c, surface + 4)); target != d.targets.end()) target->second.guest_current = false;
+    }
     t_spare_vertices = std::move(v);
     t_spare_sequence = std::move(seq);
 }
