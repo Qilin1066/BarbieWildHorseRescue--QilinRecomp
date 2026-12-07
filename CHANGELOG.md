@@ -4,8 +4,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-07
+
 - Ported matching Road Rage runtime fixes for guest stack/TLS cleanup, abandoned mutexes, dispatcher errors, file access, and pitched color target coherence and aliases.
 - Audio gains span short mix blocks, ADPCM rewrites refresh decoded samples, unchanged filter/rate conversions are reused, and stale speaker catch-ups are discarded without dropping capture frames.
+
+### Changed
+
+- Updated the project code and documentation notices to all rights reserved.
 
 ## [0.18.0] - 2026-12-04
 
