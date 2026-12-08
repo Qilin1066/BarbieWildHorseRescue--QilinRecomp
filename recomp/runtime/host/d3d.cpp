@@ -223,6 +223,8 @@ struct Device {
     };
     std::unordered_map<uint64_t, VertexRun> vertex_runs;
     uint32_t arena_full = 0;  // runs converted for their draw only, for want of room in the arena
+    uint32_t vertex_pressure_sweep = UINT32_MAX;  // the last swap swept for lack of arena space
+    uint64_t vertex_pressure_sweeps = 0;
     // Textures the game renders into: the renderer's image for each, by the
     // guest address of its texels. Their texels live on the GPU; guest
     // memory keeps what the CPU last put there, hashed, so a CPU write (the
@@ -1518,10 +1520,11 @@ void swap(rt::Context& c) {
         const double per = k.draws ? 100.0 / double(k.draws) : 0.0;
         std::fprintf(stderr,
                      "qilin: frame %u: %llu draws; pipeline binds %.1f%%, descriptor-set binds %.1f%%, vertex-buffer binds in %.1f%% (%llu calls); "
-                     "arena at most %u vertices (full %u times), %u attribute planes; draws' own vertices in the arena %u times; "
+                     "arena at most %u vertices (full %u times, %llu pressure sweeps), %u attribute planes; draws' own vertices in the arena %u times; "
                      "submissions for room %u\n",
                      d.swaps, static_cast<unsigned long long>(k.draws), double(k.pipeline_binds) * per, double(k.set_binds) * per,
-                     double(k.vertex_bind_draws) * per, static_cast<unsigned long long>(k.vertex_binds), k.arena_peak, d.arena_full, k.planes,
+                     double(k.vertex_bind_draws) * per, static_cast<unsigned long long>(k.vertex_binds), k.arena_peak, d.arena_full,
+                     static_cast<unsigned long long>(d.vertex_pressure_sweeps), k.planes,
                      k.own_in_arena, k.room_submissions);
     }
     deliver_frame(d);
@@ -1917,7 +1920,7 @@ void forget_vertex_run(Device& d, Device::VertexRun& r) {
     r.vertices = 0;
 }
 
-// Runs not drawn lately leave the arena (once a swap).
+// Runs not drawn lately leave the arena (periodically, or under pressure).
 void sweep_vertex_runs(Device& d, uint32_t idle) {
     for (auto it = d.vertex_runs.begin(); it != d.vertex_runs.end();) {
         if (d.swaps - it->second.used > idle) {
@@ -1991,8 +1994,17 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
         // draws in flight), each attribute into its plane at the same index.
         forget_vertex_run(d, r);
         if (!d.renderer->arena_alloc(count, &r.first)) {
-            sweep_vertex_runs(d, 2);
-            if (!d.renderer->arena_alloc(count, &r.first)) return ++d.arena_full, false;
+            // Dynamic meshes can fill the arena. Scanning every cached run
+            // for every failed allocation then makes a frame quadratic in its
+            // draws. Runs age only at Swap, so one pressure sweep per frame
+            // finds everything this frame can evict. Frees are GPU-deferred:
+            // retrying immediately cannot use their space. (GBTGhoulies 0.50.2.)
+            if (d.vertex_pressure_sweep != d.swaps) {
+                d.vertex_pressure_sweep = d.swaps;
+                ++d.vertex_pressure_sweeps;
+                sweep_vertex_runs(d, 2);
+            }
+            return ++d.arena_full, false;
         }
         r.vertices = count;
         for (uint32_t n = 0; n < 16; ++n) {

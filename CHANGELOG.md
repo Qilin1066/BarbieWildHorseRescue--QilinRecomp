@@ -12,6 +12,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - Full screen switched with F11 or Alt+Enter is remembered for the next start (it was saved only if the settings menu was closed afterwards), and controllers are the game's only while its window has the focus: with another window in front the pads read as idle and their motors rest. From The Simpsons: Road Rage and GBTGhoulies (their 39354e4 and 3228796).
 - `CopyRects` with overlapping destination rectangles applies them in order: one copy command for all of them let the GPU write them in any order. From GBTGhoulies 0.50.1 (The Simpsons: Road Rage's cc8d00f).
+- Vertex-arena sweeps under allocation pressure are bounded to one a frame (from GBTGhoulies 0.50.2): with the arena full, every draw that needed space scanned the whole cache, so a frame cost grew with the square of its draws. Freed space still waits for the GPU before reuse; draws without room use their normal fallback. `qilin_d3d_vertex_cache_tests` drives the real cache.
 
 ## [0.18.2] - 2026-12-08
 
