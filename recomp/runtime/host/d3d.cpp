@@ -3701,13 +3701,13 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     const platform::Settings* hs = d.config.settings;
     //
     // Custom placement (the settings' hud_placement): the in-game HUD's
-    // corners (its fixed-function flat draws; the menus are the
-    // pre-transformed ones and keep their layout) are moved, each corner's
+    // corners (fixed-function text and pre-transformed boxes alike; the
+    // menus are in a 4:3 viewport of their own) are moved, each corner's
     // pieces together, to the insets asked for from the screen's edges,
     // squeezed about their own side (hud::corner_placement), at any HUD
     // setting but "stretched", which only moves them.
     const bool squeeze_hud = hs && hs->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f;
-    const bool custom_hud = hs && hs->hud_placement == platform::Settings::HudPlacement::Custom && !passthrough;
+    const bool custom_hud = hs && hs->hud_placement == platform::Settings::HudPlacement::Custom;
     hud::Offset hud_offset;
     if (flat && (squeeze_hud || custom_hud)) {
         const uint32_t target = ld(c, dev + kDevRenderTarget);
