@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- F1 → Display → HUD placement: Original or Custom, with horizontal and vertical insets of 0–25%, saved in `wildhorserescue.ini` (`hud_placement`, `hud_inset_x`, `hud_inset_y`), as The Simpsons: Road Rage has it. Custom moves the in-game HUD's corners (its fixed-function flat draws), each corner's pieces together, to the insets asked for from the screen's edges (0: against them), at their own shape; messages in the middle third, and the menus (pre-transformed quads), keep their places. It works at every aspect ratio and with the HUD at the edges, in the middle 4:3 or stretched (`hud::corner_placement`, `host/hud_placement.hpp`).
+
 ## [0.18.2] - 2026-12-08
 
 ### Fixed

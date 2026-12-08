@@ -47,6 +47,7 @@
 #include "vsh.hpp"
 #include "clock.hpp"
 #include "host.hpp"
+#include "hud_placement.hpp"
 #include "sched.hpp"
 #include "window.hpp"
 #include "input.hpp"
@@ -3671,7 +3672,17 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // a line of text in pieces (the pause menu's "Chapter 1, Scene 9:
     // Basement" in three), which would otherwise each go their own way.
     const platform::Settings* hs = d.config.settings;
-    if (flat && hs && hs->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f) {
+    //
+    // Custom placement (the settings' hud_placement): the in-game HUD's
+    // corners (its fixed-function flat draws; the menus are the
+    // pre-transformed ones and keep their layout) are moved, each corner's
+    // pieces together, to the insets asked for from the screen's edges,
+    // squeezed about their own side (hud::corner_placement), at any HUD
+    // setting but "stretched", which only moves them.
+    const bool squeeze_hud = hs && hs->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f;
+    const bool custom_hud = hs && hs->hud_placement == platform::Settings::HudPlacement::Custom && !passthrough;
+    hud::Offset hud_offset;
+    if (flat && (squeeze_hud || custom_hud)) {
         const uint32_t target = ld(c, dev + kDevRenderTarget);
         const bool frame_buffer = std::find(d.frame_buffers.begin(), d.frame_buffers.end(), target) != d.frame_buffers.end();
         const float w = float(target_w);
@@ -3694,11 +3705,23 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
             // tiles (this game's menus): it stays across the whole picture.
             if (hi - lo < 0.9f * w) {
                 const float centre = (lo + hi) * 0.5f;
-                const float about = hs->hud == platform::Settings::Hud::Middle ? w * 0.5f : centre < w / 3 ? 0.0f : centre > w * 2 / 3 ? w : w * 0.5f;
-                vsu[gfx::nv2a::kVsPixels * 4 + 1] = (4.0f / 3.0f) / d.aspect;
+                const float k = squeeze_hud ? (4.0f / 3.0f) / d.aspect : 1.0f;
+                float about = hs->hud == platform::Settings::Hud::Middle ? w * 0.5f : centre < w / 3 ? 0.0f : centre > w * 2 / 3 ? w : w * 0.5f;
+                hud::Placement p;
+                if (custom_hud && hud::corner_placement({lo, hi, flat_y0, flat_y1}, d.flat_before, w, float(target_h), k, hs->hud_inset_x,
+                                                        hs->hud_inset_y, &p))
+                    about = p.about, hud_offset = p.offset;
+                vsu[gfx::nv2a::kVsPixels * 4 + 1] = k;
                 vsu[gfx::nv2a::kVsPixels * 4 + 2] = about;
             }
         }
+    }
+    if (hud_offset.x != 0 || hud_offset.y != 0) {
+        // Programs apply c-37 after projection (XYZRHW quads c-95): moved
+        // there, before the squeeze across, so the size is kept.
+        float* offset = &vsu[(passthrough ? 1 : 59) * 4];
+        offset[0] += hud_offset.x / vsu[gfx::nv2a::kVsPixels * 4 + 1];
+        offset[1] += hud_offset.y;
     }
 
     // Fixed-function state.
