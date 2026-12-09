@@ -609,6 +609,65 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         }
     }
 
+    // Linear conversions start a new row at the guest pitch and handle a
+    // final odd texel without reading the padding into the output.
+    for (const uint32_t code : {0x12u, 0x1Eu, 0x3Fu}) {
+        gfx::TextureShape shape;
+        constexpr uint32_t size = (5u - 1) | (3u - 1) << 12 | (128u / 64 - 1) << 24;
+        CHECK(gfx::texture_shape(code << 8 | 0x20, size, &shape, nullptr));
+        std::vector<uint8_t> data(shape.bytes + 1, 0xBD);
+        for (uint32_t y = 0; y < shape.height; ++y) {
+            for (uint32_t x = 0; x < shape.width; ++x) {
+                uint8_t* p = data.data() + 1 + y * shape.pitch + x * 4;
+                for (uint32_t c = 0; c < 4; ++c) p[c] = uint8_t(y * 61 + x * 11 + c * 7);
+            }
+        }
+        const auto texture = gfx::decode_texture(shape, data.data() + 1);
+        for (uint32_t y = 0; y < shape.height; ++y) {
+            for (uint32_t x = 0; x < shape.width; ++x) {
+                const uint8_t* p = data.data() + 1 + y * shape.pitch + x * 4;
+                const uint8_t* o = texture.rgba.data() + (y * shape.width + x) * 4;
+                const bool abgr = code == 0x3F;
+                CHECK(o[0] == p[abgr ? 0 : 2] && o[1] == p[1] && o[2] == p[abgr ? 2 : 0] &&
+                      o[3] == (code == 0x1E ? 255 : p[3]));
+            }
+        }
+    }
+
+    // Large palettes follow the swizzled index through every mip and slice.
+    {
+        gfx::TextureShape shape;
+        CHECK(gfx::texture_shape(0x0B32u | 6u << 20 | 5u << 24 | 2u << 28 | 3u << 16, 0, &shape, nullptr));
+        std::array<uint8_t, 1024> palette{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            palette[i * 4] = uint8_t(i);
+            palette[i * 4 + 1] = uint8_t(i ^ 0x31u);
+            palette[i * 4 + 2] = uint8_t(i ^ 0x72u);
+            palette[i * 4 + 3] = uint8_t(255 - i);
+        }
+        std::vector<uint8_t> indices(shape.bytes);
+        for (size_t i = 0; i < indices.size(); ++i) indices[i] = uint8_t(i * 17);
+        const auto texture = gfx::decode_texture(shape, indices.data(), palette.data());
+        size_t source = 0;
+        for (uint32_t level = 0; level < texture.levels; ++level) {
+            const uint32_t w = texture.level_width(level), h = texture.level_height(level), d = texture.level_depth(level);
+            size_t output = texture.level_offset(0, level);
+            for (uint32_t z = 0; z < d; ++z)
+                for (uint32_t y = 0; y < h; ++y)
+                    for (uint32_t x = 0; x < w; ++x) {
+                        const auto index = indices[source + gfx::swizzle_offset(x, y, z, w, h, d)];
+                        const uint8_t* entry = palette.data() + size_t(index) * 4;
+                        CHECK(texture.rgba[output] == entry[2] && texture.rgba[output + 1] == entry[1] &&
+                              texture.rgba[output + 2] == entry[0] && texture.rgba[output + 3] == entry[3]);
+                        output += 4;
+                    }
+            source += size_t(w) * h * d;
+        }
+        const auto missing = gfx::decode_texture(shape, indices.data());
+        CHECK(missing.rgba.size() == texture.rgba.size());
+        CHECK(std::all_of(missing.rgba.begin(), missing.rgba.end(), [](uint8_t byte) { return byte == 0; }));
+    }
+
     gfx::Config cfg;
     cfg.width = 64;
     cfg.height = 48;
