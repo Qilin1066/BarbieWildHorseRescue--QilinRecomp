@@ -12,6 +12,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Changed
 
 - Launcher 16 (`tools/player-kit/launcher/`): the same launcher folder as every sister project, the union of their copies (Toy Commander's several games per download, Wii Play's Dolphin disc images, Road Rage's image extraction, shader preparation, disc library scan and crash report, Metropolis Street Racer's bounded file reads and safer program swaps, and the shared JSON, version and command parser tests). Each game-specific feature is a `game.txt` key, off by default, so nothing changes for this game's players beyond the shared fixes; ADOPTING.md lists the keys.
+- Texture uploads convert paired ARGB and XRGB texels, copy linear ABGR rows in bulk and expand large P8 palettes once before their lookups.
+- Swizzled texture uploads build Morton offsets incrementally. P8 textures resolve their palette during decoding, skipping a second pass over the RGBA buffer.
+- Forward byte searches and comparisons (`REPNE SCASB` and `REPE CMPSB`) scan guest RAM in native page-bounded batches. The guest keeps the original cursor, count and flags at the first match, difference or end of the scan.
 
 ### Fixed
 
