@@ -133,7 +133,9 @@ inline void texel(const uint8_t* p, uint8_t* o) {
 template <Kind K, bool ExpandedPalette = false>
 void decode_texels(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, uint32_t bpp, size_t pitch,
                    const uint32_t* at_x, const uint32_t* at_y, const uint8_t* palette) {
-    const auto decode = [palette](const uint8_t* p, uint8_t* o) {
+    // (Captured by default: only the palette kinds use the palette, and Clang
+    // rejects an explicit capture the others leave unused.)
+    const auto decode = [=](const uint8_t* p, uint8_t* o) {
         // P8 indices address A8R8G8B8 palette entries directly.
         if constexpr (ExpandedPalette) std::memcpy(o, palette + size_t(*p) * 4, 4);
         else if constexpr (K == Kind::P8) texel<Kind::Argb8>(palette + size_t(*p) * 4, o);
