@@ -176,11 +176,15 @@ int main() {
             Settings s = default_settings();
             s.volume = 5;
             s.sharpness = 35;
+            s.hud_placement = Settings::HudPlacement::Custom;
+            s.hud_inset_x = 7;
+            s.hud_inset_y = 9;
             CHECK(save_settings(folder, s));
             CHECK(fs::is_regular_file(settings_file(folder), ec));
             CHECK(!fs::exists(fs::path(settings_file(folder)).concat(".new"), ec));
             const Settings b = load_settings(folder);
             CHECK(b.volume == 5 && b.sharpness == 35);
+            CHECK(b.hud_placement == Settings::HudPlacement::Custom && b.hud_inset_x == 7 && b.hud_inset_y == 9);
             if (std::FILE* f = qilin::open_file(folder / "run.log", "wb")) {
                 CHECK(std::fputs("a log line\n", f) >= 0);
                 std::fclose(f);

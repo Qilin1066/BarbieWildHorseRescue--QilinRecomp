@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Full local check against your own copy of the game (not run in CI: the game
+# can't be distributed).
+#
+#   tools/check/check_xbe.sh <game> [build-dir]
+#
+# <game>: the disc image, the extracted disc's folder or its default.xbe.
+# On a multi-config build (Visual Studio), pass the configuration's folder:
+# build/Release.
+#
+# 1. unit tests
+# 2. function discovery / CFG summary
+# 3. Zydis vs LLVM cross-check on every reachable instruction (strict) and on a
+#    linear sweep of every code section (known-benign classes reported)
+# 4. differential test of the lifted C++ against the original x86 under
+#    Unicorn (skipped if the unicorn Python package is missing; CXX names the
+#    compiler, "zig c++" for example)
+set -euo pipefail
+GAME=${1:?usage: check_xbe.sh <game> [build-dir]}
+BUILD=${2:-build}
+HERE=$(cd "$(dirname "$0")" && pwd)
+PY=$(command -v python3 || command -v python)
+OUT=$(mktemp -d)
+trap 'rm -rf "$OUT"' EXIT
+
+"$BUILD/qilin_tests"
+"$BUILD/qilin" cfg "$GAME"
+"$BUILD/qilin" insns "$GAME" -o "$OUT/reach.txt"
+"$BUILD/qilin" insns "$GAME" --linear -o "$OUT/linear.txt"
+"$PY" "$HERE/verify_decoder.py" --reachable "$OUT/reach.txt" --linear "$OUT/linear.txt"
+if "$PY" -c "import unicorn" 2>/dev/null; then
+    "$PY" "$HERE/../difftest/difftest.py" --qilin "$BUILD/qilin" --xbe "$GAME" --work "$OUT/difftest" \
+        --cxx "${CXX:-c++}" --trials 8 --variants 2
+else
+    echo "skipping differential test: pip install unicorn"
+fi

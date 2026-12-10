@@ -166,6 +166,11 @@ int main() {
         for (SDL_JoystickID& joystick : extra) joystick = SDL_AttachVirtualJoystick(&desc);
         Input input;
         CHECK(input.start() && input.connected_ports() == 15);
+        // Each port's connection has an identity until its device leaves;
+        // port 1's is the keyboard's, whatever pad is there too.
+        const uint64_t second = input.connection_id(1);
+        CHECK(input.connection_id(0) == uint64_t(1) << 32 && second != 0 && second != input.connection_id(2));
+        CHECK(input.connection_id(4) == 0);
         auto pump = [&] {
             SDL_Event e;
             while (SDL_PollEvent(&e)) input.on_event(e);
@@ -174,6 +179,7 @@ int main() {
         CHECK(SDL_DetachVirtualJoystick(first));
         pump();
         CHECK(input.connected_ports() == 15);  // the fifth took port 1
+        CHECK(input.connection_id(0) == uint64_t(1) << 32 && input.connection_id(1) == second);
         SDL_Joystick* fifth = SDL_OpenJoystick(extra.back());
         CHECK(fifth != nullptr);
         if (fifth) {
@@ -205,6 +211,7 @@ int main() {
         for (SDL_JoystickID joystick : extra) CHECK(SDL_DetachVirtualJoystick(joystick));
         pump();
         CHECK(input.connected_ports() == 1);  // the keyboard's alone
+        CHECK(input.connection_id(1) == 0 && input.connection_id(0) == uint64_t(1) << 32);
     }
     SDL_Quit();
 

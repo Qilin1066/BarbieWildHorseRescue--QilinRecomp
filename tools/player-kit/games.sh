@@ -46,6 +46,9 @@ write_game_txt() {
         printf 'step.1={qilin} lift {input} --out {gen}\n'
         printf 'compile_memory_mb=1300\nbuild_space_mb=2048\ncache_mb=2048\n'
         printf 'run_args={input}\n'
+        # Launcher 16's crash report, with the newest F9 capture from the game's
+        # data folder (as The Simpsons: Road Rage has it).
+        printf 'crash_report=1\ncrash_captures=captures\n'
         printf 'old_files=Play Wild Horse Rescue.bat; WildHorseRescue.exe; WildHorseRescue.exe.previous; WildHorseRescue.exe.new; run.log; run-errors.log; kit/play.ps1; kit/ninja.exe; kit/kit.ninja; work/build.ninja; work/.ninja_log; work/.ninja_deps; work/built-with.txt\n'
         printf 'old_input_file=work/disc-folder.txt\n'
         printf 'compiler=%s\n' "$3"

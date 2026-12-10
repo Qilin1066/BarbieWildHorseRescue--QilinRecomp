@@ -208,9 +208,13 @@ void idle(rt::Context& c);
 // The Xbox's time-stamp counter (rdtsc, 733 MHz), from the host's clock: what
 // XAPI's QueryPerformanceCounter reads.
 uint64_t tsc_now();
-// Takes a span off it: the time the game stood still under the settings
-// menu, so the game's own frame timer (it reads rdtsc) sees no jump.
-void tsc_skip(std::chrono::nanoseconds d);
+// The game's clocks stand still under the settings menu: the time-stamp
+// counter and KeTickCount (the game's frame timer and its waits' times)
+// leave out the time from game_clock_pause(true) to (false), so the game
+// sees no jump when the menu closes. game_clock_stopped: the time left out
+// up to `now`.
+void game_clock_pause(bool on);
+std::chrono::nanoseconds game_clock_stopped(std::chrono::steady_clock::time_point now);
 void add_idle_hook(void (*hook)(rt::Context&));
 
 // This game's natively replaced functions (game_native.cpp), for the supported build only.
@@ -228,7 +232,10 @@ void register_xinput(platform::Input* input);
 // start back ls rs, or a thumbstick pushed fully (lu ld ll lr, ru rd rl
 // rr), joined by +, held from frame FRAME (counted as frames
 // are shown) for FRAMES (default 6). False, with why, if it doesn't parse.
-bool set_input_script(std::string_view script, std::string* why);
+// Prefix the whole script with "ms:" for elapsed milliseconds instead
+// of frames, starting at the port's first poll (default hold: 100 ms).
+// `port`: 0 to 3 (--press-port N is port N - 1).
+bool set_input_script(std::string_view script, std::string* why, uint32_t port = 0);
 // Port `port`'s state with the script's presses for the frame now shown
 // added, and the ports the script plugs in (bit n: port n).
 platform::PadState with_script(uint32_t port, platform::PadState s);
@@ -244,8 +251,15 @@ void register_kernel_crypto();  // XcSHA*, XcHMAC (kernel_crypto.cpp); register_
 // hard disk's partitions are data/partition1..6.
 struct IoConfig {
     std::filesystem::path disc, data;
+    bool warm_disc = false;  // read the disc's files through once in the background, so the system has them in memory
 };
 void register_kernel_io(const IoConfig& cfg);
+// Nanoseconds spent reading the game's files since the last call (the long-frame log's).
+uint64_t take_file_read_ns();
+// The files the game wrote are closed on a thread of their own (a close can
+// wait seconds on an antivirus); this waits for every close and save-history
+// copy under way, before the process ends (shutdown_player).
+void finish_file_work();
 // Fills in the object behind a kernel data export (XeImageFileName,
 // HalDiskCachePartitionCount …) at `addr`, which its thunk slot points to.
 void init_kernel_data(rt::Context& c, uint32_t ordinal, uint32_t addr);
@@ -263,7 +277,10 @@ void preload_section(rt::Context& c, uint32_t header);
 // Contiguous memory (MmAllocateContiguousMemory and the runtime's own guest
 // objects): committed, top-down, below kPhysicalLimit; 0 if there's no room.
 inline constexpr uint32_t kPhysicalLimit = 0x10000000u;
-uint32_t contiguous(uint32_t bytes, uint32_t lowest, uint32_t highest, uint32_t align, uint32_t protect);
+// report_failure false: a failure the caller expects and handles (it frees a
+// cache and asks again) isn't logged.
+uint32_t contiguous(uint32_t bytes, uint32_t lowest, uint32_t highest, uint32_t align, uint32_t protect,
+                    bool report_failure = true);
 
 // ---- Threads. fs points at the KPCR, whose PrcbData.CurrentThread (+0x28)
 // is the running thread's KTHREAD (kernel.cpp).

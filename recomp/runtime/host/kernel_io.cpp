@@ -10,24 +10,30 @@
 // Every Nt* function here follows the kernel's documented behaviour on the
 // guest's own structures (OBJECT_ATTRIBUTES, IO_STATUS_BLOCK, the
 // information classes), and I/O completes synchronously. Anything the game
-// asks for that isn't modelled yet (an APC routine, an event handle, an
-// information class) stops the runtime with its name.
+// asks for that isn't modelled yet stops the runtime with its name.
 #include <set>
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "host.hpp"
@@ -40,6 +46,9 @@
 namespace qilin::host {
 namespace fs = std::filesystem;
 namespace {
+std::atomic<uint64_t> g_io_ns{0};  // time spent reading the game's files, for the long-frame log
+std::atomic<int> g_game_reads{0};                                 // reads of the game's in progress
+std::atomic<std::chrono::steady_clock::rep> g_last_game_read{0};  // when its last one ended
 
 // ---------------------------------------------------------------- statuses
 constexpr uint32_t kSuccess = 0, kNoMoreFiles = 0x80000006, kBufferOverflow = 0x80000005,
@@ -104,6 +113,10 @@ std::vector<Device>& devices() {
     static std::vector<Device> d;
     return d;
 }
+std::set<fs::path>& made_roots() {  // partition folders made this run (resolve)
+    static std::set<fs::path> m;
+    return m;
+}
 std::map<std::string, std::string>& links() {  // lower-case link name -> target
     static std::map<std::string, std::string> l;
     return l;
@@ -115,6 +128,13 @@ fs::path child(const fs::path& dir, const std::string& name) {
     fs::path p = dir / name;
     std::error_code ec;
     if (fs::exists(p, ec)) return p;
+#ifdef _WIN32
+    // Windows' own lookup ignores case already (NTFS's folders are case-
+    // insensitive unless made otherwise): a scan would only repeat the miss,
+    // a whole folder read each time the game asks for a file it hasn't
+    // written yet. (From GBTGhoulies.)
+    return p;
+#endif
     const std::string want = lower(name);
     for (const auto& e : fs::directory_iterator(dir, ec))
         if (lower(qilin::utf8_path(e.path().filename())) == want) return e.path();
@@ -186,10 +206,18 @@ std::optional<Resolved> resolve(std::string name, const std::string& root, uint3
         if (!low.starts_with(d.name) || (low.size() > d.name.size() && low[d.name.size()] != '\\')) continue;
         Resolved r{&d, {}, name};
         const std::string rest = name.substr(d.name.size());
-        // Partitions are directories made on first use.
+        // Partitions are directories made on first use (once a run: a format
+        // empties one but keeps it, and each look was several system calls
+        // on every file the game opened or asked about).
         std::error_code ec;
-        if (d.partition > 0) fs::create_directories(d.root, ec);
-        else if (d.partition == 0) fs::create_directories(d.root.parent_path(), ec);
+        if (d.partition >= 0) {
+            const fs::path folder = d.partition > 0 ? d.root : d.root.parent_path();
+            if (!made_roots().contains(folder)) {
+                fs::create_directories(folder, ec);
+                if (!ec) made_roots().insert(folder);
+                ec.clear();
+            }
+        }
         if (rest.empty()) return r;  // the device object itself: no host path
         fs::path p = d.root;         // "\\": the volume's root directory
         size_t at = 0;
@@ -229,12 +257,13 @@ struct Handle {
     fs::path host;
     std::string object;  // object name, for relative opens
     std::unique_ptr<std::fstream> file;
-    uint32_t granted_access = 0;
     uint64_t position = 0;
+    uint32_t granted_access = 0, mode = 0;
     // A file on a read-only device (the disc): its size, asked of the host
     // at its first read (two calls to the file system for every read before).
     std::optional<uint64_t> fixed_size;
-    bool writable = false, delete_on_close = false;
+    uint64_t disc_stream_position = 0;  // where the stream's last read left it (consecutive reads keep its buffer)
+    bool writable = false, write_attributes = false, delete_on_close = false;
     // write_failed: a write or flush failed, and every write, flush and the
     // close after it fail too; history_saved: the file's save history has
     // its copy from before this handle changed it (preserve_save).
@@ -260,18 +289,105 @@ Handle* find(uint32_t h) {
     return it == handles().end() ? nullptr : &it->second;
 }
 
+// Files the game wrote are closed on a thread of their own (from
+// GBTGhoulies' 0.51.0). On Windows the close of a file just written can take
+// a long time: the antivirus scans it then, and the game thread stood still
+// meanwhile (0.5 s and 1.7 s in GBTGhoulies; the console's close is
+// immediate). Its bytes are flushed to the system first, on the game thread,
+// so a failed write is still the close's error and every later open sees
+// them. What needs the file closed waits for it (wait_closed): opening the
+// path to write or truncate, deleting it, formatting the partition. The rest
+// (reading, its size and attributes) works on a file still open here, as a
+// host file opened for sharing. A save's copy in the save history
+// (preserve_save) is written there too.
+class Closer {
+public:
+    void close_later(fs::path path, std::unique_ptr<std::fstream> file) {
+        auto shared = std::shared_ptr<std::fstream>(std::move(file));
+        later(path, [path, shared] {
+            shared->close();
+            if (shared->fail()) std::fprintf(stderr, "qilin: closing %s failed after its bytes were written\n", qilin::utf8_path(path).c_str());
+        });
+    }
+    // `work` on the closer's thread, after what was asked before; `path` is
+    // the file it makes or closes, for wait_closed.
+    void later(fs::path path, std::function<void()> work) {
+        std::lock_guard lock(mutex_);
+        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+        queue_.emplace_back(std::move(path), std::move(work));
+        wake_.notify_all();
+    }
+    // Until no close of `path` (empty: of any file) is waiting or running.
+    void wait_closed(const fs::path& path) {
+        std::unique_lock lock(mutex_);
+        done_.wait(lock, [&] {
+            if (path.empty()) return queue_.empty() && closing_.empty();
+            if (closing_ == path) return false;
+            return std::none_of(queue_.begin(), queue_.end(), [&](const auto& q) { return q.first == path; });
+        });
+    }
+    ~Closer() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+            wake_.notify_all();
+        }
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    void run() {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            wake_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+            if (queue_.empty()) return;  // stopping, everything closed
+            auto [path, work] = std::move(queue_.front());
+            queue_.pop_front();
+            closing_ = path;
+            lock.unlock();
+            work();
+            work = nullptr;
+            lock.lock();
+            closing_.clear();
+            done_.notify_all();
+        }
+    }
+    std::mutex mutex_;
+    std::condition_variable wake_, done_;
+    std::deque<std::pair<fs::path, std::function<void()>>> queue_;
+    fs::path closing_;
+    bool stop_ = false;
+    std::thread thread_;
+};
+Closer& closer() {
+    static Closer c;
+    return c;
+}
+
 // The save history: before a file on partition 1 (E:, the title's saves and
 // data) is first changed through a handle (truncated, written, resized or
 // deleted), the copy there is kept in save-history/partition1/<its path>/
 // beside the partitions, outside the guest's disk: 1.bin the newest, 5.bin
-// the oldest, each older one moved down first. Every copy goes through
-// file_store's checked replacement; if one fails, the change is refused
+// the oldest. The save's bytes are read now (before the game writes over
+// them); the older copies move one place down by renaming (each was written
+// and flushed whole when it was made), once the last save's copy is
+// written; the new 1.bin is written through file_store's checked
+// replacement on the closer's thread (GBTGhoulies': five checked copies on
+// the game thread stood it still for 100 to 200 ms at each save). If the
+// save can't be read or a copy can't be moved, the change is refused
 // (STATUS_ACCESS_DENIED) and the save is left as it was. The cache
 // partitions (X:, Y:, Z:) aren't kept. These are copies of single files,
 // not of a whole save at once.
 constexpr int kSaveHistory = 5;
 bool preserve_save(const Device& device, const fs::path& path) {
     if (device.partition != 1) return true;
+    struct HistoryTime {  // the copy's reads and renames count as the game's file time (the long-frame log)
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~HistoryTime() {
+            g_io_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()),
+                              std::memory_order_relaxed);
+        }
+    } measured;
     std::error_code ec;
     const bool exists = fs::exists(path, ec);
     if (ec) return false;
@@ -279,12 +395,24 @@ bool preserve_save(const Device& device, const fs::path& path) {
     const fs::path folder = device.root.parent_path() / "save-history" / "partition1" / path.lexically_relative(device.root);
     fs::create_directories(folder, ec);
     if (ec) return false;
+    std::string bytes;
+    if (!platform::read_file(path, bytes)) return false;
+    const fs::path newest = folder / "1.bin";
+    closer().wait_closed(newest);
     for (int n = kSaveHistory - 1; n >= 1; --n) {
         const fs::path older = folder / (std::to_string(n) + ".bin");
         const bool present = fs::exists(older, ec);
-        if (ec || (present && !platform::atomic_copy(older, folder / (std::to_string(n + 1) + ".bin")))) return false;
+        if (ec) return false;
+        if (present) {
+            fs::rename(older, folder / (std::to_string(n + 1) + ".bin"), ec);
+            if (ec) return false;
+        }
     }
-    return platform::atomic_copy(path, folder / "1.bin");
+    closer().later(newest, [newest, bytes = std::move(bytes)] {
+        if (!platform::atomic_write(newest, bytes))
+            std::fprintf(stderr, "qilin: the save history's copy %s couldn't be written\n", qilin::utf8_path(newest).c_str());
+    });
+    return true;
 }
 bool preserve_save(Handle& h) {
     if (h.history_saved) return true;
@@ -320,15 +448,38 @@ std::optional<Resolved> resolve_attributes(const rt::Context& c, uint32_t oa, ui
 }
 
 // ---------------------------------------------------------------- times and attributes
+using FileTime = fs::file_time_type;
+using FileTicks = std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>;
+constexpr int64_t kFileTimeUnixEpoch = 116444736000000000LL;
+
 uint64_t filetime(const fs::path& p) {  // 100 ns since 1601
     std::error_code ec;
     const auto t = fs::last_write_time(p, ec);
     if (ec) return 0;
-    // file_clock to system_clock (clock_cast isn't in every supported libc++).
-    const auto sys = std::chrono::system_clock::now() +
-                     std::chrono::duration_cast<std::chrono::system_clock::duration>(t - fs::file_time_type::clock::now());
-    const int64_t unix_100ns = std::chrono::duration_cast<std::chrono::nanoseconds>(sys.time_since_epoch()).count() / 100;
-    return uint64_t(unix_100ns + 116444736000000000LL);
+#ifdef _MSVC_STL_VERSION
+    // MSVC's file clock uses the FILETIME epoch and unit.
+    const int64_t ticks = t.time_since_epoch().count();
+    return ticks > 0 ? uint64_t(ticks) : 0;
+#else
+    using HostTicks = std::chrono::duration<FileTime::rep, FileTicks::period>;
+    const auto sys = FileTime::clock::to_sys(std::chrono::time_point_cast<HostTicks>(t));
+    const auto ticks = sys.time_since_epoch().count();
+    if (ticks < -kFileTimeUnixEpoch || ticks > std::numeric_limits<int64_t>::max() - kFileTimeUnixEpoch) return 0;
+    return uint64_t(ticks + kFileTimeUnixEpoch);
+#endif
+}
+
+std::optional<FileTime> host_filetime(int64_t stamp) {
+#ifdef _MSVC_STL_VERSION
+    return FileTime{FileTicks{stamp}};
+#else
+    const std::chrono::sys_time<FileTicks> sys{FileTicks{stamp - kFileTimeUnixEpoch}};
+    const auto t = FileTime::clock::from_sys(sys);
+    using NativeTicks = std::chrono::duration<long double, FileTime::period>;
+    const NativeTicks native = t.time_since_epoch();
+    if (native < NativeTicks{FileTime::duration::min()} || native > NativeTicks{FileTime::duration::max()}) return std::nullopt;
+    return std::chrono::time_point_cast<FileTime::duration>(t);
+#endif
 }
 uint32_t attributes(const fs::path& p, bool device_writable) {
     std::error_code ec;
@@ -340,6 +491,22 @@ uint64_t host_size(const fs::path& p) {
     if (fs::is_directory(p, ec)) return 0;
     const auto n = fs::file_size(p, ec);
     return ec ? 0 : uint64_t(n);
+}
+// An open file's size, through its own handle: asking by path opens the
+// file again, which on Windows can wait for the antivirus to finish with it
+// (160 ms once in GBTGhoulies' self test, a cache file just written and
+// closed). Its writes are flushed as they're made, so the system's size is
+// current. The stream's read position moves: the next read seeks.
+uint64_t open_size(Handle& h) {
+    if (h.file && h.kind == Handle::Kind::File) {
+        h.file->clear();
+        h.file->seekg(0, std::ios::end);
+        const auto end = h.file->tellg();
+        h.file->clear();
+        h.disc_stream_position = std::numeric_limits<uint64_t>::max();
+        if (end >= 0) return uint64_t(end);
+    }
+    return host_size(h.host);
 }
 // FILE_NETWORK_OPEN_INFORMATION: Creation, LastAccess, LastWrite, Change
 // times, AllocationSize, EndOfFile, FileAttributes (56 bytes).
@@ -359,7 +526,7 @@ void io_status(const rt::Context& c, uint32_t iosb, uint32_t status, uint32_t in
 }
 
 // ---------------------------------------------------------------- NtCreateFile / NtOpenFile
-constexpr uint32_t kGenericWrite = 0x40000000, kGenericAll = 0x10000000,
+constexpr uint32_t kGenericWrite = 0x40000000, kGenericAll = 0x10000000, kFileWriteAttributes = 0x100,
                    kDelete = 0x10000;
 constexpr uint32_t kSupersede = 0, kOpen = 1, kCreate = 2, kOpenIf = 3, kOverwrite = 4, kOverwriteIf = 5;
 constexpr uint32_t kDirectoryFile = 0x1, kNonDirectoryFile = 0x40, kDeleteOnClose = 0x1000;
@@ -384,6 +551,8 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
     // FILE_OPEN_IF can open an existing object without changing the volume.
     const bool want_write = writable || (granted_access & kDelete) != 0 ||
                             (disposition != kOpen && disposition != kOpenIf);
+    const bool write_attributes = (granted_access & kFileWriteAttributes) != 0;
+    if ((options & kDeleteOnClose) && !(granted_access & kDelete)) return kAccessDenied;
     if (r->host.empty()) {  // the device itself (\Device\CdRom0): raw volume access
         if (want_write && !r->device->writable) return kWriteProtected;
         Handle h{Handle::Kind::Device};
@@ -391,10 +560,12 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
         h.object = r->object;
         h.writable = want_write;
         h.granted_access = granted_access;
+        h.mode = options & 0x3E;
         st(c, phandle, new_handle(std::move(h)));
         io_status(c, iosb, kSuccess, 1);  // FILE_OPENED
         return kSuccess;
     }
+    if (want_write) closer().wait_closed(r->host);  // a close of it still under way (Closer)
     std::error_code ec;
     const bool exists = fs::exists(r->host, ec), is_dir = exists && fs::is_directory(r->host, ec);
     if (!fs::exists(r->host.parent_path(), ec)) {
@@ -414,9 +585,12 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
         }
         Handle h{Handle::Kind::Directory};
         h.granted_access = granted_access;
+        h.mode = options & 0x3E;
+        h.delete_on_close = (options & kDeleteOnClose) != 0;
         h.device = r->device;
         h.host = r->host;
         h.object = r->object;
+        h.write_attributes = write_attributes;
         st(c, phandle, new_handle(std::move(h)));
         io_status(c, iosb, kSuccess, info);
         return kSuccess;
@@ -426,9 +600,12 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
         if (disposition != kOpen && disposition != kOpenIf) return kFileIsADirectory;
         Handle h{Handle::Kind::Directory};
         h.granted_access = granted_access;
+        h.mode = options & 0x3E;
+        h.delete_on_close = (options & kDeleteOnClose) != 0;
         h.device = r->device;
         h.host = r->host;
         h.object = r->object;
+        h.write_attributes = write_attributes;
         st(c, phandle, new_handle(std::move(h)));
         io_status(c, iosb, kSuccess, 1);
         return kSuccess;
@@ -454,12 +631,14 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
     if (!*f) return kAccessDenied;
     Handle h{Handle::Kind::File};
     h.granted_access = granted_access;
+    h.mode = options & 0x3E;
     h.device = r->device;
     h.host = r->host;
     h.object = r->object;
     h.file = std::move(f);
     h.history_saved = truncate;  // kept just now, or nothing to keep
     h.writable = writable;
+    h.write_attributes = write_attributes;
     h.delete_on_close = (options & kDeleteOnClose) != 0;
     st(c, phandle, new_handle(std::move(h)));
     io_status(c, iosb, kSuccess, info);
@@ -497,8 +676,18 @@ void nt_close(rt::Context& c) {
     uint32_t status = h.write_failed ? kAccessDenied : kSuccess;
     if (h.file) {
         if (!h.write_failed && !h.file->bad()) h.file->clear();  // a read's EOF is no close failure
-        h.file->close();
-        if (h.file->fail()) status = kAccessDenied;
+        if (h.writable && !h.delete_on_close) {
+            // Its bytes to the system now, the close itself on the closer's thread.
+            if (h.write_failed || !file_io::flush(*h.file)) {
+                status = kAccessDenied;
+                h.file->close();
+            } else {
+                closer().close_later(h.host, std::move(h.file));
+            }
+        } else {
+            h.file->close();
+            if (h.file->fail()) status = kAccessDenied;
+        }
         h.file.reset();
     }
     if (h.delete_on_close && status == kSuccess) {
@@ -506,6 +695,7 @@ void nt_close(rt::Context& c) {
             status = kAccessDenied;
         } else {
             std::error_code ec;
+            closer().wait_closed(h.host);  // another handle's close of it
             fs::remove(h.host, ec);
             if (ec) status = kAccessDenied;
         }
@@ -530,6 +720,11 @@ void raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn) {
     if (uint64_t(buf) + len > c.mem_size) {
         io_status(c, iosb, 0xC0000005, 0);
         ret(c, 0xC0000005, 32);
+        return;
+    }
+    if (off > uint64_t(std::numeric_limits<std::streamoff>::max()) - len) {
+        io_status(c, iosb, kInvalidParameter, 0);
+        ret(c, kInvalidParameter, 32);
         return;
     }
     if ((off | len) & 511) {  // sector-aligned, as the disk driver requires
@@ -571,6 +766,7 @@ void raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn) {
     } else if (d.partition > 0 && write) {
         if (off == 0 && len >= 4 && std::memcmp(p, "FATX", 4) == 0) {
             std::error_code ec;
+            closer().wait_closed({});  // nothing of the volume still being closed
             for (fs::directory_iterator it(d.root, ec), end; !ec && it != end; it.increment(ec)) fs::remove_all(it->path(), ec);
             // Keep the header (its cluster size is the volume's from now on),
             // only once the format has emptied the partition.
@@ -592,7 +788,8 @@ void raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn) {
 //     PIO_STATUS_BLOCK, PVOID Buffer, ULONG Length, PLARGE_INTEGER ByteOffset) (219, 236)
 void transfer(rt::Context& c, bool write, const char* fn) {
     Handle* h = find(arg(c, 0));
-    const uint32_t event = arg(c, 1), apc = arg(c, 2), iosb = arg(c, 4), buf = arg(c, 5), len = arg(c, 6), poff = arg(c, 7);
+    const uint32_t event = arg(c, 1), apc = arg(c, 2), apc_context = arg(c, 3),
+                   iosb = arg(c, 4), buf = arg(c, 5), len = arg(c, 6), poff = arg(c, 7);
     // The transfer completes before the call returns; the event (reset as it
     // starts, set when it ends) and the completion APC (ApcRoutine(ApcContext,
     // IoStatusBlock, 0), run at the thread's next alertable wait) follow it.
@@ -606,9 +803,10 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         rt::st32(mem(c), event_object + 4, 0, 0);  // KEVENT SignalState
     }
     if (h && h->kind == Handle::Kind::Device) {
-        if (apc) unmodelled(fn, "an APC routine on a raw device");
         raw_transfer(c, *h, write, fn);
         if (event_object) sched::set_event(event_object, 1);  // the disc's and the hard disk's increment
+        // raw_transfer has already popped the syscall arguments.
+        if (apc) sched::queue_apc_self(apc, apc_context, iosb, 0);
         return;
     }
     if (!h || h->kind != Handle::Kind::File) {
@@ -654,17 +852,39 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         if (!written) status = kAccessDenied, h->write_failed = true;
     } else {
         uint64_t size = 0;
-        if (h->device->writable) size = host_size(h->host);
+        if (h->device->writable) size = open_size(*h);
         else size = h->fixed_size ? *h->fixed_size : *(h->fixed_size = host_size(h->host));
         if (off >= size && len) {
             status = kEndOfFile;
         } else {
-            h->file->clear();
-            h->file->seekg(std::streamoff(off));
-            h->file->read(reinterpret_cast<char*>(c.mem + buf), len);
-            done = uint32_t(h->file->gcount());
-            if (h->file->bad() || (h->file->fail() && !h->file->eof())) status = kAccessDenied, done = 0;
-            else if (!done && len) status = kEndOfFile;
+            const auto io0 = std::chrono::steady_clock::now();
+            g_game_reads.fetch_add(1, std::memory_order_relaxed);  // the warm-up stands aside
+            char* const data = reinterpret_cast<char*>(c.mem + buf);
+            const uint64_t tail = off + done;
+            if (done < len && tail < size) {
+                // Keep buffered input across consecutive disc reads (no seek,
+                // which drops the stream's buffer). A writable stream can also
+                // be repositioned by a write or flush.
+                if (h->device->writable || h->disc_stream_position != tail || !h->file->good()) {
+                    h->file->clear();
+                    h->file->seekg(std::streamoff(tail));
+                }
+                h->file->read(data + done, len - done);
+                done += uint32_t(h->file->gcount());
+                h->disc_stream_position = off + done;
+                if (h->file->bad() || (h->file->fail() && !h->file->eof())) status = kAccessDenied, done = 0;
+            }
+            if (status == kSuccess && !done && len) status = kEndOfFile;
+            const auto io1 = std::chrono::steady_clock::now();
+            g_last_game_read.store(io1.time_since_epoch().count(), std::memory_order_relaxed);
+            g_game_reads.fetch_sub(1, std::memory_order_relaxed);
+            const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(io1 - io0).count());
+            g_io_ns += ns;
+            // Reads over 3 ms are logged (the first 300): a stutter while a scene loads is often the disk.
+            static uint32_t slow = 0;
+            if (ns > 3'000'000 && slow < 300)
+                ++slow, std::fprintf(stderr, "qilin: reading %u bytes at %llu of %s took %.1f ms\n", len, static_cast<unsigned long long>(off),
+                                     utf8_path(h->host.filename()).c_str(), double(ns) / 1e6);
         }
     }
     if (status == kSuccess) h->position = off + done;
@@ -699,11 +919,14 @@ void nt_query_information_file(rt::Context& c) {
     switch (cls) {
         case 4: need = 40; break;   // FileBasicInformation
         case 5: need = 24; break;   // FileStandardInformation
+        case 6: need = 8; break;    // FileInternalInformation
+        case 7: case 8: case 16: case 17: need = 4; break;
         case 14: need = 8; break;   // FilePositionInformation
         case 34: need = 56; break;  // FileNetworkOpenInformation
         default: unmodelled("NtQueryInformationFile", strf("information class %u", cls));
     }
     if (len < need) {
+        io_status(c, iosb, kInfoLengthMismatch, 0);
         ret(c, kInfoLengthMismatch, 20);
         return;
     }
@@ -717,7 +940,7 @@ void nt_query_information_file(rt::Context& c) {
             break;
         }
         case 5: {  // AllocationSize, EndOfFile, NumberOfLinks, DeletePending, Directory
-            const uint64_t n = host_size(h->host);
+            const uint64_t n = h->kind == Handle::Kind::Directory ? 0 : open_size(*h);
             st64(c, out, (n + 0xFFF) & ~uint64_t(0xFFF));
             st64(c, out + 8, n);
             st(c, out + 16, 1);
@@ -726,7 +949,22 @@ void nt_query_information_file(rt::Context& c) {
             rt::st16(mem(c), out + 22, 0, 0);
             break;
         }
+        case 6: {  // IndexNumber: XAPI's GetFileInformationByHandle makes it nFileIndexHigh/Low. A FATX
+                   // file's number is where its directory entry lies; here it is the same for the same
+                   // file every run, wherever the data folder is: a hash of its device and its name
+                   // there, lower-case. (From The Simpsons: Road Rage.)
+            const std::u8string name = h->host.lexically_relative(h->device->root).generic_u8string();
+            uint64_t n = 0xCBF29CE484222325ull;
+            for (const char ch : h->device->name) n = (n ^ uint8_t(ch)) * 0x100000001B3ull;
+            for (const char8_t ch : name) n = (n ^ uint8_t(std::tolower(uint8_t(ch)))) * 0x100000001B3ull;
+            st64(c, out, n);
+            break;
+        }
+        case 7: st(c, out, 0); break;  // FATX/XDVDFS have no extended attributes.
+        case 8: st(c, out, h->granted_access); break;
         case 14: st64(c, out, h->position); break;
+        case 16: st(c, out, h->mode | (h->delete_on_close ? kDeleteOnClose : 0)); break;
+        case 17: st(c, out, 0); break;  // Folder-backed transfers accept byte alignment.
         case 34: network_open_info(c, out, h->host, h->device->writable); break;
     }
     io_status(c, iosb, kSuccess, need);
@@ -766,7 +1004,7 @@ void nt_set_information_file(rt::Context& c) {
             if (!h->file) { status = kInvalidParameter; break; }
             if (file_io::write_access(h->granted_access) != file_io::WriteAccess::Positional) { status = kAccessDenied; break; }
             const uint64_t n = rt::ld64(mem(c), in, 0);
-            if (cls == 20 || n < host_size(h->host)) {
+            if (cls == 20 || n < open_size(*h)) {
                 // A save's history first; the stream's own writes flushed
                 // (and checked) before the host file changes size under it.
                 if (h->write_failed || !preserve_save(*h)) { status = kAccessDenied; break; }
@@ -778,14 +1016,32 @@ void nt_set_information_file(rt::Context& c) {
         }
         case 13:  // FileDispositionInformation: DeleteFile
             if (!h->device->writable) { status = kWriteProtected; break; }
+            if (!(h->granted_access & kDelete)) { status = kAccessDenied; break; }
             if (h->kind == Handle::Kind::Directory && rt::ld8(mem(c), in, 0) && !fs::is_empty(h->host, ec)) {
                 status = kDirectoryNotEmpty;
                 break;
             }
             h->delete_on_close = rt::ld8(mem(c), in, 0) != 0;
             break;
-        case 4:  // FileBasicInformation: times and attributes; the host keeps its own
+        case 4: {  // FileBasicInformation: the timestamp callers compare when copying and caching a file
+            if (!h->write_attributes) { status = kAccessDenied; break; }  // FILE_WRITE_ATTRIBUTES, whatever is set
+            const int64_t stamp = std::bit_cast<int64_t>(rt::ld64(mem(c), in + 16, 0));
+            if (stamp == 0 || stamp == -1 || stamp == -2) break;
+            if (stamp < 0) { status = kInvalidParameter; break; }
+            if (!h->device->writable) { status = kWriteProtected; break; }
+            if (!h->write_attributes) { status = kAccessDenied; break; }
+            const auto time = host_filetime(stamp);
+            if (!time) { status = kInvalidParameter; break; }
+            // Write buffers must reach the file before applying the caller's timestamp.
+            if (h->file && h->writable && (h->write_failed || !file_io::flush(*h->file))) {
+                h->write_failed = true;
+                status = kAccessDenied;
+                break;
+            }
+            fs::last_write_time(h->host, *time, ec);
+            if (ec) status = kAccessDenied;
             break;
+        }
         default:
             unmodelled("NtSetInformationFile", strf("information class %u", cls));
     }
@@ -822,6 +1078,17 @@ uint64_t cluster_bytes(const Device& d) {
     }
     return uint64_t(spc) * 512;
 }
+// A partition's serial number: the volume ID (+4) of the FATX header the last
+// format wrote; 0 for the disc or a partition never formatted.
+uint32_t volume_id(const Device& d) {
+    uint32_t v = 0;
+    if (d.partition < 0) return v;
+    if (std::ifstream f{d.header, std::ios::binary}) {
+        char hdr[8] = {};
+        if (f.read(hdr, sizeof hdr) && std::memcmp(hdr, "FATX", 4) == 0) std::memcpy(&v, hdr + 4, 4);
+    }
+    return v;
+}
 // The bytes a directory tree takes, each file rounded up to whole clusters
 // and each directory taking one, as FATX allocates them.
 uint64_t tree_bytes(const fs::path& root, uint64_t cluster) {
@@ -844,6 +1111,23 @@ void nt_query_volume_information_file(rt::Context& c) {
         return;
     }
     const Device& d = *h->device;
+    if (cls == 1) {  // FileFsVolumeInformation: VolumeCreationTime, VolumeSerialNumber, VolumeLabelLength,
+                     // SupportsObjects, then the label in ANSI (+0x11). XAPI's GetVolumeInformation asks it
+                     // for the label and GetFileInformationByHandle for the serial number. Neither the disc
+                     // nor a FATX volume has a label; a partition's serial number is its FATX header's
+                     // volume ID.
+        if (len < 0x18) {
+            ret(c, kInfoLengthMismatch, 20);
+            return;
+        }
+        st64(c, out, 0);
+        st(c, out + 8, volume_id(d));
+        st(c, out + 12, 0u);
+        rt::st8(mem(c), out + 16, 0, 0);
+        io_status(c, iosb, kSuccess, 0x11);
+        ret(c, kSuccess, 20);
+        return;
+    }
     const uint64_t cluster = cluster_bytes(d), sector = d.partition < 0 ? 2048 : 512;
     uint64_t total, avail = 0;
     if (d.partition < 0) {  // the disc: its files, in 2 KB sectors
@@ -908,6 +1192,27 @@ bool wildcard(std::string_view mask, std::string_view name) {  // * and ?, case-
     return m == mask.size();
 }
 
+// Synchronous I/O still completes an optional event and queues the user's APC
+// for the scheduler's next alertable wait, like NtReadFile and NtWriteFile.
+bool begin_io_completion(rt::Context& c, uint32_t& event_object) {
+    const uint32_t event = arg(c, 1);
+    event_object = event ? sched::handle_object(event) : 0;
+    if (event && !event_object) {
+        ret(c, kInvalidHandle, 40);
+        return false;
+    }
+    if (event_object) st(c, event_object + 4, 0);
+    return true;
+}
+
+void complete_io(rt::Context& c, uint32_t event_object, uint32_t status, uint32_t information) {
+    const uint32_t iosb = arg(c, 4);
+    io_status(c, iosb, status, information);
+    if (event_object) sched::set_event(event_object, 1);
+    if (const uint32_t apc = arg(c, 2)) sched::queue_apc_self(apc, arg(c, 3), iosb, 0);
+    ret(c, status, 40);
+}
+
 // NTSTATUS NtQueryDirectoryFile(HANDLE, HANDLE Event, PIO_APC_ROUTINE, PVOID ApcContext,
 //     PIO_STATUS_BLOCK, PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS,
 //     POBJECT_STRING FileMask, BOOLEAN RestartScan) (207)
@@ -916,16 +1221,16 @@ bool wildcard(std::string_view mask, std::string_view name) {  // * and ?, case-
 // name in ANSI (the Xbox's form). One entry per call, as XAPI asks.
 void nt_query_directory_file(rt::Context& c) {
     Handle* h = find(arg(c, 0));
-    const uint32_t event = arg(c, 1), apc = arg(c, 2), iosb = arg(c, 4), out = arg(c, 5), len = arg(c, 6), cls = arg(c, 7),
+    const uint32_t out = arg(c, 5), len = arg(c, 6), cls = arg(c, 7),
                    mask = arg(c, 8);
     const bool restart = (arg(c, 9) & 0xFF) != 0;
-    if (event) unmodelled("NtQueryDirectoryFile", "an event handle");
-    if (apc) unmodelled("NtQueryDirectoryFile", "an APC routine");
     if (cls != 1) unmodelled("NtQueryDirectoryFile", strf("information class %u", cls));
     if (!h || h->kind != Handle::Kind::Directory) {
         ret(c, h ? kInvalidParameter : kInvalidHandle, 40);
         return;
     }
+    uint32_t event_object;
+    if (!begin_io_completion(c, event_object)) return;
     if (!h->scanned || restart) {
         h->entries.clear();
         std::error_code ec;
@@ -943,15 +1248,14 @@ void nt_query_directory_file(rt::Context& c) {
         // ERROR_FILE_NOT_FOUND. A mask that skipped every entry used to
         // leave the cursor at the end and read as "no more files".
         const uint32_t status = h->returned ? kNoMoreFiles : kNoSuchFile;
-        io_status(c, iosb, status, 0);
-        ret(c, status, 40);
+        complete_io(c, event_object, status, 0);
         return;
     }
     const fs::path p = h->entries[h->cursor].path();
     const std::string name = qilin::utf8_path(p.filename());
     const uint32_t need = 64 + uint32_t(name.size());
     if (len < 64) {
-        ret(c, kInfoLengthMismatch, 40);
+        complete_io(c, event_object, kInfoLengthMismatch, 0);
         return;
     }
     const uint64_t t = filetime(p), n = host_size(p);
@@ -967,8 +1271,7 @@ void nt_query_directory_file(rt::Context& c) {
     ++h->cursor;
     h->returned = true;
     const uint32_t status = fit < name.size() ? kBufferOverflow : kSuccess;
-    io_status(c, iosb, status, std::min(need, len));
-    ret(c, status, 40);
+    complete_io(c, event_object, status, std::min(need, len));
 }
 
 // ---------------------------------------------------------------- device control
@@ -983,13 +1286,13 @@ void nt_query_directory_file(rt::Context& c) {
 // makes, from the retail partition table.
 void nt_device_io_control_file(rt::Context& c) {
     Handle* h = find(arg(c, 0));
-    const uint32_t iosb = arg(c, 4), code = arg(c, 5), out = arg(c, 8), out_len = arg(c, 9);
-    if (arg(c, 1)) unmodelled("NtDeviceIoControlFile", "an event handle");
-    if (arg(c, 2)) unmodelled("NtDeviceIoControlFile", "an APC routine");
+    const uint32_t code = arg(c, 5), out = arg(c, 8), out_len = arg(c, 9);
     if (!h) {
         ret(c, kInvalidHandle, 40);
         return;
     }
+    uint32_t event_object;
+    if (!begin_io_completion(c, event_object)) return;
     uint32_t status = kInvalidDeviceRequest, info = 0;
     const int part = h->kind == Handle::Kind::Device ? h->device->partition : -1;
     if (part >= 0 && code == 0x70000) {  // IOCTL_DISK_GET_DRIVE_GEOMETRY: the whole disk, one sector per "cylinder"
@@ -1025,8 +1328,7 @@ void nt_device_io_control_file(rt::Context& c) {
     }
     // The disc: no drive behind it, so SCSI pass-through (XAPI's DVD
     // authentication check, whose result it ignores) fails as on an empty drive.
-    io_status(c, iosb, status, info);
-    ret(c, status, 40);
+    complete_io(c, event_object, status, info);
 }
 
 // FSCTL_DISMOUNT_VOLUME, which XAPI's formatter sends when it's done: there's
@@ -1038,9 +1340,10 @@ void nt_fs_control_file(rt::Context& c) {
         ret(c, kInvalidHandle, 40);
         return;
     }
+    uint32_t event_object;
+    if (!begin_io_completion(c, event_object)) return;
     if (code != 0x90020) unmodelled("NtFsControlFile", strf("control code %#x", code));
-    io_status(c, arg(c, 4), kSuccess, 0);
-    ret(c, kSuccess, 40);
+    complete_io(c, event_object, kSuccess, 0);
 }
 
 // ---------------------------------------------------------------- symbolic links
@@ -1123,10 +1426,54 @@ constexpr IoFn kIo[] = {
 
 }  // namespace
 
+// The disc's files read through once, in the background, as the game
+// starts: the system then has them in memory, and the game's own reads
+// (which it makes on the thread that draws) don't wait for the disk. On a
+// hard disk that wait is 15-20 ms a read (GBTGhoulies' measurement, its
+// 0.43.0, where this comes from): three dropped frames at 144 Hz.
+void warm_disc(fs::path disc) {
+    std::thread([disc = std::move(disc)] {
+        const auto t0 = std::chrono::steady_clock::now();
+        // A quarter megabyte at a time, and none while the game is reading
+        // or has read in the last 50 ms: on a hard disk the two would
+        // otherwise take turns seeking, and the game's reads (bunched as a
+        // scene loads) waited 60-150 ms behind this one's.
+        std::vector<char> block(1 << 18);
+        auto stand_aside = [] {
+            using Clock = std::chrono::steady_clock;
+            while (g_game_reads.load(std::memory_order_relaxed) > 0 ||
+                   Clock::now().time_since_epoch().count() - g_last_game_read.load(std::memory_order_relaxed) <
+                       std::chrono::duration_cast<Clock::duration>(std::chrono::milliseconds(50)).count())
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        };
+        uint64_t total = 0;
+        std::error_code ec;
+        std::vector<fs::path> files;
+        for (auto it = fs::recursive_directory_iterator(disc, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::recursive_directory_iterator();
+             it.increment(ec))
+            if (it->is_regular_file(ec)) files.push_back(it->path());
+        std::ranges::sort(files);
+        for (const fs::path& f : files) {
+            std::ifstream in(f, std::ios::binary);
+            for (;;) {
+                stand_aside();
+                if (!in.read(block.data(), std::streamsize(block.size())) && in.gcount() <= 0) break;
+                total += uint64_t(in.gcount());
+            }
+        }
+        std::fprintf(stderr, "qilin: the disc's %zu files (%.0f MB) read into the system's memory in %.1f s\n", files.size(), double(total) / 1e6,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }).detach();
+}
+
+uint64_t take_file_read_ns() { return g_io_ns.exchange(0); }
+
 void register_kernel_io(const IoConfig& cfg) {
+    if (cfg.warm_disc) warm_disc(cfg.disc);
     devices().clear();
     links().clear();
     handles().clear();
+    made_roots().clear();
     devices().push_back({"\\device\\cdrom0", cfg.disc, false, -1, {}});
     devices().push_back({"\\device\\harddisk0\\partition0", cfg.data / "partition0.bin", true, 0, {}});
     for (int p = 1; p <= 6; ++p)
@@ -1143,6 +1490,8 @@ void register_kernel_io(const IoConfig& cfg) {
 }
 
 void add_disc_fallback(const std::string& missing, const std::string& stand_in) { disc_fallbacks()[lower(missing)] = stand_in; }
+
+void finish_file_work() { closer().wait_closed({}); }
 
 }  // namespace qilin::host
 

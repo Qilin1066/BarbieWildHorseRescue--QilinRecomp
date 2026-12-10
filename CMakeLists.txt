@@ -44,6 +44,32 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "64-bit hosts only (see docs/roadmap-and-design-targets.md)")
 endif()
 
+# ---- Clang on x86-64: LLVM's X86FixupBWInsts pass off ----
+# The pass turns a byte load that fills a register's low byte into movzx of
+# the whole register when that register is also the address, losing its
+# upper bits (`mov al, [eax+0x18]`; found by The Simpsons: Road Rage's
+# differential test). guest.hpp's set_lo8/set_lo16 already keep it from that
+# pattern; this is the second line of defence, for every file Clang compiles
+# for x86-64 here (QILIN_CLANG_X86_64_FLAGS) and on the player's computer
+# (the kits' build-flags.txt). AArch64, GCC and MSVC have no such pass. A
+# universal macOS build here (arm64 and x86_64 in one compile) can't give it
+# to one architecture only, so goes without; the macOS kit gives it to an
+# Intel Mac's compile (cxxflags.x86_64, tools/player-kit/macos.cmake).
+set(QILIN_CLANG_X86_64_FLAGS "")
+if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$")
+    if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID)  # clang-cl: the target, by MSVC's name
+        set(qilin_target_processor "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+    elseif(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        set(qilin_target_processor "${CMAKE_OSX_ARCHITECTURES}")  # a list when universal: no match below
+    else()
+        set(qilin_target_processor "${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+    if(qilin_target_processor MATCHES "^(x86_64|AMD64|amd64|x64)$")
+        set(QILIN_CLANG_X86_64_FLAGS "-mllvm -fixup-byte-word-insts=false")
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:${QILIN_CLANG_X86_64_FLAGS}>")
+    endif()
+endif()
+
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
 # iPadOS and iOS: the game's runtime only (the iOS kit), for a device or the
 # Simulator, as Toy Commander's (ToyCommander--QilinRecomp) is. QILIN_IOS is
@@ -152,6 +178,9 @@ add_test(NAME qilin_file_io_tests COMMAND qilin_file_io_tests)
 add_executable(qilin_tests recomp/tests/tests.cpp)
 target_link_libraries(qilin_tests PRIVATE qilin_core qilin_warnings)
 qilin_tool(qilin_tests)
+# The real qilin too (its identify on a Unicode folder name, through the command line).
+target_compile_definitions(qilin_tests PRIVATE QILIN_EXE="$<TARGET_FILE:qilin>")
+add_dependencies(qilin_tests qilin)
 add_test(NAME qilin_tests COMMAND qilin_tests)
 
 # The downloads' launcher, `Play Wild Horse Rescue` (tools/player-kit/launcher:
@@ -224,7 +253,7 @@ target_link_libraries(qilin_volk PUBLIC ${CMAKE_DL_LIBS})
 add_library(qilin_file_store STATIC recomp/runtime/platform/file_store.cpp)
 target_include_directories(qilin_file_store PUBLIC recomp/runtime/platform)
 target_link_libraries(qilin_file_store PRIVATE qilin_warnings)
-add_library(qilin_gfx STATIC recomp/runtime/gfx/renderer.cpp recomp/runtime/gfx/fsr/fsr_constants.cpp recomp/runtime/gfx/png.cpp recomp/runtime/gfx/capture.cpp recomp/runtime/gfx/vsh.cpp
+add_library(qilin_gfx STATIC recomp/runtime/gfx/renderer.cpp recomp/runtime/gfx/threaded_renderer.cpp recomp/runtime/gfx/fsr/fsr_constants.cpp recomp/runtime/gfx/png.cpp recomp/runtime/gfx/capture.cpp recomp/runtime/gfx/vsh.cpp
     recomp/runtime/gfx/spirv.cpp recomp/runtime/gfx/nv2a_vs.cpp recomp/runtime/gfx/nv2a_ps.cpp recomp/runtime/gfx/texture.cpp)
 target_include_directories(qilin_gfx PUBLIC recomp/runtime/gfx PRIVATE recomp/runtime)
 target_link_libraries(qilin_gfx PUBLIC qilin_volk qilin_file_store PRIVATE qilin_warnings)
@@ -232,6 +261,8 @@ add_executable(qilin_gfx_tests recomp/runtime/gfx/gfx_tests.cpp)
 target_link_libraries(qilin_gfx_tests PRIVATE qilin_gfx qilin_warnings)
 add_test(NAME qilin_gfx_tests COMMAND qilin_gfx_tests)
 set_tests_properties(qilin_gfx_tests PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME qilin_gfx_tests_threaded COMMAND qilin_gfx_tests)
+set_tests_properties(qilin_gfx_tests_threaded PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT QILIN_TEST_THREADED=1)
 
 # ---- Audio engine: voices and the software mixer ----
 add_library(qilin_audio STATIC recomp/runtime/audio/voice.cpp recomp/runtime/audio/reverb.cpp recomp/runtime/audio/audio_math.cpp)
@@ -374,12 +405,23 @@ add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/k
                               recomp/runtime/host/sched.cpp recomp/runtime/host/kernel_io.cpp recomp/runtime/host/call_guest.cpp
                               recomp/runtime/host/guest_ram.cpp recomp/runtime/host/tsc.cpp recomp/runtime/host/clock.cpp recomp/runtime/host/game_native.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp recomp/runtime/host/dsound.cpp
                               recomp/runtime/host/d3d.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp
-                              recomp/runtime/host/game_hooks.cpp)
+                              recomp/runtime/host/game_hooks.cpp recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp)
 target_include_directories(qilin_host PUBLIC recomp/runtime/host PRIVATE recomp/src)
 target_link_libraries(qilin_host PUBLIC qilin_runtime qilin_gfx qilin_audio qilin_platform qilin_ui PRIVATE qilin_warnings)
+if(WIN32)
+    target_link_libraries(qilin_host PRIVATE dbghelp)  # QILIN_PROFILE's names (host/profiler.cpp)
+endif()
 add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)
 add_test(NAME qilin_host_tests COMMAND qilin_host_tests)
+
+# Direct3D's device made twice and shut down (a real renderer, synthetic
+# guest memory): the viewport's clipping and GetProjectionViewportMatrix.
+add_executable(qilin_d3d_lifetime_tests recomp/runtime/host/d3d_lifetime_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_d3d_lifetime_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_d3d_lifetime_tests COMMAND qilin_d3d_lifetime_tests)
+set_tests_properties(qilin_d3d_lifetime_tests PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(qilin_d3d_vertex_cache_tests recomp/runtime/host/d3d_vertex_cache_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
@@ -394,6 +436,12 @@ set_tests_properties(qilin_d3d_vertex_cache_tests PROPERTIES SKIP_RETURN_CODE 77
 # access outside guest memory faults instead, and guest_ram.cpp's fault
 # handler stops the runtime naming the guest address, at no cost per access.
 option(QILIN_CHECKED_MEMORY "Bounds-check every guest memory access in lifted code" OFF)
+if(QILIN_CHECKED_MEMORY)
+    # The kernel's suspicious-but-survivable calls (a free of something that
+    # isn't an allocation's base) stop the runtime in a checked build; a
+    # release build logs them once.
+    target_compile_definitions(qilin_host PRIVATE QILIN_CHECKED_BUILD)
+endif()
 function(qilin_runner target)   # ARGN: the generated sources
     add_executable(${target} recomp/runtime/host/run.cpp recomp/runtime/dispatch.cpp ${ARGN})
     target_include_directories(${target} PRIVATE recomp/src)
@@ -487,7 +535,7 @@ if(QILIN_PLAYER_KIT)
             # The system libraries SDL3 and the runtime need (MinGW names).
             # Lifted calls nest as deeply as the guest's: a 16 MB main stack.
             set(kit_system_libraries -lm -lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32
-                -lsetupapi -lshell32 -ldinput8 -lwinspool -lcomdlg32 -lbcrypt)
+                -lsetupapi -lshell32 -ldinput8 -lwinspool -lcomdlg32 -lbcrypt -ldbghelp)  # (dbghelp: QILIN_PROFILE's names)
             set(kit_ldflags "-static -O2 -Wl,--stack,16777216")
             set(kit_link_options -static -Wl,--stack,16777216)
             set(kit_icon " $kit/lib/icon.o")
@@ -509,12 +557,19 @@ if(QILIN_PLAYER_KIT)
             message(FATAL_ERROR "no player kit for ${CMAKE_SYSTEM_NAME}")
         endif()
         string(JOIN " " kit_system_text ${kit_system_libraries})
+        # The player compiles with the kit's own compiler family (llvm-mingw
+        # or zig's Clang for Windows, zig's for Linux): on x86-64, Clang's
+        # byte-load pass off, as here (QILIN_CLANG_X86_64_FLAGS).
+        set(kit_cxxflags "${QILIN_KIT_CXXFLAGS}")
+        if(QILIN_CLANG_X86_64_FLAGS)
+            string(APPEND kit_cxxflags " ${QILIN_CLANG_X86_64_FLAGS}")
+        endif()
         # Read by the launcher (tools/player-kit/launcher/build.cpp): `name =
         # value` lines, $kit the kit's folder. The launcher adds -Igen and
         # the native line.
         file(WRITE "${kit_dir}/build-flags.txt"
             "# Written by CMake for the player kit (QILIN_PLAYER_KIT).\n"
-            "cxxflags = ${QILIN_KIT_CXXFLAGS} -I$kit/include\n"
+            "cxxflags = ${kit_cxxflags} -I$kit/include\n"
             "${kit_native}"
             "ldflags = ${kit_ldflags}\n"
             "libs = $kit/lib/libwildhorse_kit.a${kit_icon} ${kit_system_text}\n")

@@ -21,12 +21,18 @@ second Unicorn instance that shares the lifted side's memory. So every
 lifted function in a call tree is compared, whatever its callees are.
 
 Usage:
-  difftest.py --qilin build/qilin --xbe default.xbe [--work /tmp/qd]
+  difftest.py --qilin build/qilin --xbe default.xbe [--work DIR]
               [--trials 24] [--only ADDR] [--cxx g++-14] [--sanitize]
               [--jobs N] [--build-jobs N]
 
+The build's settings (code pages, the C runtime's shared epilogues and x87
+helpers) come from what `qilin lift` writes and the code itself
+(settings.py), and are printed before the trials.
+
 Written for Linux (GCC or Clang); it also runs on Windows with a Clang that
-makes DLLs (`python -m ziglang c++` behind a .bat wrapper as --cxx).
+makes DLLs: --cxx is a command and its options, such as Zig's
+("path/to/zig.exe c++", or "python -m ziglang c++"; a .bat wrapper still
+works). --work defaults to qilin-difftest in the system's temporary folder.
 
 Exit status 1 if any function mismatches. Needs: pip install unicorn mpmath
 """
@@ -38,9 +44,11 @@ import math
 import mmap
 import os
 import random
+import shlex
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -63,9 +71,10 @@ from unicorn.x86_const import (UC_X86_REG_CR0, UC_X86_REG_CR4, UC_X86_REG_CS, UC
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+import settings  # noqa: E402  (this build's settings, derived from what qilin writes)
 
 LIB_NAME = "difftest.dll" if os.name == "nt" else "libdifftest.so"
-
 MEM_SIZE = 64 << 20
 SCRATCH = 0x01000000
 SCRATCH_SIZE = 4 << 20
@@ -80,7 +89,19 @@ GDT = 0x03F11000
 SENTINEL = 0x03FFFFF0
 MAX_INSNS = 200_000
 UC_TIMEOUT_US = 1_000_000  # rep-prefixed instructions count once; cap wall time too
-CODE_LO, CODE_HI = 0x11000, 0x20C000  # .text .. XPP (page-rounded)
+# The build's settings (settings.py, from gen/conventions.json and the
+# reachable listing): set by apply_settings in the driver and in every worker.
+CODE_LO, CODE_HI = 0, 0  # the code pages: read and execute, everything else read and write
+CRT_RANGES = []          # the C runtime and XAPI in .text (EmuFixups' x87 range check)
+GLUE_POPS = {}           # shared epilogues: words of the caller's frame popped before ret
+RETURNS_PAST = set()     # helpers that can return to their caller's caller
+X87_ARGS = {}            # helpers taking that many operands on the x87 stack
+
+
+def apply_settings(s):
+    global CODE_LO, CODE_HI, CRT_RANGES, GLUE_POPS, RETURNS_PAST, X87_ARGS
+    (CODE_LO, CODE_HI), CRT_RANGES = s["code"], s["crt"]
+    GLUE_POPS, RETURNS_PAST, X87_ARGS = s["glue_pops"], s["returns_past"], s["x87_args"]
 
 GPRS = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]
 UC_GPR = [UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX, UC_X86_REG_ESP,
@@ -267,37 +288,25 @@ def build(args, work):
     if args.sanitize:
         # Undefined behaviour in generated code (shifts, overflow, bad casts) aborts the run.
         flags += ["-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
+    cxx = shlex.split(args.cxx, posix=os.name != "nt")  # a command and its options, such as "zig c++"
     objs = []
 
     def cc(src):
         obj = os.path.join(work, os.path.basename(src) + ".o")
-        subprocess.run([args.cxx, *flags, "-c", src, "-o", obj], check=True)
+        subprocess.run([*cxx, *flags, "-c", src, "-o", obj], check=True)
         return obj
 
     with cf.ThreadPoolExecutor(args.build_jobs) as ex:
         objs = list(ex.map(cc, srcs))
     lib = os.path.join(work, LIB_NAME)
     link = ["-fsanitize=undefined"] if args.sanitize else []
-    subprocess.run([args.cxx, "-shared", *link, "-o", lib, *objs], check=True)
+    subprocess.run([*cxx, "-shared", *link, "-o", lib, *objs], check=True)
     return img, lib
 
 
-# C runtime assembly with irregular contracts (recomp/src/main.cpp,
-# crt_conventions): shared epilogues that pop one word of their caller's frame
-# before returning, and helpers that take their operands on the x87 stack.
-# This build's (recomp/src/game.hpp, conventions): _NLG_Notify's shared body
-# (entered after its two pushes), strchr's shared exit and the x87 maths
-# epilogues.
-GLUE_POPS = {0x146C24: 2, 0x146D50: 1, 0x14906E: 1, 0x14907B: 1, 0x1490B9: 1}
-# The C runtime's helpers that take their operands on the x87 stack: each one
-# reads that many registers it didn't load (found by walking each function's
-# fall-through path from its entry, then checked by reading the code).
-# Helpers that can return to their caller's caller (game.hpp, conventions:
-# returns_past_caller).
-RETURNS_PAST = {0x148D06}
-X87_ARGS = {0x14657C: 1, 0x146741: 1, 0x146C34: 1, 0x147830: 2, 0x148CB8: 1, 0x148CE9: 1, 0x148D06: 1, 0x148D49: 1, 0x148EA8: 2,
-            0x148EB6: 1, 0x148EBD: 1, 0x148EED: 2, 0x148F56: 2, 0x148FD0: 1, 0x152278: 1, 0x1522BB: 1, 0x15DD63: 1}
-CRT_LO, CRT_HI = 0x146506, 0x160130  # the C runtime and the rest of XAPI (game.hpp, kLibraries)
+# The C runtime's assembly with irregular contracts (game.hpp's conventions)
+# isn't listed here: settings.py derives GLUE_POPS, RETURNS_PAST and X87_ARGS
+# from what `qilin lift` writes and the code itself, and prints them.
 
 
 class EmuFixups:
@@ -313,11 +322,6 @@ class EmuFixups:
       - SSE add, sub, mul and div (scalar and packed single) with a NaN in both
         operands return the second operand's: Intel returns the first's (the
         destination), quietened, as the lifted code does (rt::sse_nan);
-      - fsin, fcos and fsincos of an infinity set C2 and leave the stack as
-        it is, as for a finite operand out of range; the hardware raises an
-        invalid operation, masked: the indefinite NaN in ST(0), fsincos
-        pushing a second, C2 clear. That is written instead (fptan, whose
-        masked response for an infinity isn't documented, is left alone);
       - after each x87 instruction of the C runtime's maths, a register value
         outside double's exponent range (pow's underflow and overflow paths
         rescale such values by 2^1536) is a known, documented limitation of
@@ -331,6 +335,11 @@ class EmuFixups:
       - fst/fstp st(i) into an empty register leaves it tagged empty: Intel
         tags it valid (C runtime maths ends with `fstp st1` on a one-value stack);
       - fyl2x with an operand <= 0 doesn't pop: the trial is skipped;
+      - fsin, fcos and fsincos of an infinity set C2 and leave the stack as
+        it is, as for a finite operand out of range; the hardware raises an
+        invalid operation, masked: the indefinite NaN in ST(0), fsincos
+        pushing a second, C2 clear. That is written instead (fptan, whose
+        masked response for an infinity isn't documented, is left alone);
       - fsin, fcos, fptan, fpatan, fyl2x and f2xm1 return the host libm's answer
         (fyl2x even rounds three times). The hardware's 64-bit results aren't
         available, and the lifted code is specified to return the correctly
@@ -341,10 +350,11 @@ class EmuFixups:
     def __init__(self, insns_path):
         self.rdtsc, self.fcomi, self.fyl2x, self.trans, self.fst_reg, self.crt_x87, self.fnsave = [], [], [], [], [], [], []
         self.fprem = []
+        self.fnstsw = []  # (address, next, None for ax or the memory operand's address expression)
         self.other_x87 = []  # after each x87 instruction outside the C runtime (Runner.watch_range)
+        self.trig_inf = []  # (address, next, mnemonic) of fsin, fcos and fsincos
         self.sse_aligned = []  # (address, operand text) of SSE instructions that need a 16-byte aligned m128
         self.sse_arith = []  # (address, next address, lanes, destination, source text) of add/sub/mul/div ss/ps
-        self.trig_inf = []  # (address, next, mnemonic) of fsin, fcos and fsincos
         for line in open(insns_path):
             parts = line.split(None, 3)
             a, n, m = int(parts[0], 16), int(parts[1]), parts[3].split("\t")[0]
@@ -355,14 +365,12 @@ class EmuFixups:
             if m == "fyl2x":
                 self.fyl2x.append(a)
             if m.startswith("f") and m not in ("fwait", "fnstcw", "fldcw", "fnstsw"):
-                (self.crt_x87 if CRT_LO <= a < CRT_HI else self.other_x87).append(a + n)
+                (self.crt_x87 if any(lo <= a < hi for lo, hi in CRT_RANGES) else self.other_x87).append(a + n)
             text = parts[3].split("\t")[1].rstrip() if "\t" in parts[3] else ""  # split() leaves the newline on
             if m in ("addss", "subss", "mulss", "divss", "addps", "subps", "mulps", "divps"):
                 ops = text.split(None, 1)[1].split(", ", 1)
                 if ops[0].startswith("xmm"):
                     self.sse_arith.append((a, a + n, 1 if m.endswith("ss") else 4, int(ops[0][3:]), ops[1].strip()))
-            if m in ("fsin", "fcos", "fsincos"):
-                self.trig_inf.append((a, a + n, m))
             if "xmmword ptr [" in text and m not in ("movups", "movupd", "movdqu", "lddqu"):
                 self.sse_aligned.append((a, text[text.index("xmmword ptr [") + 13:text.index("]", text.index("xmmword ptr ["))]))
             if m == "fnsave":
@@ -375,6 +383,15 @@ class EmuFixups:
                 self.trans.append((a, a + n, m))
             if m == "fprem":
                 self.fprem.append((a, a + n))
+            if m in ("fsin", "fcos", "fsincos"):
+                self.trig_inf.append((a, a + n, m))
+            if m == "fnstsw":  # `fnstsw ax` or `fnstsw word ptr [...]`
+                if text == "fnstsw ax":
+                    self.fnstsw.append((a, a + n, None))
+                elif text.startswith("fnstsw word ptr [") and text.endswith("]"):
+                    self.fnstsw.append((a, a + n, text[len("fnstsw word ptr ["):-1]))
+                else:
+                    raise SystemExit(f"difftest: fnstsw operand form at {a:08X} not handled: {text}")
         self.quirk = ""
 
     def check_range(self, u, a):
@@ -451,7 +468,7 @@ class EmuFixups:
         regs = {"eax": UC_X86_REG_EAX, "ecx": UC_X86_REG_ECX, "edx": UC_X86_REG_EDX, "ebx": UC_X86_REG_EBX,
                 "esp": UC_X86_REG_ESP, "ebp": UC_X86_REG_EBP, "esi": UC_X86_REG_ESI, "edi": UC_X86_REG_EDI}
 
-        def on_sse_aligned(u, a, size, expr):
+        def address(u, expr):
             ea = 0
             for term in expr.replace("-", "+-").split("+"):
                 term = term.strip()
@@ -467,6 +484,10 @@ class EmuFixups:
                 else:
                     v = int(term, 16)
                 ea += -v if neg else v
+            return ea & 0xFFFFFFFF
+
+        def on_sse_aligned(u, a, size, expr):
+            ea = address(u, expr)
             if ea & 15:
                 u.reg_write(UC_X86_REG_EIP, 0xFFFFF000)  # #GP stand-in: fetch from an unmapped page
         for a, expr in self.sse_aligned:
@@ -498,24 +519,8 @@ class EmuFixups:
             if src[:3] == "xmm" and src[3:].isdigit():  # a register (not "xmmword ptr [...]")
                 s = u.reg_read(UC_X86_REG_XMM0 + int(src[3:]))
             else:
-                expr = src[src.index("[") + 1:src.index("]")]
-                ea = 0
-                for term in expr.replace("-", "+-").split("+"):
-                    term = term.strip()
-                    if not term:
-                        continue
-                    neg = term.startswith("-")
-                    term = term.lstrip("-")
-                    if "*" in term:
-                        r, k = term.split("*")
-                        v = u.reg_read(regs[r]) * int(k, 0)
-                    elif term in regs:
-                        v = u.reg_read(regs[term])
-                    else:
-                        v = int(term, 16)
-                    ea += -v if neg else v
                 try:
-                    s = int.from_bytes(bytes(u.mem_read(ea & 0xFFFFFFFF, 4 * lanes)), "little")
+                    s = int.from_bytes(bytes(u.mem_read(address(u, src[src.index("[") + 1:src.index("]")]), 4 * lanes)), "little")
                 except UcError:
                     return  # the instruction faults on its own
             fix = {}
@@ -527,6 +532,30 @@ class EmuFixups:
                 state["sse_nan"] = (nxt, dst, fix)
         for a in sorted({ins[0] for ins in self.sse_arith} | {ins[1] for ins in self.sse_arith}):
             uc.hook_add(UC_HOOK_CODE, on_sse_arith, None, a, a)
+
+        # The x87's sticky exception bits (status word bits 0-5: invalid,
+        # denormal, zero divide, overflow, underflow, precision) aren't
+        # modelled: the lifted fpsw holds the condition codes (and C2's
+        # range flag), never those. So what fnstsw stores is compared as
+        # `sw & 0xFFC0`: the original's exception bits are cleared where it
+        # stores them, in ax or in memory, and code after it (the C
+        # runtime's `and ax, 0x20` precision checks) sees what the lifted
+        # code sees. docs/recompiler-core.md, Differential test.
+        def on_fnstsw(u, a, size, expr):
+            state["fnstsw"] = (a + size, None if expr is None else address(u, expr))
+
+        def after_fnstsw(u, a, size, ud):
+            f = state.get("fnstsw")
+            if f and f[0] == a:
+                state["fnstsw"] = None
+                if f[1] is None:
+                    u.reg_write(UC_X86_REG_EAX, u.reg_read(UC_X86_REG_EAX) & ~0x3F)
+                else:
+                    w = struct.unpack("<H", bytes(u.mem_read(f[1], 2)))[0]
+                    u.mem_write(f[1], struct.pack("<H", w & 0xFFC0))
+        for a, nxt, expr in self.fnstsw:
+            uc.hook_add(UC_HOOK_CODE, on_fnstsw, expr, a, a)
+            uc.hook_add(UC_HOOK_CODE, after_fnstsw, None, nxt, nxt)
 
         def after_crt_x87(u, a, size, ud):
             self_.check_range(u, a)
@@ -871,7 +900,7 @@ class Runner:
         x87_write(uc, self.fpcw, 0, ftop, fvalid, fst)
         self.wide_from_unlifted = self.wide_reg = False
         for st in (self.fix_uc, self.fix_uc2):
-            st["tsc"], st["fix_at"], st["trans"], st["fprem"], st["sse_nan"], st["trig"] = 0, None, None, None, None, None
+            st["tsc"], st["fix_at"], st["trans"], st["fprem"], st["sse_nan"] = 0, None, None, None, None
         self.fixups.quirk = ""
         self.uc_writes = []
         self.uc2_writes = []
@@ -1079,15 +1108,25 @@ def worker(job):
     with a large stack: lifted code recurses on the host stack as deeply as
     the guest does, and the harness stops runaway recursion at a fixed depth."""
     threading.stack_size((255 if os.name == "nt" else 512) << 20)  # Python on Windows: under 256 MB
-    out = []
-    t = threading.Thread(target=lambda: out.append(worker_body(job)))
+    out, err = [], []
+
+    def body():
+        try:
+            out.append(worker_body(job))
+        except BaseException as e:  # raised again below, in the pool's process
+            err.append(e)
+
+    t = threading.Thread(target=body)
     t.start()
     t.join()
+    if err:
+        raise err[0]
     return out[0]
 
 
 def worker_body(job):
-    img, lib, funcs, args, wid, secondary, nexts = job
+    img, lib, funcs, args, wid, secondary, nexts, build_settings = job
+    apply_settings(build_settings)
     R = Runner(img, lib)
     per = {f: Counter() for f in funcs}
     first_fail = {}
@@ -1127,7 +1166,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--qilin", required=True)
     ap.add_argument("--xbe", required=True)
-    ap.add_argument("--work", default="/tmp/qilin-difftest")
+    ap.add_argument("--work", default=os.path.join(tempfile.gettempdir(), "qilin-difftest"))
     ap.add_argument("--trials", type=int, default=24)
     ap.add_argument("--variants", type=int, default=3, help="distinct scratch-heap images")
     ap.add_argument("--only", help="lift only this function (its callees then run as original code)")
@@ -1147,6 +1186,9 @@ def main():
     img = os.path.join(args.work, "image.bin")
     if not (args.reuse and os.path.exists(lib) and os.path.exists(img)):
         img, lib = build(args, args.work)
+    build_settings = settings.derive(os.path.join(args.work, "gen"), os.path.join(args.work, "insns.txt"))
+    print(settings.describe(build_settings))
+    apply_settings(build_settings)
     probe = C.CDLL(lib)
     probe.qd_function_addr.restype = C.c_uint32
     funcs = [probe.qd_function_addr(i) for i in range(probe.qd_function_count())]
@@ -1162,7 +1204,8 @@ def main():
     secondary = borrowed_frames(os.path.join(args.work, "gen"), os.path.join(args.work, "insns.txt"))
     allf = sorted(set(funcs) | set(range_bounds))
     nexts = {f: n for f, n in zip(allf, allf[1:])}  # each function's span: up to the next lifted entry
-    jobs = [(img, lib, funcs[k:k + chunk], args, k // chunk, secondary, {f: nexts.get(f, f + 0x1000) for f in funcs[k:k + chunk]})
+    jobs = [(img, lib, funcs[k:k + chunk], args, k // chunk, secondary, {f: nexts.get(f, f + 0x1000) for f in funcs[k:k + chunk]},
+             build_settings)
             for k in range(0, len(funcs), chunk)]
     per, first_fail = {}, {}
     with cf.ProcessPoolExecutor(args.jobs, max_tasks_per_child=1) as ex:

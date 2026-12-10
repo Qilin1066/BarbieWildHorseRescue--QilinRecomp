@@ -53,6 +53,7 @@
 #include "game.hpp"
 #include "game_file.hpp"
 #include "identify.hpp"
+#include "json.hpp"
 #include "lifter.hpp"
 #include "sha256.hpp"
 #include "xbe.hpp"
@@ -121,7 +122,7 @@ int usage() {
                "  qilin image    <game> <out.bin>\n"
                "  qilin coverage <game> [--list]   (exit 3 while any lifted byte is unaccounted for)\n"
                "  qilin identify <disc folder> --json [--build <title>]\n"
-               "  qilin --version\n"
+               "  qilin --version | --help\n"
                "  --any-build: read an executable that is not the supported build\n");
     return 2;
 }
@@ -148,12 +149,65 @@ std::optional<uint32_t> parse_dec(std::string_view s) {
     return v;
 }
 
+// Each command's options, checked before anything is read: an unknown
+// option, a repeated one or one without its value is an error (exit 2), not
+// silently ignored.
+std::optional<std::string> validate_command(std::string_view command, std::span<const std::string_view> args) {
+    constexpr std::array commands = {"info", "imports", "disc", "extract", "cfg", "align", "suspects", "insns", "lift", "image", "coverage"};
+    if (!std::ranges::contains(commands, command)) return "unknown command: " + std::string(command);
+    std::set<std::string_view> seen;
+    size_t positional = 0;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const auto a = args[i];
+        const bool takes_value = a == "--out" || a == "--json" || a == "--range" || a == "--only" || a == "--inline" || a == "-o";
+        const bool allowed = (a == "--any-build" && command != "disc" && command != "extract") ||
+            (a == "--json" && (command == "info" || command == "cfg")) ||
+            (a == "--out" && (command == "lift" || command == "extract")) ||
+            ((a == "--range" || a == "--inline") && command == "lift") ||
+            (a == "--only" && (command == "lift" || command == "extract")) ||
+            ((a == "-o" || a == "--linear") && command == "insns") || (a == "--list" && command == "coverage");
+        if (a.starts_with('-')) {
+            if (!allowed) return "unsupported option for " + std::string(command) + ": " + std::string(a);
+            if (!seen.insert(a).second) return "duplicate option: " + std::string(a);
+            if (takes_value) {
+                if (++i >= args.size() || args[i].empty() || args[i].starts_with('-')) return "missing value for " + std::string(a);
+                if (a == "--inline" && !parse_dec(args[i])) return "invalid inline limit";
+                if (a == "--only" && command == "lift" && !parse_hex(args[i])) return "invalid function address";
+                if (a == "--range") {
+                    const auto dash = args[i].find('-');
+                    const auto lo = parse_hex(args[i].substr(0, dash));
+                    const auto hi = dash == std::string_view::npos ? std::nullopt : parse_hex(args[i].substr(dash + 1));
+                    if (!lo || !hi || *lo >= *hi) return "range must have increasing hexadecimal bounds";
+                }
+            }
+        } else if (command != "image" || a.empty() || ++positional > 1) return "unexpected positional argument";
+    }
+    if ((command == "extract" || command == "lift") && !seen.contains("--out")) return "--out is required";
+    if (command == "image" && positional != 1) return "image requires one output path";
+    if (command == "lift" && seen.contains("--range") && seen.contains("--only")) return "--range and --only are mutually exclusive";
+    return {};
+}
+
 // A file whose text is unchanged is left alone, so a build after an update
 // recompiles only what the update changed.
 void write_file(const std::filesystem::path& path, std::string_view s) {
     {
-        std::ifstream old(path, std::ios::binary);
-        if (old && std::string(std::istreambuf_iterator<char>(old), {}) == s) return;
+        // Sizes first, then the text in 16 KiB pieces: a re-lift compares
+        // megabytes of generated code without reading each file whole.
+        std::ifstream old(path, std::ios::binary | std::ios::ate);
+        if (old && old.tellg() == std::streamoff(s.size())) {
+            old.seekg(0);
+            std::array<char, 16384> bytes;
+            std::string_view remaining = s;
+            while (!remaining.empty()) {
+                const size_t size = std::min(bytes.size(), remaining.size());
+                if (!old.read(bytes.data(), std::streamsize(size)) ||
+                    std::string_view(bytes.data(), size) != remaining.substr(0, size))
+                    break;
+                remaining.remove_prefix(size);
+            }
+            if (remaining.empty() && old) return;
+        }
     }
     std::ofstream f(path, std::ios::binary);
     if (!f || !f.write(s.data(), std::streamsize(s.size()))) throw Failure{"cannot write " + utf8_path(path)};
@@ -182,12 +236,12 @@ void emit(FILE* out, const Decoder& dec, const Insn& i) {
 // tail call, or its address as an immediate or displacement (a function
 // pointer for an indirect call). A data section holding the address could
 // feed an indirect call from anywhere, so that counts too.
-std::vector<std::string> check_replaced(const Xbe& xbe, Decoder& dec, const Cfg& cfg, std::span<const uint32_t> lifted) {
+std::vector<std::string> check_replaced(const Xbe& xbe, Decoder& dec, const Cfg& cfg, std::span<const Function> lifted) {
     std::vector<std::string> out;
     for (const Replaced& r : replaced_functions()) {
         if (!cfg.functions().contains(r.addr)) out.push_back(std::format("{:08X} is no longer a function", r.addr));
-        for (uint32_t a : lifted) {
-            const Function& fn = cfg.functions().at(a);
+        for (const Function& fn : lifted) {  // a secondary entry is no CFG function: its own Function
+            const uint32_t a = fn.start;
             if (fn.calls.contains(r.addr) || fn.tails.contains(r.addr))
                 out.push_back(std::format("{:08X} calls or tail-calls {:08X}", a, r.addr));
             for (uint32_t ia : fn.insns) {
@@ -249,8 +303,38 @@ std::string dispatch_table(std::span<const uint32_t> fns) {
         "void dispatch(qilin::rt::Context& c, uint32_t target) {{\n"
         "    if (const Entry* e = lookup(target)) e->fn(c);\n"
         "    else qilin::rt::call_unlifted(c, target);\n"
+        "}}\n"
+        "// An indirect call site's cache missed (gen::dispatch in guest.hpp).\n"
+        "void dispatch_miss(qilin::rt::Context& c, uint32_t target, DispatchCache& cache) {{\n"
+        "    if (const Entry* e = lookup(target)) {{\n"
+        "        cache.store(e, std::memory_order_relaxed);\n"
+        "        e->fn(c);\n"
+        "    }} else {{\n"
+        "        qilin::rt::call_unlifted(c, target);\n"
+        "    }}\n"
         "}}\n",
         32 - bits, mask);
+    return out;
+}
+
+// game.hpp's start-up roots and lifted library functions must each be a
+// function's entry (the CFG seeds them: CfgConfig::entries). One that isn't
+// would be left out of the lift without a word, so each is named: an address
+// inside another function (a label of it, not an entry), or not code.
+std::vector<std::string> check_declared_entries(const Cfg& cfg) {
+    std::vector<std::string> out;
+    std::set<uint32_t> declared(startup_roots().begin(), startup_roots().end());
+    declared.insert(lifted_library_functions().begin(), lifted_library_functions().end());
+    for (uint32_t a : declared) {
+        if (cfg.functions().contains(a) || is_native(a)) continue;
+        std::string where = "no function's code";
+        for (auto& [s0, fn] : cfg.functions())
+            if (a >= fn.lo && a < fn.hi && std::ranges::binary_search(fn.insns, a)) {
+                where = std::format("an instruction of the function at {:08X}", s0);
+                break;
+            }
+        out.push_back(std::format("{:08X} (game.hpp's start-up roots or lifted library functions) isn't a function's entry: it is {}", a, where));
+    }
     return out;
 }
 
@@ -266,10 +350,11 @@ std::vector<uint32_t> library_closure(const Xbe& xbe, Decoder& dec, const Cfg& c
         return std::ranges::any_of(libraries(), [&](const Range& r) { return a >= r.lo && a < r.hi; }) ||
                std::ranges::contains(lifted_library_functions(), a);
     };
+    const std::set<uint32_t> already_lifted(from.begin(), from.end());  // in a lifted region too: lifted once
     std::set<uint32_t> seen;
     std::vector<uint32_t> work;
     auto add = [&](uint32_t t) {
-        if (in_lib(t) && !is_native(t) && fns.contains(t) && seen.insert(t).second) work.push_back(t);
+        if (in_lib(t) && !already_lifted.contains(t) && !is_native(t) && fns.contains(t) && seen.insert(t).second) work.push_back(t);
     };
     add(xbe.entry);  // qilin_run starts there
     for (uint32_t r : startup_roots()) add(r);
@@ -325,6 +410,10 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
 
     Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
     cfg.run();
+    if (auto bad = check_declared_entries(cfg); !bad.empty()) {
+        for (auto& b : bad) std::println(stderr, "qilin: error: {}", b);
+        return 3;
+    }
     const Conventions conv = g_supported ? game::conventions() : Conventions{};
     Lifter lifter(dec, &conv);
     const std::filesystem::path dir = native_path(*outdir);
@@ -384,6 +473,23 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
         lib_n = lib.size();
         for (uint32_t a : lib)
             if (!lift_one(a, cfg.functions().at(a))) ++lib_failed;
+        // Entries a library's table holds inside a function it lifts
+        // (Cfg::table_labels: fmod's special cases sharing a tail).
+        for (uint32_t t : cfg.table_labels()) {
+            if (is_native(t) || std::ranges::find(done, t) != done.end()) continue;
+            bool inside_lifted = false;
+            for (auto& [s0, f0] : cfg.functions())
+                if (t > f0.lo && t < f0.hi && std::ranges::find(done, s0) != done.end() && std::ranges::binary_search(f0.insns, t))
+                    inside_lifted = true;
+            if (!inside_lifted) continue;
+            auto fn = cfg.entry_inside(t);
+            // One that can't run as an entry of its own (an epilogue a
+            // hand-written routine reaches by a register jump, which pops
+            // what that routine pushed) stays a label of its function.
+            if (!fn || !lifter.lift(*fn)) continue;
+            if (!lift_one(t, *fn)) ++lib_failed;
+            secondary += std::format("{:08x}\n", t);
+        }
         // Jumps into the middle of a lifted function (the C runtime's shared
         // exits: `call __SEH_epilog; ret` after a __finally block that the
         // CFG split off) get a function of their own from there.
@@ -507,6 +613,34 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
     for (uint32_t t : tail_targets)
         if (!direct_calls.contains(t) && std::ranges::binary_search(done, t)) tail_only += std::format("{:08x}\n", t);
     write_file(dir / "tail_only.txt", tail_only);
+    // The build's facts the difftest needs (tools/difftest/settings.py), so
+    // that it never keeps a copy of game.hpp's: the code sections, the
+    // library ranges, the C runtime's hand-written conventions.
+    {
+        JsonWriter j(true);
+        j.begin_object().key("code").begin_array();
+        for (const XbeSection& sec : xbe.sections)
+            if (sec.code) j.begin_object().kv("name", sec.name).kv("lo", sec.va).kv("hi", sec.end()).end_object();
+        j.end_array().key("libraries").begin_array();
+        for (const Range& lib : libraries()) j.begin_array().value(lib.lo).value(lib.hi).end_array();
+        j.end_array();
+        auto addrs = [&](std::string_view name, const std::set<uint32_t>& set) {
+            j.key(name).begin_array();
+            for (uint32_t addr : set) j.value(addr);
+            j.end_array();
+        };
+        auto masks = [&](std::string_view name, const std::map<uint32_t, uint8_t>& map) {
+            j.key(name).begin_array();
+            for (auto [addr, mask] : map) j.begin_array().value(addr).value(mask).end_array();
+            j.end_array();
+        };
+        addrs("stack_glue", conv.stack_glue);
+        addrs("returns_past_caller", conv.returns_past_caller);
+        masks("flags_in", conv.flags_in);
+        masks("flags_out", conv.flags_out);
+        j.end_object();
+        write_file(dir / "conventions.json", j.str() + '\n');
+    }
 
     std::println("lifted {} of {} functions ({} call targets without a lifted body get stubs)", done.size(), total, stubs.size());
     if (lib_n) std::println("  {} of them are library functions that lifted code can reach", lib_n);
@@ -521,7 +655,7 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
         for (const Replaced& r : replaced_functions())
             n += std::ranges::any_of(ranges, [&](const Range& g) { return r.addr >= g.lo && r.addr < g.hi; });
         if (n) std::println("  {} functions in these regions belong to a replaced library and aren't lifted", n);
-        if (auto bad = check_replaced(xbe, dec, cfg, done); !bad.empty()) {
+        if (auto bad = check_replaced(xbe, dec, cfg, lifted); !bad.empty()) {
             for (auto& b : bad) std::println(stderr, "qilin: error: a replaced function is reachable from lifted code: {}", b);
             return 3;
         }
@@ -556,34 +690,10 @@ int cmd_extract(const std::string& path, std::span<const std::string_view> args)
     if (!outdir) return usage();
     auto iso = Xiso::open(path);
     if (!iso) throw Failure{path + ": " + iso.error()};
-    std::string only(opt(args, "--only").value_or(""));
-    std::ranges::replace(only, '\\', '/');
-    while (only.ends_with('/')) only.pop_back();
-    auto lower = [](std::string t) {
-        std::ranges::transform(t, t.begin(), [](char ch) { return ch >= 'A' && ch <= 'Z' ? char(ch - 'A' + 'a') : ch; });
-        return t;
-    };
-    const std::string want = lower(only);
     const std::filesystem::path root = native_path(*outdir);
-    size_t n = 0;
-    uint64_t bytes = 0;
-    for (const XisoFile& f : iso->files()) {
-        const std::string lp = lower(f.path);
-        if (!want.empty() && lp != want && !lp.starts_with(want + "/")) continue;
-        const std::filesystem::path dest = root / native_path(f.path);
-        if (f.directory) {
-            std::filesystem::create_directories(dest);
-            continue;
-        }
-        std::filesystem::create_directories(dest.parent_path());
-        auto data = iso->read(f);
-        if (!data) throw Failure{path + ": " + data.error()};
-        write_file(dest, std::string_view(reinterpret_cast<const char*>(data->data()), data->size()));
-        ++n;
-        bytes += f.size;
-    }
-    if (n == 0 && !want.empty()) throw Failure{std::format("{}: nothing on the disc is named {}", path, only)};
-    std::println("extracted {} files, {} bytes, to {}", n, bytes, utf8_path(root));
+    const auto extracted = extract_xiso(*iso, native_path(path), root, opt(args, "--only").value_or(""));
+    if (!extracted) throw Failure{path + ": " + extracted.error()};
+    std::println("extracted {} files, {} bytes, to {}", extracted->files, extracted->bytes, utf8_path(root));
     return 0;
 }
 
@@ -669,7 +779,8 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
     if (cmd == "image") {
         if (args.empty()) return usage();
         auto img = xbe.image();
-        write_file(native_path(args[0]), std::string_view(reinterpret_cast<const char*>(img.data()), img.size()));
+        const auto output = std::ranges::find_if(args, [](std::string_view a) { return a != "--any-build"; });
+        write_file(native_path(*output), std::string_view(reinterpret_cast<const char*>(img.data()), img.size()));
         std::println("base {:08x} size {}", xbe.base, img.size());
         return 0;
     }
@@ -769,6 +880,10 @@ int main(int argc, char** argv) {
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count();
     argv = command_line.values();
+    if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
+        usage();
+        return 0;
+    }
     if (argc == 2 && (std::string_view(argv[1]) == "--version" || std::string_view(argv[1]) == "version")) {
         std::println("qilin {}", QILIN_VERSION);
         return 0;
@@ -776,6 +891,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string_view(argv[1]) == "identify") return cmd_identify(argc, argv);
     if (argc < 3) return usage();
     const std::vector<std::string_view> args(argv + 3, argv + argc);
+    if (const auto error = validate_command(argv[1], args)) {
+        std::println(stderr, "qilin: {}", *error);
+        return 2;
+    }
     try {
         return run(argv[1], argv[2], args);
     } catch (const Failure& f) {

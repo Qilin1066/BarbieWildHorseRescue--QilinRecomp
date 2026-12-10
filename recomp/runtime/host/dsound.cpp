@@ -27,6 +27,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -67,6 +68,9 @@ void notice_once(const std::string& what) {
 }
 
 constexpr uint32_t kDsOk = 0;
+// E_OUTOFMEMORY, DSERR_FXUNAVAILABLE, E_INVALIDARG: what the library returns
+// when its memory runs out, a hardware limit is reached, or a parameter is bad.
+constexpr uint32_t kDsOutOfMemory = 0x8007000E, kDsFxUnavailable = 0x88780032, kDsInvalidParam = 0x80070057;
 constexpr uint32_t kNotifyStop = 0xFFFFFFFFu;  // DSBPN_OFFSETSTOP
 // XMEDIAPACKET status values (the XDK's: S_OK, E_PENDING, E_ABORT).
 constexpr uint32_t kPacketSuccess = 0, kPacketPending = 0x8000000Au, kPacketFlushed = 0x80004004u;
@@ -82,6 +86,9 @@ struct Buffer {
     bool stream = false;
     bool resume_on_start = false;  // Pause(3) on a voice not yet running: resume when it starts
     bool synch_paused = false;     // Pause(2): until IDirectSound_SynchPlayback
+    // Play with DSBPLAY_SYNCHPLAYBACK: armed, holding its looping flag, until
+    // SynchPlayback starts it with the streams paused with Pause(2).
+    std::optional<bool> synchronized_loop;
     uint32_t callback = 0, context = 0, max_packets = 0;
     struct Packet {
         uint32_t completed_size = 0, status = 0, event = 0, context = 0;  // XMEDIAPACKET's pointers and context
@@ -153,6 +160,8 @@ struct DirectSound {
     size_t mem_size = 0;
     audio::Bins bins;
     audio::I3dl2Reverb reverb;
+    // SetI3DL2Listener with DS3D_DEFERRED: applied at the next commit.
+    std::optional<audio::I3dl2Params> pending_i3dl2;
     audio::Limiter limiter;  // the stereo fold's
     std::vector<float> speakers, stereo;
     std::thread mixer;
@@ -180,6 +189,59 @@ DirectSound& ds() {
 }
 using Lock = std::unique_lock<std::mutex>;
 
+// Buffers' own memory kept for reuse (spare_memory) given back to the
+// guest's contiguous memory: when an allocation fails, the cache goes first.
+void free_spare_samples(DirectSound& d) {
+    for (const auto& entry : d.spare_memory) vm().release(entry.second);
+    d.spare_memory.clear();
+}
+
+// A buffer's own sample memory (CreateSoundBuffer's dwBufferBytes,
+// SetBufferData's null data): a spare block of the same page footprint
+// reused, else new contiguous memory, the cache freed and the allocation
+// tried again if there's no room (a tiny sound mustn't keep a large freed
+// block alive, and cached blocks mustn't stop a larger one). Cleared to
+// silence when asked. Capacity 0 and address 0 when there's no room.
+struct SampleStorage {
+    uint32_t address = 0, capacity = 0;
+};
+SampleStorage allocate_samples(rt::Context& c, uint32_t bytes, bool clear) {
+    if (!bytes || bytes > c.mem_size) return {};
+    auto& spare = ds().spare_memory;
+    SampleStorage storage;
+    const auto pages = [](uint32_t size) { return (uint64_t(size) + VirtualMemory::kPage - 1) / VirtualMemory::kPage; };
+    if (const auto it = spare.lower_bound(bytes); it != spare.end() && pages(it->first) == pages(bytes)) {
+        storage = {it->second, it->first};
+        spare.erase(it);
+    } else {
+        // As MmAllocateContiguousMemory: PAGE_READWRITE.
+        storage = {contiguous(bytes, 0, 0xFFFFFFFFu, 0, 4, spare.empty()), bytes};
+        if (!storage.address && !spare.empty()) {
+            free_spare_samples(ds());
+            storage.address = contiguous(bytes, 0, 0xFFFFFFFFu, 0, 4);
+        }
+    }
+    if (!storage.address) return {};
+    rt::check(mem(c), storage.address, bytes, 0);
+    if (clear) {
+        rt::traced(storage.address, bytes);
+        std::memset(c.mem + storage.address, 0, bytes);
+    }
+    return storage;
+}
+
+// A page of contiguous memory for the runtime's own guest slots, the
+// buffers' memory cache given back first if there's no room.
+uint32_t slot_page() {
+    DirectSound& d = ds();
+    uint32_t page = contiguous(0x1000, 0, kPhysicalLimit - 1, 0x1000, 4, d.spare_memory.empty());
+    if (!page && !d.spare_memory.empty()) {
+        free_spare_samples(d);
+        page = contiguous(0x1000, 0, kPhysicalLimit - 1, 0x1000, 4);
+    }
+    return page;
+}
+
 // Guest memory for object headers, so the game and XACT hold real
 // pointers: 64-byte slots carved from pages of contiguous memory, a
 // released object's slot used again (the lock held). XACT makes and
@@ -188,7 +250,7 @@ constexpr uint32_t kObjectBytes = 64;
 uint32_t guest_object(rt::Context& c) {
     std::vector<uint32_t>& spare = ds().spare_objects;
     if (spare.empty()) {
-        const uint32_t page = contiguous(0x1000, 0, kPhysicalLimit - 1, 0x1000, 4);
+        const uint32_t page = slot_page();
         if (!page) rt::trap(0, "DirectSound: out of guest memory for objects");
         for (uint32_t at = 0x1000; at >= kObjectBytes; at -= kObjectBytes) spare.push_back(page + at - kObjectBytes);
     }
@@ -203,7 +265,7 @@ constexpr uint32_t k3dSlotBytes = 0x100, k3dVoiceData = 0xA4;
 uint32_t guest_3d_slot(rt::Context& c) {
     std::vector<uint32_t>& spare = ds().spare_3d;
     if (spare.empty()) {
-        const uint32_t page = contiguous(0x1000, 0, kPhysicalLimit - 1, 0x1000, 4);
+        const uint32_t page = slot_page();
         if (!page) rt::trap(0, "DirectSound: out of guest memory for 3D blocks");
         for (uint32_t at = 0x1000; at >= k3dSlotBytes; at -= k3dSlotBytes) spare.push_back(page + at - k3dSlotBytes);
     }
@@ -221,7 +283,6 @@ constexpr uint32_t kListenerTemplate = 0x1C0F4C, kI3dl2Template = 0x1C0F18, kBuf
 constexpr uint32_t kListenerI3dl2 = 0x50;  // the I3DL2 listener, from the listener block
 void make_3d(rt::Context& c, Buffer& b);
 void commit_all_3d(rt::Context& c);
-void set_reverb(rt::Context& c);
 
 Buffer& buffer(rt::Context& c, uint32_t a, const char* fn) {
     auto it = ds().buffers.find(a);
@@ -477,12 +538,20 @@ void direct_sound_create(rt::Context& c) {
                 d.wav.reset();
             }
         }
-        std::printf("qilin_run: DirectSound: %u Hz software mix on its own thread, to %s%s%s\n", audio::kOutputRate,
-                    d.out && d.out->channels() == 6 ? "5.1" : "stereo", d.wav ? ", written to " : "", d.wav ? d.dump_path.c_str() : "");
+        std::printf("qilin_run: DirectSound: %u Hz software mix %s, to %s%s%s\n", audio::kOutputRate,
+                    host::clock::is_virtual() ? "on guest threads" : "on its own thread", d.out && d.out->channels() == 6 ? "5.1" : "stereo", d.wav ? ", written to " : "", d.wav ? d.dump_path.c_str() : "");
     }
     ++d.refs;
     st(c, arg(c, 1), d.object);
     ret(c, kDsOk, 12);
+}
+
+// ULONG IDirectSound_AddRef(LPDIRECTSOUND): another reference to the one device.
+void ds_add_ref(rt::Context& c) {
+    Lock lock_(ds().m);
+    DirectSound& d = ds();
+    if (!d.object || arg(c, 0) != d.object) unmodelled("IDirectSound_AddRef", strf("an object that isn't the device (%08X)", arg(c, 0)));
+    ret(c, ++d.refs, 4);
 }
 
 void ds_release(rt::Context& c) {
@@ -516,22 +585,21 @@ void create_sound_buffer(rt::Context& c) {
         b->voice.set_format(read_format(c, wfx, "IDirectSound_CreateSoundBuffer"));
     }
     b->voice.mix_bins = read_mix_bins(c, bins);
+    b->voice.mix_bins_explicit = bins != 0;
     b->voice.headroom = default_headroom(flags);
     if (bytes) {
         // A buffer with its own memory: DirectSound allocates it (silence,
         // as the library's zeroed pool), and Lock hands out pointers into it.
         if (flags & 0x2000) unmodelled("IDirectSound_CreateSoundBuffer", "a submix buffer with its own memory");
         if (!wfx) unmodelled("IDirectSound_CreateSoundBuffer", "a buffer with its own memory and no format");
-        auto& spare = ds().spare_memory;
-        uint32_t mem = 0;
-        if (const auto it = spare.find(bytes); it != spare.end()) mem = it->second, spare.erase(it);
-        else mem = contiguous(bytes, 0, 0xFFFFFFFFu, 0, 4);  // as MmAllocateContiguousMemory: PAGE_READWRITE
-        if (!mem) unmodelled("IDirectSound_CreateSoundBuffer", strf("%u bytes of buffer memory (none left)", bytes));
-        rt::check({c.mem, c.mem_size}, mem, bytes, 0);
-        rt::traced(mem, bytes);
-        std::memset(c.mem + mem, 0, bytes);
-        b->own = mem, b->own_bytes = bytes;
-        b->voice.set_data(mem, bytes);
+        // With no room, E_OUTOFMEMORY and no buffer, as the library's.
+        const SampleStorage storage = allocate_samples(c, bytes, true);
+        if (!storage.address) {
+            st(c, out, 0);
+            return ret(c, kDsOutOfMemory, 16);
+        }
+        b->own = storage.address, b->own_bytes = storage.capacity;
+        b->voice.set_data(storage.address, bytes);
     }
     make_3d(c, *b);
     const uint32_t obj = guest_object(c);
@@ -557,14 +625,43 @@ void buffer_release(rt::Context& c) {
     ret(c, refs, 4);
 }
 
-// HRESULT IDirectSoundBuffer_SetBufferData(LPDIRECTSOUNDBUFFER, LPVOID pvBufferData, DWORD dwBufferBytes)
+// ULONG IDirectSoundBuffer_AddRef(LPDIRECTSOUNDBUFFER)
+void buffer_add_ref(rt::Context& c) {
+    Lock lock_(ds().m);
+    Buffer& b = buffer(c, arg(c, 0), "IDirectSoundBuffer_AddRef");
+    ret(c, ++b.refs, 4);
+}
+
+// HRESULT IDirectSoundBuffer_SetBufferData(LPDIRECTSOUNDBUFFER, LPVOID pvBufferData, DWORD dwBufferBytes):
+// the voice stopped and given the data. Null data with a size is memory
+// DirectSound allocates (cleared here: newer libraries leave it
+// uninitialised, so silence is as good as anything); E_OUTOFMEMORY and no
+// data if there's no room. The buffer's own memory, from CreateSoundBuffer
+// or an earlier null SetBufferData, goes back to the cache once other data
+// replaces it.
 void set_buffer_data(rt::Context& c) {
     Lock lock_(ds().m);
     catch_up(c);
     Buffer& b = buffer(c, arg(c, 0), "IDirectSoundBuffer_SetBufferData");
     if (b.voice.submix()) unmodelled("IDirectSoundBuffer_SetBufferData", "sample data for a submix buffer");
     b.voice.stop();
-    b.voice.set_data(arg(c, 1), arg(c, 2));
+    b.synchronized_loop.reset();
+    uint32_t data = arg(c, 1);
+    const uint32_t bytes = arg(c, 2);
+    if (b.own && (data != b.own || bytes > b.own_bytes)) {
+        ds().spare_memory.emplace(b.own_bytes, b.own);
+        b.own = b.own_bytes = 0;
+    }
+    if (!data && bytes) {
+        const SampleStorage storage = allocate_samples(c, bytes, true);
+        if (!storage.address) {
+            b.voice.set_data(0, 0);
+            return ret(c, kDsOutOfMemory, 12);
+        }
+        data = b.own = storage.address;
+        b.own_bytes = storage.capacity;
+    }
+    b.voice.set_data(data, bytes);
     ret(c, kDsOk, 12);
 }
 
@@ -612,7 +709,13 @@ void apply_3d(Buffer& b) {
 BUFFER_SETTER(set_volume, 8, b.voice.volume = std::clamp(int32_t(arg(c, 1)), audio::kVolumeMin, 0))
 BUFFER_SETTER(set_pitch, 8, b.voice.pitch = int32_t(arg(c, 1)))
 BUFFER_SETTER(set_headroom, 8, b.voice.headroom = std::clamp(int32_t(arg(c, 1)), 0, 10000))
-BUFFER_SETTER(set_mix_bins, 8, b.voice.mix_bins = read_mix_bins(c, arg(c, 1)))
+// An explicit empty list (a DSMIXBINS of count 0) plays to no outputs; null
+// is the default, the front left and right.
+BUFFER_SETTER(set_mix_bins, 8, {
+    const uint32_t bins = arg(c, 1);
+    b.voice.mix_bins = read_mix_bins(c, bins);
+    b.voice.mix_bins_explicit = bins != 0;
+})
 // SetMixBinVolumes changes the volumes of bins the voice already feeds.
 BUFFER_SETTER(set_mix_bin_volumes, 8, {
     for (const audio::MixBinVolume& v : read_mix_bins(c, arg(c, 1)))
@@ -652,6 +755,7 @@ BUFFER_SETTER(set_loop_region, 12, b.voice.set_loop_region(arg(c, 1), arg(c, 2))
 BUFFER_SETTER(set_play_region, 12, b.voice.set_play_region(arg(c, 1), arg(c, 2)))
 BUFFER_SETTER(set_current_position, 8, b.voice.set_position(arg(c, 1)))
 BUFFER_SETTER(stop, 4, {
+    b.synchronized_loop.reset();
     if (b.voice.submix()) b.submix_played = false;
     else b.voice.stop();
 })
@@ -889,12 +993,28 @@ void play(rt::Context& c) {
     catch_up(c);
     Buffer& b = buffer(c, arg(c, 0), "IDirectSoundBuffer_Play");
     const uint32_t flags = arg(c, 3);
-    if (flags & 4) unmodelled("IDirectSoundBuffer_Play", "DSBPLAY_SYNCHPLAYBACK");
+    if (flags & ~7u) unmodelled("IDirectSoundBuffer_Play", strf("play flags %#x", flags));
     if (b.voice.submix()) {
+        if (flags & 4) unmodelled("IDirectSoundBuffer_Play", "DSBPLAY_SYNCHPLAYBACK on a submix buffer");
         b.submix_played = true;  // its input plays whether it's started or not
     } else {
+        // DSBPLAY_SYNCHPLAYBACK arms a voice that isn't playing: it waits,
+        // as the original's does, for SynchPlayback to start it with the
+        // others. Once armed, another Play changes only its looping. The
+        // hardware queues at most 29 such voices' channel pairs (0x1A846D),
+        // streams paused with Pause(2) counted too: past that,
+        // DSERR_FXUNAVAILABLE.
+        const bool arm = (flags & 4) && !b.voice.playing() && !b.synchronized_loop;
+        if (arm) {
+            const auto slots = [](const Buffer& v) { return (v.voice.format().channels + 1) / 2; };
+            uint32_t pending = slots(b);
+            for (const auto& [addr, other] : ds().buffers)
+                if (other->synchronized_loop || other->synch_paused) pending += slots(*other);
+            if (pending > 29) return ret(c, kDsFxUnavailable, 16);
+        }
         if (flags & 2) b.voice.set_position(0);
-        b.voice.play((flags & 1) != 0);
+        if (arm || b.synchronized_loop) b.synchronized_loop = (flags & 1) != 0;
+        else b.voice.play((flags & 1) != 0);
     }
     ret(c, kDsOk, 16);
 }
@@ -908,6 +1028,7 @@ void stop_ex(rt::Context& c) {
     Buffer& b = buffer(c, arg(c, 0), "IDirectSoundBuffer_StopEx");
     if (arg(c, 1) || arg(c, 2)) unmodelled("IDirectSoundBuffer_StopEx", "stopping at a time stamp");
     const uint32_t flags = arg(c, 3);
+    b.synchronized_loop.reset();
     if (b.voice.submix()) {
         b.submix_played = false;
     } else if (flags & 2) {
@@ -921,23 +1042,35 @@ void stop_ex(rt::Context& c) {
 }
 
 // HRESULT IDirectSoundBuffer_GetStatus(LPDIRECTSOUNDBUFFER, LPDWORD pdwStatus):
-// DSBSTATUS_PLAYING (1), DSBSTATUS_LOOPING (4). A submix buffer's is its
-// own Play and Stop (Buffer::submix_played), not whether it's mixing.
+// DSBSTATUS_PLAYING (1), DSBSTATUS_LOOPING (4); armed for SynchPlayback,
+// DSBSTATUS_PAUSED (2) with its looping. A submix buffer's is its own Play
+// and Stop (Buffer::submix_played), not whether it's mixing.
 void get_status(rt::Context& c) {
     Lock lock_(ds().m);
     catch_up(c);
     Buffer& b = buffer(c, arg(c, 0), "IDirectSoundBuffer_GetStatus");
     const bool on = b.voice.submix() ? b.submix_played : b.voice.playing();
-    st(c, arg(c, 1), on ? (b.voice.looping() ? 5u : 1u) : 0u);
+    if (b.synchronized_loop) st(c, arg(c, 1), *b.synchronized_loop ? 6u : 2u);
+    else st(c, arg(c, 1), on ? (b.voice.looping() ? 5u : 1u) : 0u);
     ret(c, kDsOk, 8);
 }
 
+// IDirectSound_SetI3DL2Listener's deferred parameters, now
+// (the lock held, the mix brought up to now first).
+void commit_i3dl2_locked(DirectSound& d) {
+    if (!d.pending_i3dl2) return;
+    d.reverb.set(*d.pending_i3dl2);
+    d.pending_i3dl2.reset();
+}
+
 // HRESULT IDirectSound_CommitDeferredSettings(LPDIRECTSOUND): the 3D settings
-// deferred so far (the device's commit, under 3D); the rest take effect at once here.
+// and the I3DL2 listener deferred so far (the device's commit, under 3D);
+// the rest take effect at once here.
 void commit_deferred_settings(rt::Context& c) {
     {
         Lock lock_(ds().m);
         catch_up(c);
+        commit_i3dl2_locked(ds());
     }
     commit_all_3d(c);
     ret(c, kDsOk, 4);
@@ -978,30 +1111,39 @@ void download_effects_image(rt::Context& c) {
 // the environmental reverb's parameters, for the native reverb, and into
 // the I3DL2 listener's block, whose room figures the 3D calculator reads
 // for each voice's reverb send (0x1A6B4A); committed unless deferred.
+// With DS3D_DEFERRED (bit 0 of dwApply) the reverb changes at the next
+// CommitDeferredSettings, as the 3D figures do; parameters that aren't
+// finite, or a reference frequency that isn't positive, are E_INVALIDARG.
 void set_i3dl2_listener(rt::Context& c) {
-    if (const uint32_t lis = ds().listener; lis && arg(c, 1)) {
-        for (uint32_t k = 0; k < 12; ++k) st(c, lis + kListenerI3dl2 + 4 + 4 * k, ld(c, arg(c, 1) + 4 * k));
-        st(c, lis + kListenerI3dl2, ld(c, lis + kListenerI3dl2) | 0xFFF);
-    }
-    set_reverb(c);
-    if (ds().listener && !(arg(c, 2) & 1)) commit_all_3d(c);
-    ret(c, kDsOk, 12);
-}
-void set_reverb(rt::Context& c) {
-    Lock lock_(ds().m);
-    catch_up(c);
-    // DSI3DL2LISTENER: lRoom, lRoomHF, flRoomRolloffFactor, flDecayTime,
-    // flDecayHFRatio, lReflections, flReflectionsDelay, lReverb,
-    // flReverbDelay, flDiffusion, flDensity, flHFReference.
-    if (const uint32_t p = arg(c, 1)) {
+    const uint32_t p = arg(c, 1), apply = arg(c, 2);
+    if (p) {
+        // DSI3DL2LISTENER: lRoom, lRoomHF, flRoomRolloffFactor, flDecayTime,
+        // flDecayHFRatio, lReflections, flReflectionsDelay, lReverb,
+        // flReverbDelay, flDiffusion, flDensity, flHFReference.
         auto i = [&](uint32_t k) { return int32_t(ld(c, p + 4 * k)); };
         auto f = [&](uint32_t k) { return std::bit_cast<float>(ld(c, p + 4 * k)); };
         audio::I3dl2Params r;
         r.room = i(0), r.room_hf = i(1), r.room_rolloff = f(2), r.decay_time = f(3), r.decay_hf_ratio = f(4);
         r.reflections = i(5), r.reflections_delay = f(6), r.reverb = i(7), r.reverb_delay = f(8);
         r.diffusion = f(9), r.density = f(10), r.hf_reference = f(11);
-        ds().reverb.set(r);
+        for (float v : {r.room_rolloff, r.decay_time, r.decay_hf_ratio, r.reflections_delay, r.reverb_delay, r.diffusion, r.density, r.hf_reference})
+            if (!std::isfinite(v)) return ret(c, kDsInvalidParam, 12);
+        if (!(r.hf_reference > 0)) return ret(c, kDsInvalidParam, 12);
+        if (const uint32_t lis = ds().listener) {
+            for (uint32_t k = 0; k < 12; ++k) st(c, lis + kListenerI3dl2 + 4 + 4 * k, ld(c, p + 4 * k));
+            st(c, lis + kListenerI3dl2, ld(c, lis + kListenerI3dl2) | 0xFFF);
+        }
+        Lock lock_(ds().m);
+        catch_up(c);
+        if (apply & 1) {
+            ds().pending_i3dl2 = r;
+        } else {
+            ds().pending_i3dl2.reset();
+            ds().reverb.set(r);
+        }
     }
+    if (ds().listener && !(apply & 1)) commit_all_3d(c);
+    ret(c, kDsOk, 12);
 }
 
 // ---------------------------------------------------------------- streams
@@ -1035,6 +1177,7 @@ void create_stream(rt::Context& c, const char* fn, uint32_t desc, uint32_t out) 
     b->voice.set_format(read_format(c, wfx, fn));
     b->voice.make_stream();
     b->voice.mix_bins = read_mix_bins(c, ld(c, desc + 20));
+    b->voice.mix_bins_explicit = ld(c, desc + 20) != 0;
     b->voice.headroom = default_headroom(flags);
     make_3d(c, *b);
     const uint32_t obj = guest_object(c);
@@ -1248,14 +1391,20 @@ void stream_pause(rt::Context& c) {
     ret(c, kDsOk, 8);
 }
 
-// HRESULT IDirectSound_SynchPlayback(LPDIRECTSOUND): every voice paused with
-// Pause(2) starts, all in the same mix (CMcpxAPU_SynchPlayback, 0x1A84A5,
-// clears their flag 0x40 together).
+// HRESULT IDirectSound_SynchPlayback(LPDIRECTSOUND): every stream paused
+// with Pause(2) and every buffer armed with DSBPLAY_SYNCHPLAYBACK starts,
+// all in the same mix (CMcpxAPU_SynchPlayback, 0x1A84A5, clears their flag
+// 0x40 together).
 void synch_playback(rt::Context& c) {
     Lock lock_(ds().m);
     catch_up(c);
-    for (auto& [a, b] : ds().buffers)
+    for (auto& [a, b] : ds().buffers) {
         if (b->synch_paused) b->synch_paused = false, b->voice.pause(false);
+        if (b->synchronized_loop) {
+            b->voice.play(*b->synchronized_loop);
+            b->synchronized_loop.reset();
+        }
+    }
     ret(c, kDsOk, 4);
 }
 
@@ -1400,96 +1549,100 @@ void set_all_listener_parameters(rt::Context& c) {
 
 struct DsFn {
     const char* name;
+    uint32_t arg_bytes;  // what the replacement pops, checked against this build's function
     HleFn fn;
 };
 constexpr DsFn kDs[] = {
-    {"DirectSoundCreate", direct_sound_create},
-    {"IDirectSound_GetCaps", get_caps},
-    {"IDirectSound_GetSpeakerConfig", get_speaker_config},
-    {"DirectSoundUseFullHRTF", use_full_hrtf},
-    {"IDirectSoundBuffer_SetNotificationPositions", set_notification_positions},
-    {"IDirectSoundBuffer_SetPosition", set_position_3d},
-    {"IDirectSoundBuffer_SetVelocity", set_velocity_3d},
-    {"IDirectSoundBuffer_SetMinDistance", set_min_distance},
-    {"IDirectSoundBuffer_SetMaxDistance", set_max_distance},
-    {"IDirectSoundBuffer_SetRolloffCurve", set_rolloff_curve},
-    {"IDirectSound_SetAllParameters", set_all_listener_parameters},
-    {"IDirectSound_Release", ds_release},
-    {"IDirectSound_SetMixBinHeadroom", set_mix_bin_headroom},
-    {"IDirectSound_CreateSoundBuffer", create_sound_buffer},
-    {"IDirectSound_CommitDeferredSettings", commit_deferred_settings},
-    {"IDirectSound_DownloadEffectsImage", download_effects_image},
-    {"IDirectSound_SetI3DL2Listener", set_i3dl2_listener},
-    {"DirectSoundDoWork", do_work},
-    {"IDirectSoundBuffer_Release", buffer_release},
-    {"IDirectSoundBuffer_SetBufferData", set_buffer_data},
-    {"IDirectSoundBuffer_SetFormat", set_format},
-    {"IDirectSoundBuffer_SetVolume", set_volume},
-    {"IDirectSoundBuffer_SetPitch", set_pitch},
-    {"IDirectSoundBuffer_SetHeadroom", set_headroom},
-    {"IDirectSoundBuffer_SetMixBins", set_mix_bins},
-    {"IDirectSoundBuffer_SetMixBinVolumes_8", set_mix_bin_volumes},
-    {"IDirectSoundBuffer_SetLFO", set_lfo},
-    {"IDirectSoundBuffer_SetEG", set_eg},
-    {"IDirectSoundBuffer_SetFilter", set_filter},
-    {"IDirectSoundBuffer_Set3DVoiceData", set_3d_voice_data},
-    {"IDirectSoundBuffer_Use3DVoiceData", use_3d_voice_data},
-    {"IDirectSoundBuffer_SetLoopRegion", set_loop_region},
-    {"IDirectSoundBuffer_SetPlayRegion", set_play_region},
-    {"IDirectSoundBuffer_SetCurrentPosition", set_current_position},
-    {"IDirectSoundBuffer_SetOutputBuffer", set_output_buffer},
-    {"IDirectSoundBuffer_Play", play},
-    {"IDirectSoundBuffer_Stop", stop},
-    {"IDirectSoundBuffer_StopEx", stop_ex},
-    {"IDirectSoundBuffer_GetStatus", get_status},
-    {"IDirectSoundBuffer_SetFrequency", set_frequency},
-    {"IDirectSoundBuffer_GetCurrentPosition", get_current_position},
-    {"IDirectSoundBuffer_Lock", lock_buffer},
-    {"IDirectSoundBuffer_Unlock", unlock_buffer},
-    {"IDirectSound_CreateSoundStream", create_sound_stream},
-    {"DirectSoundCreateStream", direct_sound_create_stream},
-    {"IDirectSound_SynchPlayback", synch_playback},
-    {"CDirectSound_SynchPlayback", synch_playback},
-    {"CDirectSoundStream_AddRef", stream_add_ref},
-    {"CDirectSoundStream_Release", stream_release},
-    {"CDirectSoundStream_GetStatus__r2", stream_get_status},
-    {"CDirectSoundStream_Process", stream_process},
-    {"CDirectSoundStream_Discontinuity", stream_discontinuity},
-    {"CDirectSoundStream_Flush", stream_flush},
+    {"DirectSoundCreate", 12, direct_sound_create},
+    {"IDirectSound_GetCaps", 8, get_caps},
+    {"IDirectSound_GetSpeakerConfig", 8, get_speaker_config},
+    {"DirectSoundUseFullHRTF", 0, use_full_hrtf},
+    {"IDirectSoundBuffer_SetNotificationPositions", 12, set_notification_positions},
+    {"IDirectSoundBuffer_SetPosition", 20, set_position_3d},
+    {"IDirectSoundBuffer_SetVelocity", 20, set_velocity_3d},
+    {"IDirectSoundBuffer_SetMinDistance", 12, set_min_distance},
+    {"IDirectSoundBuffer_SetMaxDistance", 12, set_max_distance},
+    {"IDirectSoundBuffer_SetRolloffCurve", 16, set_rolloff_curve},
+    {"IDirectSound_SetAllParameters", 12, set_all_listener_parameters},
+    {"IDirectSound_AddRef", 4, ds_add_ref},
+    {"IDirectSound_Release", 4, ds_release},
+    {"IDirectSound_SetMixBinHeadroom", 12, set_mix_bin_headroom},
+    {"IDirectSound_CreateSoundBuffer", 16, create_sound_buffer},
+    {"IDirectSound_CommitDeferredSettings", 4, commit_deferred_settings},
+    {"IDirectSound_DownloadEffectsImage", 20, download_effects_image},
+    {"IDirectSound_SetI3DL2Listener", 12, set_i3dl2_listener},
+    {"DirectSoundDoWork", 0, do_work},
+    {"IDirectSoundBuffer_AddRef", 4, buffer_add_ref},
+    {"IDirectSoundBuffer_Release", 4, buffer_release},
+    {"IDirectSoundBuffer_SetBufferData", 12, set_buffer_data},
+    {"IDirectSoundBuffer_SetFormat", 8, set_format},
+    {"IDirectSoundBuffer_SetVolume", 8, set_volume},
+    {"IDirectSoundBuffer_SetPitch", 8, set_pitch},
+    {"IDirectSoundBuffer_SetHeadroom", 8, set_headroom},
+    {"IDirectSoundBuffer_SetMixBins", 8, set_mix_bins},
+    {"IDirectSoundBuffer_SetMixBinVolumes_8", 8, set_mix_bin_volumes},
+    {"IDirectSoundBuffer_SetLFO", 8, set_lfo},
+    {"IDirectSoundBuffer_SetEG", 8, set_eg},
+    {"IDirectSoundBuffer_SetFilter", 8, set_filter},
+    {"IDirectSoundBuffer_Set3DVoiceData", 8, set_3d_voice_data},
+    {"IDirectSoundBuffer_Use3DVoiceData", 8, use_3d_voice_data},
+    {"IDirectSoundBuffer_SetLoopRegion", 12, set_loop_region},
+    {"IDirectSoundBuffer_SetPlayRegion", 12, set_play_region},
+    {"IDirectSoundBuffer_SetCurrentPosition", 8, set_current_position},
+    {"IDirectSoundBuffer_SetOutputBuffer", 8, set_output_buffer},
+    {"IDirectSoundBuffer_Play", 16, play},
+    {"IDirectSoundBuffer_Stop", 4, stop},
+    {"IDirectSoundBuffer_StopEx", 16, stop_ex},
+    {"IDirectSoundBuffer_GetStatus", 8, get_status},
+    {"IDirectSoundBuffer_SetFrequency", 8, set_frequency},
+    {"IDirectSoundBuffer_GetCurrentPosition", 12, get_current_position},
+    {"IDirectSoundBuffer_Lock", 32, lock_buffer},
+    {"IDirectSoundBuffer_Unlock", 20, unlock_buffer},
+    {"IDirectSound_CreateSoundStream", 16, create_sound_stream},
+    {"DirectSoundCreateStream", 8, direct_sound_create_stream},
+    {"IDirectSound_SynchPlayback", 4, synch_playback},
+    {"CDirectSound_SynchPlayback", 4, synch_playback},
+    {"IDirectSound_SynchronizePlayback", 4, synch_playback},
+    {"CDirectSoundStream_AddRef", 4, stream_add_ref},
+    {"CDirectSoundStream_Release", 4, stream_release},
+    {"CDirectSoundStream_GetStatus__r2", 8, stream_get_status},
+    {"CDirectSoundStream_Process", 12, stream_process},
+    {"CDirectSoundStream_Discontinuity", 4, stream_discontinuity},
+    {"CDirectSoundStream_Flush", 4, stream_flush},
     // The stream's setters take the same arguments as the buffer's: the
     // C++ methods, and the C interface's thunks that jump to them.
-    {"CDirectSoundStream_SetVolume", set_volume},
-    {"IDirectSoundStream_SetVolume", set_volume},
-    {"CDirectSoundStream_SetPitch", set_pitch},
-    {"IDirectSoundStream_SetPitch", set_pitch},
-    {"CDirectSoundStream_SetHeadroom", set_headroom},
-    {"IDirectSoundStream_SetHeadroom", set_headroom},
-    {"CDirectSoundStream_SetMixBins", set_mix_bins},
-    {"IDirectSoundStream_SetMixBins", set_mix_bins},
-    {"CDirectSoundStream_SetMixBinVolumes_8", set_mix_bin_volumes},
-    {"IDirectSoundStream_SetMixBinVolumes_8", set_mix_bin_volumes},
-    {"CDirectSoundStream_SetLFO", set_lfo},
-    {"IDirectSoundStream_SetLFO", set_lfo},
-    {"CDirectSoundStream_SetEG", set_eg},
-    {"IDirectSoundStream_SetEG", set_eg},
-    {"CDirectSoundStream_SetFilter", set_filter},
-    {"IDirectSoundStream_SetFilter", set_filter},
-    {"CDirectSoundStream_Set3DVoiceData", set_3d_voice_data},
-    {"IDirectSoundStream_Set3DVoiceData", set_3d_voice_data},
-    {"CDirectSoundStream_Use3DVoiceData", use_3d_voice_data},
-    {"IDirectSoundStream_Use3DVoiceData", use_3d_voice_data},
-    {"CDirectSoundStream_SetOutputBuffer", set_output_buffer},
-    {"IDirectSoundStream_SetOutputBuffer", set_output_buffer},
-    {"CDirectSoundStream_Pause", stream_pause},
-    {"IDirectSoundStream_Pause", stream_pause},
-    {"CDirectSoundStream_FlushEx", stream_flush_ex},
-    {"CDirectSoundStream_GetVoiceProperties", voice_properties},
-    {"CDirectSoundBuffer_GetVoiceProperties", voice_properties},
-    {"IDirectSoundBuffer_GetVoiceProperties", voice_properties},
-    {"IDirectSoundStream_GetVoiceProperties", voice_properties},
-    {"CDirectSoundStream_SetFormat", stream_set_format},
-    {"IDirectSoundStream_SetFormat", stream_set_format},
-    {"IDirectSoundStream_FlushEx", stream_flush_ex},
+    {"CDirectSoundStream_SetVolume", 8, set_volume},
+    {"IDirectSoundStream_SetVolume", 8, set_volume},
+    {"CDirectSoundStream_SetPitch", 8, set_pitch},
+    {"IDirectSoundStream_SetPitch", 8, set_pitch},
+    {"CDirectSoundStream_SetHeadroom", 8, set_headroom},
+    {"IDirectSoundStream_SetHeadroom", 8, set_headroom},
+    {"CDirectSoundStream_SetMixBins", 8, set_mix_bins},
+    {"IDirectSoundStream_SetMixBins", 8, set_mix_bins},
+    {"CDirectSoundStream_SetMixBinVolumes_8", 8, set_mix_bin_volumes},
+    {"IDirectSoundStream_SetMixBinVolumes_8", 8, set_mix_bin_volumes},
+    {"CDirectSoundStream_SetLFO", 8, set_lfo},
+    {"IDirectSoundStream_SetLFO", 8, set_lfo},
+    {"CDirectSoundStream_SetEG", 8, set_eg},
+    {"IDirectSoundStream_SetEG", 8, set_eg},
+    {"CDirectSoundStream_SetFilter", 8, set_filter},
+    {"IDirectSoundStream_SetFilter", 8, set_filter},
+    {"CDirectSoundStream_Set3DVoiceData", 8, set_3d_voice_data},
+    {"IDirectSoundStream_Set3DVoiceData", 8, set_3d_voice_data},
+    {"CDirectSoundStream_Use3DVoiceData", 8, use_3d_voice_data},
+    {"IDirectSoundStream_Use3DVoiceData", 8, use_3d_voice_data},
+    {"CDirectSoundStream_SetOutputBuffer", 8, set_output_buffer},
+    {"IDirectSoundStream_SetOutputBuffer", 8, set_output_buffer},
+    {"CDirectSoundStream_Pause", 8, stream_pause},
+    {"IDirectSoundStream_Pause", 8, stream_pause},
+    {"CDirectSoundStream_FlushEx", 16, stream_flush_ex},
+    {"CDirectSoundStream_GetVoiceProperties", 8, voice_properties},
+    {"CDirectSoundBuffer_GetVoiceProperties", 8, voice_properties},
+    {"IDirectSoundBuffer_GetVoiceProperties", 8, voice_properties},
+    {"IDirectSoundStream_GetVoiceProperties", 8, voice_properties},
+    {"CDirectSoundStream_SetFormat", 8, stream_set_format},
+    {"IDirectSoundStream_SetFormat", 8, stream_set_format},
+    {"IDirectSoundStream_FlushEx", 16, stream_flush_ex},
 };
 
 }  // namespace
@@ -1537,7 +1690,8 @@ void pump_audio(rt::Context& c) {
         }
         // The sound log: for the first two minutes, every 10 s, what's
         // playing, how loud the mix was, and whether the device is taking
-        // it (frames queued for it, the rate trim), in run.log.
+        // it (frames taken and dropped, queued for it, the rate trim), in
+        // run.log.
         static const auto started = std::chrono::steady_clock::now();
         static auto logged = started;
         const auto now = std::chrono::steady_clock::now();
@@ -1547,8 +1701,13 @@ void pump_audio(rt::Context& c) {
             int playing = 0;
             for (auto& [addr, b] : d.buffers)
                 if (!b->voice.submix() && b->voice.playing()) ++playing;
-            std::printf("qilin_run: sound at %.0f s: %d voices playing, %llu frames mixed, peak %.3f, %d frames queued for the device, trim %.4f\n",
-                        std::chrono::duration<double>(now - started).count(), playing, (unsigned long long)d.mixed, double(d.peak),
+            int held = 0;
+            for (auto& [addr, b] : d.buffers)
+                if (b->held || b->hold_after_release) ++held;
+            std::printf("qilin_run: sound at %.0f s: %d voices playing (%d streams held), %llu frames mixed, peak %.3f; the device: %llu frames "
+                        "taken, %llu dropped, %d queued, trim %.4f\n",
+                        std::chrono::duration<double>(now - started).count(), playing, held, (unsigned long long)d.mixed, double(d.peak),
+                        (unsigned long long)(d.out ? d.out->pushed() : 0), (unsigned long long)(d.out ? d.out->dropped() : 0),
                         d.out ? d.out->queued_frames() : -1, d.out ? double(d.out->trim()) : 0.0);
             std::fflush(stdout);
             d.peak = 0;
@@ -1567,8 +1726,17 @@ void register_dsound(const std::string& dump_wav, platform::AudioOut* out) {
     for (const DsFn& f : kDs) {
         // A function this build doesn't have (or the symbol database doesn't
         // find) isn't registered: if the game calls it after all, the call
-        // stops the runtime by address.
-        if (const XdkSymbol* s = xdk_symbol(f.name)) register_hle(s->address, f.name, f.fn);
+        // stops the runtime by address. A replacement whose argument size
+        // differs from what this build's function pops (xdk_ret_bytes.inc)
+        // would unbalance the guest's stack, so that stops here.
+        const XdkSymbol* s = xdk_symbol(f.name);
+        if (!s) continue;
+        const int pops = xdk_ret_bytes(f.name);
+        if (pops >= 0 && uint32_t(pops) != f.arg_bytes) {
+            std::fprintf(stderr, "qilin: DirectSound replacement %s pops %u argument bytes, this build's function %d\n", f.name, f.arg_bytes, pops);
+            std::abort();
+        }
+        register_hle(s->address, f.name, f.fn);
     }
 }
 

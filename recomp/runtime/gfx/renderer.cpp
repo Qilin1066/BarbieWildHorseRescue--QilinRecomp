@@ -9,6 +9,7 @@
 // operation, which is what tile-based GPUs (Raspberry Pi, Apple) want; a
 // clear inside a pass, or of a rectangle, is a vkCmdClearAttachments.
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <cmath>
 #include <chrono>
@@ -94,6 +95,9 @@ struct Target {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    // A depth target's views of each aspect alone, made by its first
+    // pack_depth and kept with it (freed with the image).
+    VkImageView depth_view = VK_NULL_HANDLE, stencil_view = VK_NULL_HANDLE;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageAspectFlags aspect = 0;
     uint32_t width = 0, height = 0;    // the image's, in pixels
@@ -192,6 +196,10 @@ public:
     uint32_t create_depth_target(uint32_t width, uint32_t height) override;
     void set_render_target(uint32_t id, uint32_t depth) override;
     bool pack_depth(uint32_t depth_target, uint32_t render_target) override;
+    bool packs_depth() const override { return depth_sampled_; }
+    void prepare_threads() override {
+        for (uint32_t a = 0; a < 16; ++a) plane(a);
+    }
     Image read_front_buffer() override { return read(color_[front_]); }
     Image read_front_buffer_full() override { return read(color_[front_], true); }
     void present_again() override;
@@ -312,7 +320,15 @@ private:
         // Depth stored by a pass and next cleared whole, never read: bytes.
         uint64_t depth_stored_unread = 0;
         std::unordered_map<VkImage, VkDeviceSize> depth_unread;
+        // The GPU's own time, by timestamps: each submission from its first
+        // command to its last, and the present pass (SMAA, FSR, scaling, the
+        // menu) within it. Milliseconds, summed.
+        double gpu_ms = 0, present_ms = 0;
     } stats_;
+    // QILIN_GPU_STATS's timestamps: four a slot (its submission's start and
+    // end, the present pass's start and end), and a tick's nanoseconds.
+    VkQueryPool times_ = VK_NULL_HANDLE;
+    double tick_ns_ = 0;
     void print_stats();
     // Ends the command buffer and submits it, moving to the next slot (which
     // waits for that slot's last submission); the submission can wait for a
@@ -468,8 +484,14 @@ private:
     // n): the constants its instructions name (all of them if it indexes by
     // a0.x, or isn't known) and the renderer's own two. Only those are
     // compared with the last draw's block, as only they can change what it
-    // draws; comparing all 3 KB took as long as copying it. By vs_key.
-    using ConstantsRead = std::array<uint64_t, 4>;
+    // draws; comparing all 3 KB took as long as copying it. By vs_key, with
+    // the mask's runs of vec4s made once (The Simpsons: Road Rage's), not
+    // walked bit by bit at every draw.
+    struct ConstantsRead {
+        std::array<uint64_t, 4> mask{};
+        struct Run { uint16_t first, count; };
+        std::vector<Run> runs;  // within kVsUniformVec4s
+    };
     std::unordered_map<uint64_t, ConstantsRead> constants_read_;
     uint64_t last_read_key_ = 0;
     const ConstantsRead* last_read_ = nullptr;
@@ -676,6 +698,20 @@ private:
     uint32_t rt_depth_ = Renderer::kDeviceDepth;  // what goes with the render target: 0, kDeviceDepth or a depth target
     std::unordered_map<uint32_t, Target> depth_targets_;  // by the same ids as textures
     std::vector<Texture> dead_textures_;                                  // freed once the GPU is done with them
+    // Render and depth targets the game let go: kept, once the GPU is done
+    // with them, for the next target of the same shape (create_image). A
+    // new one at the render resolution was a driver allocation of up to
+    // 15 ms on the GPU's memory, at the scene changes that make them.
+    std::vector<Target> dead_targets_;
+    std::vector<Target> spare_targets_;  // oldest first, at most kSpareTargets
+    static constexpr size_t kSpareTargets = 8;
+    void drop_target(Target& t);
+    void drop_spare_targets();
+    // write()'s pixels at the game's size, enlarged into the target by a
+    // blit on the GPU (grown as needed; one format at a time).
+    Target upload_scratch_;
+    int blits_ = -1;  // B8G8R8A8 blits both ways (-1: not asked yet)
+    bool can_blit(VkFormat format);
     std::vector<std::pair<VkBuffer, VkDeviceMemory>> staging_;            // likewise
 
     // Submissions in flight: the CPU records the next while the GPU runs
@@ -726,7 +762,15 @@ private:
     // The last texture set's key, a quick look before the map.
     DescriptorKey last_key_{};
     VkDescriptorSet last_set_ = VK_NULL_HANDLE;
-    static constexpr uint32_t kSlots = 2;
+    static constexpr uint32_t kSlots = 3;  // at most
+    // Submissions in flight at once: 3, or 2 with QILIN_GPU_SLOTS=2. With two,
+    // the render thread (make_threaded) waited on the GPU's last frame and
+    // the GPU then had nothing until the next submit: idle gaps, its clocks
+    // dropping and rising, frame times swinging (GBTGhoulies' self test
+    // uncapped: frames differing from the last by 0.38 ms on average, 0.12
+    // with three; 597 fps against 645). The third adds latency only while
+    // the GPU is behind: a capped frame rate never fills it.
+    uint32_t slot_count_ = [] { const char* e = std::getenv("QILIN_GPU_SLOTS"); return e && *e == '2' ? 2u : 3u; }();
     struct Slot {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
@@ -737,10 +781,12 @@ private:
         uint8_t* ring_mapped = nullptr;
         VkSemaphore acquired = VK_NULL_HANDLE;
         std::vector<Texture> dead;
+        std::vector<Target> dead_targets;  // render and depth targets given back, to spare_targets_ once it's done
         std::vector<std::pair<VkBuffer, VkDeviceMemory>> staging;
         std::vector<VkDescriptorSet> released;  // texture sets this submission may read, written again once it's done
         std::vector<std::pair<uint32_t, uint32_t>> arena_freed;  // arena vertices given back while this submission was recorded
         bool pending = false;
+        bool timed = false, timed_present = false;  // its timestamps written (QILIN_GPU_STATS)
         // Acquire semaphores this submission waits on: free again once it's done.
         std::vector<VkSemaphore> acquire_waited;
     };
@@ -755,7 +801,7 @@ private:
     VkSemaphore take_acquire_semaphore();
     // The vertex planes (docs/graphics.md, "Vertex planes"): a buffer for
     // each attribute, made when one is first written, holding a vec4 for
-    // every vertex index. Indices below kArenaVertices are the arena's, kept
+    // every vertex index. Indices below arena_vertices_ are the arena's, kept
     // from frame to frame (first-fit over the free ranges); each slot has
     // kSlotVertices after them for the draws' own vertices, taken in order
     // as the ring is (slot_vertices_ of them so far). A draw's attributes
@@ -768,12 +814,16 @@ private:
     } planes_[16];
     Plane& plane(uint32_t attribute) { return planes_[attribute].buffer ? planes_[attribute] : make_plane(attribute); }
     Plane& make_plane(uint32_t attribute);
+    uint32_t arena_vertices_ = 0;  // the arena's size, by the GPU's memory (create_draw_objects)
     std::map<uint32_t, uint32_t> arena_free_;  // first vertex → vertices, merged with neighbours
     // Vertices given back while this submission is recorded: its slot's at
     // the submission (as dead_textures_), so that a wait_idle while
     // recording, which retires the recording slot too, keeps them.
     std::vector<std::pair<uint32_t, uint32_t>> arena_freed_;
     uint32_t arena_used_ = 0;
+    // arena_free_, arena_used_ and the arena's peak: arena_alloc may come from
+    // another thread than the rest (prepare_threads).
+    std::mutex arena_lock_;
     uint32_t slot_vertices_ = 0;
     void arena_release(uint32_t first, uint32_t vertices);
     Counts counts_;
@@ -804,7 +854,8 @@ private:
                         uint64_t dh, VkImageLayout final_layout);
     void drop_early_image();
     VkPipeline present_pipeline(VkFormat format, bool smooth, bool crt);
-    VkBuffer staging_buffer(const void* data, VkDeviceSize bytes);
+    // A staging buffer of `bytes`, freed with this submission, `fill` writing its bytes straight into it mapped.
+    VkBuffer staging_buffer(VkDeviceSize bytes, const std::function<void(uint8_t*)>& fill);
 };
 
 // The renderer whose pipeline cache is saved when the process exits without
@@ -929,10 +980,15 @@ bool VulkanRenderer::pick_device(std::string* error) {
             vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &q, nullptr);
             std::vector<VkQueueFamilyProperties> families(q);
             vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &q, families.data());
-            for (uint32_t k = 0; k < q && family == UINT32_MAX; ++k) {
+            // A family with compute as well is preferred (FSR 1 and SMAA
+            // dispatch on this queue; Vulkan only promises that some family
+            // has both).
+            for (uint32_t k = 0, compute = 0; k < q && !compute; ++k) {
                 VkBool32 presents = VK_TRUE;
                 if (surface_) vkGetPhysicalDeviceSurfaceSupportKHR(devices[i], k, surface_, &presents);
-                if ((families[k].queueFlags & VK_QUEUE_GRAPHICS_BIT) && presents) family = k;
+                if (!(families[k].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !presents) continue;
+                compute = (families[k].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+                if (family == UINT32_MAX || compute) family = k;
             }
             if (why.empty() && family == UINT32_MAX) why = surface_ ? "no graphics queue that can show the window" : "no graphics queue";
             if (why.empty() && surface_) {
@@ -1081,8 +1137,33 @@ Target VulkanRenderer::create_target(VkFormat format, VkImageUsageFlags usage, V
     return t;
 }
 
+void VulkanRenderer::drop_target(Target& t) {
+    if (t.view) vkDestroyImageView(device_, t.view, nullptr);
+    if (t.depth_view) vkDestroyImageView(device_, t.depth_view, nullptr);
+    if (t.stencil_view) vkDestroyImageView(device_, t.stencil_view, nullptr);
+    if (t.image) vkDestroyImage(device_, t.image, nullptr);
+    if (t.memory) vkFreeMemory(device_, t.memory, nullptr);
+    t = {};
+}
+
+void VulkanRenderer::drop_spare_targets() {
+    for (Target& t : spare_targets_) drop_target(t);
+    spare_targets_.clear();
+}
+
 Target VulkanRenderer::create_image(VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t width,
                                     uint32_t height) {
+    // A target of the same shape given back earlier, the GPU done with it:
+    // its contents are undefined, as a new image's (the callers clear it).
+    for (size_t i = spare_targets_.size(); i-- > 0;) {
+        Target& o = spare_targets_[i];
+        if (o.format != format || o.usage != usage || o.aspect != aspect || o.width != width || o.height != height) continue;
+        Target t = o;
+        spare_targets_.erase(spare_targets_.begin() + ptrdiff_t(i));
+        t.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        t.sx = t.sy = 1;
+        return t;
+    }
     Target t;
     t.aspect = aspect;
     t.format = format;
@@ -1175,6 +1256,8 @@ void VulkanRenderer::destroy() {
         vkDeviceWaitIdle(device_);
         auto drop = [&](Target& t) {
             if (t.view) vkDestroyImageView(device_, t.view, nullptr);
+            if (t.depth_view) vkDestroyImageView(device_, t.depth_view, nullptr);
+            if (t.stencil_view) vkDestroyImageView(device_, t.stencil_view, nullptr);
             if (t.image) vkDestroyImage(device_, t.image, nullptr);
             if (t.memory) vkFreeMemory(device_, t.memory, nullptr);
         };
@@ -1192,6 +1275,9 @@ void VulkanRenderer::destroy() {
         if (fsr_set_layout_) vkDestroyDescriptorSetLayout(device_, fsr_set_layout_, nullptr);
         for (auto& [id, t] : render_targets_) drop(t);
         for (auto& [id, t] : depth_targets_) drop(t);
+        for (Target& t : dead_targets_) drop(t);
+        dead_targets_.clear();
+        drop(upload_scratch_);
         drop(depth_);
         for (VkImageView v : swap_views_) vkDestroyImageView(device_, v, nullptr);
         if (present_pipeline_) vkDestroyPipeline(device_, present_pipeline_, nullptr);
@@ -1208,6 +1294,7 @@ void VulkanRenderer::destroy() {
         for (Texture& t : dead_textures_) drop_texture(t);
         for (auto& [b, m] : staging_) vkDestroyBuffer(device_, b, nullptr), vkFreeMemory(device_, m, nullptr);
         for (uint32_t i = 0; i < kSlots; ++i) retire(i);
+        drop_spare_targets();
         for (PoolBlock& b : texture_blocks_)
             if (b.memory) vkFreeMemory(device_, b.memory, nullptr);
         texture_blocks_.clear();
@@ -1228,6 +1315,7 @@ void VulkanRenderer::destroy() {
         for (VkSemaphore sem : acquire_free_) vkDestroySemaphore(device_, sem, nullptr);
         acquire_free_.clear();
         if (early_signal_) vkDestroySemaphore(device_, early_signal_, nullptr), early_signal_ = VK_NULL_HANDLE;
+        if (times_) vkDestroyQueryPool(device_, times_, nullptr), times_ = VK_NULL_HANDLE;
         for (Plane& p : planes_) {
             if (p.buffer) vkDestroyBuffer(device_, p.buffer, nullptr);
             if (p.memory) vkFreeMemory(device_, p.memory, nullptr);
@@ -1260,6 +1348,11 @@ void VulkanRenderer::record() {
     check(vkBeginCommandBuffer(cmd_, &begin), "vkBeginCommandBuffer");
     recording_ = true;
     drawn_.valid = false;
+    if (times_) {
+        vkCmdResetQueryPool(cmd_, times_, slot_ * 4, 4);
+        vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, times_, slot_ * 4);
+        slots_[slot_].timed = true, slots_[slot_].timed_present = false;
+    }
 }
 
 void VulkanRenderer::transition(Target& t, VkImageLayout to) {
@@ -1365,6 +1458,9 @@ void VulkanRenderer::print_stats() {
                  s.depth_clears / f, s.loaded / f / 1e6, s.stored / f / 1e6, s.depth_stored / f / 1e6, s.clear_attachments / f, s.uploads / f,
                  s.upload_bytes / f / 1e3, (unsigned long long)s.gamma_sets, (unsigned long long)s.gamma_identity,
                  s.depth_stored_unread / f / 1e6);
+    if (times_)
+        std::fprintf(stderr, "qilin: gpu stats: the GPU busy %.2f ms a frame, the present pass (SMAA, FSR, scaling, the menu) %.2f ms of it\n",
+                     s.gpu_ms / f, s.present_ms / f);
     static const char* const kWhy[] = {"other", "present", "show", "flush", "write", "read", "submission", "upload", "destroy",
                                        "copy", "scale", "create target", "pack depth", "set target", "sample target"};
     std::string ends;
@@ -1427,6 +1523,7 @@ void VulkanRenderer::clear(const Rect* rects, uint32_t count, uint32_t flags, co
 void VulkanRenderer::submit(VkSemaphore wait, VkSemaphore signal) {
     flush_deferred();  // (end_pass has recorded them already)
     if (!recording_) return;
+    if (times_ && slots_[slot_].timed) vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * 4 + 1);
     check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
     recording_ = false;
     VkCommandBufferSubmitInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
@@ -1458,13 +1555,15 @@ void VulkanRenderer::submit(VkSemaphore wait, VkSemaphore signal) {
     forget_texture_sets();
     for (Texture& t : dead_textures_) done.dead.push_back(t);
     dead_textures_.clear();
+    done.dead_targets.insert(done.dead_targets.end(), dead_targets_.begin(), dead_targets_.end());
+    dead_targets_.clear();
     done.arena_freed.insert(done.arena_freed.end(), arena_freed_.begin(), arena_freed_.end());
     arena_freed_.clear();
     done.released.insert(done.released.end(), released_sets_.begin(), released_sets_.end());
     released_sets_.clear();
     for (auto& st : staging_) done.staging.push_back(st);
     staging_.clear();
-    const uint32_t next = (slot_ + 1) % kSlots;
+    const uint32_t next = (slot_ + 1) % slot_count_;
     retire(next);
     use_slot(next);
 }
@@ -2151,7 +2250,10 @@ VkPipeline VulkanRenderer::present_pipeline(VkFormat format, bool smooth, bool c
 // The frame into the window's image `index` at (dx, dy, dw × dh), black
 // around it, through the gamma ramp (the identity until the title sets one).
 void VulkanRenderer::present_through_pass(Target& frame, uint32_t index, int32_t dx, int32_t dy, uint64_t dw, uint64_t dh) {
+    const bool timed = times_ && recording_ && slots_[slot_].timed;
+    if (timed) vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * 4 + 2);
     record_present(frame, swap_images_[index], swap_views_[index], swap_format_, swap_extent_, dx, dy, dw, dh, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    if (timed) vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * 4 + 3), slots_[slot_].timed_present = true;
     submit(present_wait_, rendered_[index]);
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -2545,7 +2647,7 @@ Target& VulkanRenderer::run_smaa(Target& frame) {
 }
 
 // A staging buffer with `data`, freed after the submission.
-VkBuffer VulkanRenderer::staging_buffer(const void* data, VkDeviceSize bytes) {
+VkBuffer VulkanRenderer::staging_buffer(VkDeviceSize bytes, const std::function<void(uint8_t*)>& fill) {
     VkBuffer staging = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -2561,7 +2663,7 @@ VkBuffer VulkanRenderer::staging_buffer(const void* data, VkDeviceSize bytes) {
     check(vkBindBufferMemory(device_, staging, memory, 0), "vkBindBufferMemory");
     void* mapped = nullptr;
     check(vkMapMemory(device_, memory, 0, bi.size, 0, &mapped), "vkMapMemory");
-    std::memcpy(mapped, data, size_t(bytes));
+    fill(static_cast<uint8_t*>(mapped));
     vkUnmapMemory(device_, memory);
     staging_.emplace_back(staging, memory);
     return staging;
@@ -2574,21 +2676,83 @@ void VulkanRenderer::write(Target& t, const Image& im) {
     write(t, im, 0, 0);
 }
 
+// Whether the GPU blits images of `format` (write()'s enlargement).
+bool VulkanRenderer::can_blit(VkFormat format) {
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(gpu_, format, &fp);
+    const VkFormatFeatureFlags want = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    return (fp.optimalTilingFeatures & want) == want;
+}
+
 // The same into the rectangle at x, y of the game's pixels, leaving the rest.
 void VulkanRenderer::write(Target& t, const Image& im, uint32_t x0, uint32_t y0) {
     const uint64_t right = (uint64_t(x0) + im.width) * t.sx, bottom = (uint64_t(y0) + im.height) * t.sy;
-    if (!im.width || !im.height || right > t.width || bottom > t.height) return;
-    const uint32_t w = im.width * t.sx, h = im.height * t.sy;
-    std::vector<uint8_t> bgra(size_t(w) * h * 4);
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* row = &im.rgba[size_t(y / t.sy) * im.width * 4];
-        uint8_t* out = &bgra[size_t(y) * w * 4];
-        for (uint32_t x = 0; x < w; ++x, out += 4) {
-            const uint8_t* p = row + size_t(x / t.sx) * 4;
-            out[0] = p[2], out[1] = p[1], out[2] = p[0], out[3] = p[3];
+    if (!im.width || !im.height || right > t.width || bottom > t.height ||
+        uint64_t(im.width) * im.height * 4 > im.rgba.size()) return;  // (the pixels' own bounds: The Simpsons: Road Rage's check)
+    // Enlarged: the game's pixels go up at its size (a sixteenth of the
+    // bytes at 4x) and the GPU repeats each sx × sy times, a nearest blit
+    // by a whole number being exact. Building and writing the enlarged
+    // image on the CPU was up to 25 ms at a scene's first frames, where
+    // the game's render targets start from its memory.
+    if (blits_ < 0) blits_ = can_blit(VK_FORMAT_B8G8R8A8_UNORM);
+    if ((t.sx > 1 || t.sy > 1) && t.format == VK_FORMAT_B8G8R8A8_UNORM && blits_) {
+        if (upload_scratch_.width < im.width || upload_scratch_.height < im.height) {
+            if (upload_scratch_.image) dead_targets_.push_back(upload_scratch_);
+            // (SAMPLED too: create_image makes every image a view, which a transfer-only image can't have.)
+            upload_scratch_ = create_image(VK_FORMAT_B8G8R8A8_UNORM,
+                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                           VK_IMAGE_ASPECT_COLOR_BIT, std::max(upload_scratch_.width, im.width),
+                                           std::max(upload_scratch_.height, im.height));
         }
+        const VkBuffer staging = staging_buffer(VkDeviceSize(im.width) * im.height * 4, [&](uint8_t* bgra) {
+            const uint8_t* p = im.rgba.data();
+            for (size_t i = 0, n = size_t(im.width) * im.height; i < n; ++i, p += 4, bgra += 4) {
+                const uint8_t px[4] = {p[2], p[1], p[0], p[3]};
+                std::memcpy(bgra, px, 4);
+            }
+        });
+        const bool was_open = pass_open_;
+        end_pass(EndWhy::Write);
+        record();
+        Target& u = upload_scratch_;
+        transition(u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);  // (after the last blit's read of it)
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {im.width, im.height, 1};
+        vkCmdCopyBufferToImage(cmd_, staging, u.image, u.layout, 1, &r);
+        transition(u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        const VkImageLayout before = t.layout;
+        transition(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit blit{};
+        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {int32_t(im.width), int32_t(im.height), 1};
+        blit.dstOffsets[0] = {int32_t(x0 * t.sx), int32_t(y0 * t.sy), 0};
+        blit.dstOffsets[1] = {int32_t(right), int32_t(bottom), 1};
+        vkCmdBlitImage(cmd_, u.image, u.layout, t.image, t.layout, 1, &blit, VK_FILTER_NEAREST);
+        if (before == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) transition(t, before);
+        if (was_open) begin_pass();
+        return;
     }
-    const VkBuffer staging = staging_buffer(bgra.data(), bgra.size());
+    const uint32_t w = im.width * t.sx, h = im.height * t.sy;
+    // Each of the game's rows made once at the image's width (each pixel
+    // sx times), then put down sy times, straight into the staging buffer:
+    // at 4x a whole frame was 20 MB zeroed, then built a pixel at a time
+    // with two divisions each, then copied (50 ms at a scene's first frame).
+    // (The row is made in ordinary memory: the staging buffer's is often
+    // write-combined, where reading back is slow.)
+    const VkBuffer staging = staging_buffer(VkDeviceSize(w) * h * 4, [&](uint8_t* bgra) {
+        const size_t row_bytes = size_t(w) * 4;
+        std::vector<uint8_t> row(row_bytes);
+        for (uint32_t gy = 0; gy < im.height; ++gy) {
+            const uint8_t* p = &im.rgba[size_t(gy) * im.width * 4];
+            uint8_t* out = row.data();
+            for (uint32_t gx = 0; gx < im.width; ++gx, p += 4) {
+                const uint8_t px[4] = {p[2], p[1], p[0], p[3]};
+                for (uint32_t k = 0; k < t.sx; ++k, out += 4) std::memcpy(out, px, 4);
+            }
+            for (uint32_t k = 0; k < t.sy; ++k) std::memcpy(bgra + (size_t(gy) * t.sy + k) * row_bytes, row.data(), row_bytes);
+        }
+    });
     const bool was_open = pass_open_;
     end_pass(EndWhy::Write);
     record();
@@ -2719,15 +2883,22 @@ constexpr uint8_t topology_class(Primitive p) {
 }
 constexpr VkDeviceSize kRingBytes = 32ull << 20;  // a slot's (kSlots of them)
 // The vertex planes' indices: the arena's, then each slot's own. A plane
-// is (kArenaVertices + kSlots * kSlotVertices) vec4s, 10 MB, made only for
-// the attributes drawn with (six in the race: 60 MB, where the arena was
-// 64 MB of attributes packed run by run and, until round 7, planes of
-// 18 MB were 108 MB). The race would keep about 700,000 vertices in the
-// arena; past its 524,288 a run that finds no room is converted for its
-// draw alone, which draws the same pixels (the race's frames are
-// byte-identical with either size). Every index stays far below the 2^24
-// that some GPUs' vertex fetch is limited to.
-constexpr uint32_t kArenaVertices = 1u << 19, kSlotVertices = 1u << 16;
+// is (arena + kSlots * kSlotVertices) vec4s, made only for the attributes
+// drawn with. The arena was 524,288 vertices, Simpsons-RoadRage's, where
+// this is from; in GBTGhoulies' mansion (whose sizes these are) the scenery and
+// the characters it keeps drawing need more, and with only runs drawn in
+// more than one frame let in (d3d.cpp's stream_from_arena) 1,048,576 hold
+// them: its self test's slowest 1% of frames went from 31 to 19 ms, its
+// 1% low from 32 to 51 fps, with 1,500 runs a frame converted for their
+// draw alone before and about 50 after. That is 24 MB a plane (336 MB, 235
+// with the smaller arena), so the larger arena is for GPUs with 4 GB of
+// device memory or more; the rest keep 524,288. A slot has 262,144 for
+// draws' own vertices (Simpsons' 65,536 took 8,000 extra submissions in
+// its self test). A run that finds no room is converted for its draw
+// alone, which draws the same pixels. Every index stays far below the
+// 2^24 that some GPUs' vertex fetch is limited to.
+constexpr uint32_t kArenaVerticesHuge = 1u << 21, kArenaVerticesLarge = 1u << 20, kArenaVerticesSmall = 1u << 19, kSlotVertices = 1u << 18;
+constexpr VkDeviceSize kLargeArenaMemory = 4ull << 30, kHugeArenaMemory = 8ull << 30;
 
 void VulkanRenderer::create_draw_objects() {
     // Set 0: the uniforms, each block for its own stage only (V3DV writes a
@@ -2828,8 +2999,35 @@ void VulkanRenderer::create_draw_objects() {
         }
         vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
     }
-    arena_free_ = {{0u, kArenaVertices}};
+    VkDeviceSize device_memory = 0;
+    for (uint32_t i = 0; i < memory_.memoryHeapCount; ++i)
+        if (memory_.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) device_memory = std::max(device_memory, memory_.memoryHeaps[i].size);
+    arena_vertices_ = device_memory >= kHugeArenaMemory    ? kArenaVerticesHuge
+                      : device_memory >= kLargeArenaMemory ? kArenaVerticesLarge
+                                                           : kArenaVerticesSmall;
+    arena_free_ = {{0u, arena_vertices_}};
+    // QILIN_GPU_STATS: the GPU's time by timestamps, where its queue has them.
+    if (stats_.on) {
+        uint32_t n = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu_, &n, nullptr);
+        std::vector<VkQueueFamilyProperties> families(n);
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu_, &n, families.data());
+        VkPhysicalDeviceProperties gp{};
+        vkGetPhysicalDeviceProperties(gpu_, &gp);
+        if (queue_family_ < n && families[queue_family_].timestampValidBits >= 32 && gp.limits.timestampPeriod > 0) {
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qi.queryCount = kSlots * 4;
+            check(vkCreateQueryPool(device_, &qi, nullptr, &times_), "vkCreateQueryPool");
+            tick_ns_ = gp.limits.timestampPeriod;
+        }
+    }
     use_slot(0);
+    // With memory to spare every attribute's plane is made now, not at the
+    // first draw that wants it: GBTGhoulies' first frames made 14 of them,
+    // each a GPU allocation and its pages touched (a 34 ms frame).
+    if (device_memory >= kLargeArenaMemory)
+        for (uint32_t a = 0; a < 16; ++a) plane(a);
 }
 
 // An attribute's plane, made when first wanted: device-local memory the
@@ -2838,7 +3036,7 @@ void VulkanRenderer::create_draw_objects() {
 // it reads the ring.
 VulkanRenderer::Plane& VulkanRenderer::make_plane(uint32_t attribute) {
     Plane& p = planes_[attribute];
-    constexpr VkDeviceSize bytes = VkDeviceSize(kArenaVertices + kSlots * kSlotVertices) * 16;
+    const VkDeviceSize bytes = VkDeviceSize(arena_vertices_ + kSlots * kSlotVertices) * 16;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = bytes;
     bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
@@ -2878,6 +3076,7 @@ VulkanRenderer::Plane& VulkanRenderer::make_plane(uint32_t attribute) {
 
 bool VulkanRenderer::arena_alloc(uint32_t vertices, uint32_t* first) {
     if (!vertices) return false;
+    std::lock_guard<std::mutex> hold(arena_lock_);
     for (auto it = arena_free_.begin(); it != arena_free_.end(); ++it) {
         if (it->second < vertices) continue;
         const uint32_t at = it->first, left = it->second - vertices;
@@ -2892,7 +3091,7 @@ bool VulkanRenderer::arena_alloc(uint32_t vertices, uint32_t* first) {
 }
 
 float* VulkanRenderer::arena_attribute(uint32_t attribute, uint32_t first) {
-    if (attribute >= 16 || first >= kArenaVertices) fatal("a vertex attribute outside the arena", VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    if (attribute >= 16 || first >= arena_vertices_) fatal("a vertex attribute outside the arena", VK_ERROR_OUT_OF_DEVICE_MEMORY);
     return reinterpret_cast<float*>(plane(attribute).mapped + size_t(first) * 16);
 }
 
@@ -3009,6 +3208,14 @@ void VulkanRenderer::retire(uint32_t i) {
         check(vkWaitForFences(device_, 1, &sl.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         check(vkResetFences(device_, 1, &sl.fence), "vkResetFences");
         sl.pending = false;
+        if (sl.timed) {
+            uint64_t t[4] = {};
+            if (vkGetQueryPoolResults(device_, times_, i * 4, sl.timed_present ? 4 : 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                stats_.gpu_ms += double(t[1] - t[0]) * tick_ns_ / 1e6;
+                if (sl.timed_present) stats_.present_ms += double(t[3] - t[2]) * tick_ns_ / 1e6;
+            }
+            sl.timed = sl.timed_present = false;
+        }
         vkResetDescriptorPool(device_, sl.pool, 0);
     }
     free_texture_sets_.insert(free_texture_sets_.end(), sl.released.begin(), sl.released.end());
@@ -3021,9 +3228,17 @@ void VulkanRenderer::retire(uint32_t i) {
         free_texture_memory(t);
     }
     sl.dead.clear();
+    for (Target& t : sl.dead_targets) {
+        spare_targets_.push_back(t);
+        if (spare_targets_.size() > kSpareTargets) drop_target(spare_targets_.front()), spare_targets_.erase(spare_targets_.begin());
+    }
+    sl.dead_targets.clear();
     for (auto& [b, m] : sl.staging) vkDestroyBuffer(device_, b, nullptr), vkFreeMemory(device_, m, nullptr);
     sl.staging.clear();
-    for (auto [o, b] : sl.arena_freed) arena_release(o, b);
+    if (!sl.arena_freed.empty()) {
+        std::lock_guard<std::mutex> hold(arena_lock_);
+        for (auto [o, b] : sl.arena_freed) arena_release(o, b);
+    }
     sl.arena_freed.clear();
 }
 
@@ -3060,16 +3275,17 @@ const VulkanRenderer::ConstantsRead& VulkanRenderer::constants_read(const DrawCm
     auto [it, fresh] = constants_read_.try_emplace(c.vs_key);
     ConstantsRead& read = it->second;
     if (fresh) {
-        bool all = !c.vs_program;
-        if (c.vs_program)
-            for (const vsh::Instruction& in : c.vs_program->code) {
-                const bool reads = in.a.kind == vsh::Src::Const || in.b.kind == vsh::Src::Const || in.c.kind == vsh::Src::Const;
-                if (!reads) continue;
-                if (in.relative || in.constant >= nv2a::kVsConstants) all = true;
-                else read[in.constant / 64] |= uint64_t(1) << (in.constant % 64);
+        read.mask = vs_uniforms_read(c.vs_program);
+        const auto reads = [&](uint32_t i) { return (read.mask[i / 64] >> (i % 64) & 1) != 0; };
+        for (uint32_t i = 0; i < nv2a::kVsUniformVec4s;) {
+            if (!reads(i)) {
+                ++i;
+                continue;
             }
-        if (all) read = {~0ull, ~0ull, ~0ull, ~0ull};
-        for (const uint32_t own : {nv2a::kVsScreen, nv2a::kVsPixels}) read[own / 64] |= uint64_t(1) << (own % 64);
+            const uint32_t first = i++;
+            while (i < nv2a::kVsUniformVec4s && reads(i)) ++i;
+            read.runs.push_back({uint16_t(first), uint16_t(i - first)});
+        }
     }
     last_read_key_ = c.vs_key, last_read_ = &read;
     return read;
@@ -3082,31 +3298,21 @@ uint32_t VulkanRenderer::put_vertex_uniforms(const DrawCmd& c) {
     UniformCopy& u = last_uniforms_[0];
     constexpr size_t n = size_t(nv2a::kVsUniformVec4s) * 4;
     const ConstantsRead& read = constants_read(c);
-    // Each run of vec4s the program reads: f(first, count).
-    auto runs = [&](auto&& f) {
-        for (uint32_t w = 0; w < 4; ++w)
-            for (uint64_t bits = read[w]; bits;) {
-                const uint32_t from = uint32_t(std::countr_zero(bits)), count = uint32_t(std::countr_one(bits >> from));
-                const size_t at = size_t(w) * 64 + from;
-                if (at < nv2a::kVsUniformVec4s && !f(at, std::min<size_t>(count, nv2a::kVsUniformVec4s - at))) return false;
-                bits = count + from >= 64 ? 0 : bits & ~((uint64_t(1) << (from + count)) - 1);
-            }
-        return true;
-    };
-    if (u.valid && u.data.size() == n && !(read[0] & ~u.held[0]) && !(read[1] & ~u.held[1]) && !(read[2] & ~u.held[2]) &&
-        !(read[3] & ~u.held[3]) &&
-        runs([&](size_t at, size_t count) { return same_vec4s(u.data.data() + at * 4, c.vs_uniforms + at * 4, count); }))
+    const auto& m = read.mask;
+    if (u.valid && u.data.size() == n && !(m[0] & ~u.held[0]) && !(m[1] & ~u.held[1]) && !(m[2] & ~u.held[2]) &&
+        !(m[3] & ~u.held[3]) && std::ranges::all_of(read.runs, [&](const ConstantsRead::Run& run) {
+            return same_vec4s(u.data.data() + run.first * 4, c.vs_uniforms + run.first * 4, run.count);
+        }))
         return u.at;
     // Only the vec4s read go in (a program reads a few dozen of the 194);
     // the shader never looks at the rest.
     const uint32_t at = uint32_t(ring_alloc(VkDeviceSize(n) * sizeof(float), uniform_align_, nullptr));
     u.data.resize(n);
-    runs([&](size_t from, size_t count) {
-        std::memcpy(ring_mapped_ + at + from * 16, c.vs_uniforms + from * 4, count * 16);
-        std::memcpy(u.data.data() + from * 4, c.vs_uniforms + from * 4, count * 16);
-        return true;
-    });
-    u.at = at, u.valid = true, u.held = read;
+    for (const auto& [first, count] : read.runs) {
+        std::memcpy(ring_mapped_ + at + size_t(first) * 16, c.vs_uniforms + size_t(first) * 4, size_t(count) * 16);
+        std::memcpy(u.data.data() + size_t(first) * 4, c.vs_uniforms + size_t(first) * 4, size_t(count) * 16);
+    }
+    u.at = at, u.valid = true, u.held = m;
     return at;
 }
 
@@ -3145,7 +3351,7 @@ void VulkanRenderer::next_submission() {
 // slot has, or a slot's run out), else the next submission's slot.
 uint32_t VulkanRenderer::own_vertices(uint32_t count) {
     if (slot_vertices_ + count <= kSlotVertices) {
-        const uint32_t at = kArenaVertices + slot_ * kSlotVertices + slot_vertices_;
+        const uint32_t at = arena_vertices_ + slot_ * kSlotVertices + slot_vertices_;
         slot_vertices_ += count;
         return at;
     }
@@ -3158,7 +3364,7 @@ uint32_t VulkanRenderer::own_vertices(uint32_t count) {
     ++counts_.room_submissions;
     next_submission();
     slot_vertices_ = count;
-    return kArenaVertices + slot_ * kSlotVertices;
+    return arena_vertices_ + slot_ * kSlotVertices;
 }
 
 // Space in the ring for this submission; when it's full, the work so far is
@@ -3846,7 +4052,9 @@ bool VulkanRenderer::update_texture(uint32_t id, const TextureData& t) {
 }
 
 void VulkanRenderer::upload_texels(VkImage image, const TextureData& t, bool fresh, const std::vector<uint8_t>& texels, uint32_t texel_bytes) {
-    const bool was_open = pass_open_;
+    // The pass is left closed: the next draw opens it again, so consecutive
+    // uploads need no attachment loads and stores between them (The
+    // Simpsons: Road Rage's).
     end_pass(EndWhy::Upload);
     record();
     if (stats_.on) ++stats_.uploads, stats_.upload_bytes += texels.size();
@@ -3893,14 +4101,22 @@ void VulkanRenderer::upload_texels(VkImage image, const TextureData& t, bool fre
     dep.imageMemoryBarrierCount = 1;
     dep.pImageMemoryBarriers = &b;
     vkCmdPipelineBarrier2(cmd_, &dep);
-    std::vector<VkBufferImageCopy> regions;
+    // One region inline for a single-level texture; the offsets a running
+    // sum (level_offset is a sum over the levels before).
+    const uint32_t region_count = t.faces * t.levels;
+    VkBufferImageCopy single{};
+    std::vector<VkBufferImageCopy> multiple;
+    if (region_count > 1) multiple.resize(region_count);
+    std::span<VkBufferImageCopy> regions = region_count == 1 ? std::span(&single, 1) : std::span(multiple);
+    uint32_t region = 0;
+    size_t offset = 0;
     for (uint32_t f = 0; f < t.faces; ++f)
         for (uint32_t l = 0; l < t.levels; ++l) {
-            VkBufferImageCopy r{};
-            r.bufferOffset = base + t.level_offset(f, l) / 4 * texel_bytes;  // (texels of 4 bytes or blocks: as they are)
+            VkBufferImageCopy& r = regions[region++];
+            r.bufferOffset = base + offset / 4 * texel_bytes;  // (texels of 4 bytes or blocks: as they are)
             r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, f, 1};
             r.imageExtent = {t.level_width(l), t.level_height(l), t.level_depth(l)};
-            regions.push_back(r);
+            offset += t.level_bytes(l);
         }
     vkCmdCopyBufferToImage(cmd_, from, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(regions.size()), regions.data());
     b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
@@ -3910,19 +4126,18 @@ void VulkanRenderer::upload_texels(VkImage image, const TextureData& t, bool fre
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     vkCmdPipelineBarrier2(cmd_, &dep);
-    if (was_open) begin_pass();
 }
 
 void VulkanRenderer::destroy_texture(uint32_t id) {
     if (auto rt = render_targets_.find(id); rt != render_targets_.end()) {
         if (id == current_rt_) end_pass(EndWhy::Destroy), current_rt_ = 0, rt_depth_ = Renderer::kDeviceDepth;
-        dead_textures_.push_back({rt->second.image, rt->second.memory, rt->second.view});
+        dead_targets_.push_back(rt->second);
         render_targets_.erase(rt);
         return;
     }
     if (auto dt = depth_targets_.find(id); dt != depth_targets_.end()) {
         if (id == rt_depth_) end_pass(EndWhy::Destroy), rt_depth_ = 0;
-        dead_textures_.push_back({dt->second.image, dt->second.memory, dt->second.view});
+        dead_targets_.push_back(dt->second);
         depth_targets_.erase(dt);
         return;
     }
@@ -4002,8 +4217,11 @@ void VulkanRenderer::set_resolution_scale(uint32_t x, uint32_t y) {
     for (auto& [id, t] : depth_targets_) remake(t);
     submit();
     wait_idle();
+    drop_spare_targets();  // at the old render resolution's sizes
     for (Target& t : old) {
         vkDestroyImageView(device_, t.view, nullptr);
+        if (t.depth_view) vkDestroyImageView(device_, t.depth_view, nullptr);
+        if (t.stencil_view) vkDestroyImageView(device_, t.stencil_view, nullptr);
         vkDestroyImage(device_, t.image, nullptr);
         vkFreeMemory(device_, t.memory, nullptr);
     }
@@ -4132,17 +4350,20 @@ bool VulkanRenderer::pack_depth(uint32_t depth_id, uint32_t rt_id) {
     // into their attachment layouts.
     end_pass(EndWhy::PackDepth);
     record();
-    // Views of each aspect alone (sampling reads one), freed with the submission.
-    VkImageView aspect_view[2] = {};
-    for (uint32_t i = 0; i < 2; ++i) {
+    // Views of each aspect alone (sampling reads one), made once and kept
+    // with the target (two view creations at every shadow pass before; The
+    // Simpsons: Road Rage's).
+    auto aspect_view = [&](VkImageAspectFlags aspect, VkImageView& out) {
+        if (out) return;
         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         view.image = from.image;
         view.viewType = VK_IMAGE_VIEW_TYPE_2D;
         view.format = from.format;
-        view.subresourceRange = {i ? VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT), 0, 1, 0, 1};
-        check(vkCreateImageView(device_, &view, nullptr, &aspect_view[i]), "vkCreateImageView");
-        dead_textures_.push_back({VK_NULL_HANDLE, VK_NULL_HANDLE, aspect_view[i]});
-    }
+        view.subresourceRange = {aspect, 0, 1, 0, 1};
+        check(vkCreateImageView(device_, &view, nullptr, &out), "vkCreateImageView");
+    };
+    aspect_view(VK_IMAGE_ASPECT_DEPTH_BIT, from.depth_view);
+    aspect_view(VK_IMAGE_ASPECT_STENCIL_BIT, from.stencil_view);
     transition(from, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     transition(to, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     SamplerDesc point;
@@ -4150,8 +4371,8 @@ bool VulkanRenderer::pack_depth(uint32_t depth_id, uint32_t rt_id) {
     point.mag = point.min = Filter::Nearest;
     point.anisotropy = 0;
     const VkSampler pnt = sampler(point);
-    const VkDescriptorImageInfo inputs[2] = {{pnt, aspect_view[0], VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
-                                             {pnt, aspect_view[1], VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}};
+    const VkDescriptorImageInfo inputs[2] = {{pnt, from.depth_view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+                                             {pnt, from.stencil_view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}};
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = descriptor_pool_;
     ai.descriptorSetCount = 1;

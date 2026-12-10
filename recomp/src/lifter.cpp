@@ -543,6 +543,7 @@ private:
     std::vector<uint32_t> cut_;         // per call: the used_ bits its callee may touch (stored before, loaded after)
     const std::unordered_map<uint32_t, uint32_t>* pops_ = nullptr;  // Lifter::set_stack
     std::vector<uint32_t> sp_after_;    // per direct call: what its callee adds to esp, if proven (else 0)
+    uint8_t mm_used_ = 0;               // the MMX registers it names: locals mm0..mm7 (synced as the others)
     std::string out_;
 };
 
@@ -1071,7 +1072,7 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             if (!t) code += std::format("const uint32_t t = {}; ", target);
             code += std::format("esp -= 4u; rt::st32(m, esp, 0x{:X}u, 0x{:X}u); {}", ret, i.addr, wb());
             if (t && flags_in(*t)) code += pack_flags(flags_in(*t)) + " ";
-            code += t ? std::format("{}(c); ", callee(*t)) : opaque("dispatch(c, t); ");
+            code += t ? std::format("{}(c); ", callee(*t)) : opaque("static DispatchCache dc_; dispatch(c, t, dc_); ");
             if (t && flags_out(*t)) code += unpack_flags(flags_out(*t)) + " ";
             if (t && conv_ && conv_->returns_past_caller.contains(*t) && idx_.contains(ret)) {
                 // Returned past us (Conventions::returns_past_caller): our own
@@ -1120,7 +1121,7 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                 // Indirect tail call (jmp eax, jmp [eax+0x14], jmp [0x304EC4]).
                 if (width(i, d) != 32) unsupported(i, "16-bit indirect jump");
                 line(std::format("{{ const uint32_t t = {}; QILIN_TAIL(); {}{}return; }}  // indirect tail call",
-                                 read(i, d, 32), wb(), opaque("dispatch(c, t); ")));
+                                 read(i, d, 32), wb(), opaque("static DispatchCache dc_; dispatch(c, t, dc_); ")));
                 return;
             }
             use(gpr(d.index)->gpr);
@@ -1172,11 +1173,43 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                              write(i, d, 32, M == ZYDIS_MNEMONIC_BSF ? "uint32_t(std::countr_zero(v_))" : "uint32_t(31 - std::countl_zero(v_))")));
             return;
         }
+        case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTS: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTC: {
+            // CF = the bit; BTS/BTR/BTC then set, clear or flip it (OF, SF,
+            // AF and PF are left undefined: flag_fx takes Zydis' table; ZF
+            // is untouched). A register bit offset into memory addresses a
+            // bit string: the offset is signed and its high bits pick the
+            // dword (the C runtime's strpbrk and strcspn build a 256-bit
+            // table on the stack with `bts [esp], eax`). An immediate offset
+            // is taken modulo 32.
+            if (width(i, d) != 32) unsupported(i, "16-bit bit test");
+            const bool by_reg = s.kind == Operand::Kind::Reg;
+            line("{");
+            line(std::format("const uint32_t o_ = {};", by_reg ? read(i, s, 32) : std::format("{}u", uint32_t(s.imm) & 31u)));
+            if (d.kind == Operand::Kind::Mem) {
+                if (mmio_register(i, d, 32)) unsupported(i, "bit test of a hardware register");
+                const std::string base = addr(i, d);
+                line(std::format("const uint32_t a_ = {};", by_reg ? std::format("uint32_t({} + uint32_t(int32_t(o_) >> 5) * 4u)", base) : base));
+                line(std::format("const uint32_t v_ = rt::ld32(m, a_, 0x{:X}u);", i.addr));
+            } else {
+                line(std::format("const uint32_t v_ = {};", read(i, d, 32)));
+            }
+            line("const uint32_t b_ = 1u << (o_ & 31u);");
+            if (need & CF) line("cf = (v_ & b_) != 0;");
+            if (M != ZYDIS_MNEMONIC_BT) {
+                const char* r = M == ZYDIS_MNEMONIC_BTS ? "(v_ | b_)" : M == ZYDIS_MNEMONIC_BTR ? "(v_ & ~b_)" : "(v_ ^ b_)";
+                if (d.kind == Operand::Kind::Mem) line(std::format("rt::st32(m, a_, {}, 0x{:X}u);", r, i.addr));
+                else line(write(i, d, 32, r));
+            }
+            line("}");
+            return;
+        }
+        case ZYDIS_MNEMONIC_JCXZ:
         case ZYDIS_MNEMONIC_JECXZ: {  // flags untouched
             use(ECX);
             const uint32_t t = *i.rel_target();
-            if (idx_.contains(t)) line(std::format("if (ecx == 0u) {{ {}goto L_{:08X}; }}", tick(i, t), t));
-            else line(std::format("if (ecx == 0u) {{ QILIN_TAIL(); {} }}  // conditional tail call", tail_call(i, t)));
+            const char* counter = M == ZYDIS_MNEMONIC_JCXZ ? "(ecx & 0xFFFFu)" : "ecx";
+            if (idx_.contains(t)) line(std::format("if ({} == 0u) {{ {}goto L_{:08X}; }}", counter, tick(i, t), t));
+            else line(std::format("if ({} == 0u) {{ QILIN_TAIL(); {} }}  // conditional tail call", counter, tail_call(i, t)));
             return;
         }
         case ZYDIS_MNEMONIC_SHLD: case ZYDIS_MNEMONIC_SHRD: {
@@ -1275,7 +1308,7 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                     flags(live_out);
                     line("}");
                 } else {
-                    line("(void)ran;");
+                    line("(void)ran; (void)b;");  // rep_scan8 sets b for the flags alone
                 }
                 line("}");
             } else {
@@ -1507,11 +1540,10 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
         // ---- packed SSE (XGraphics maths): each lane exactly as the scalar op
         case ZYDIS_MNEMONIC_ADDPS: case ZYDIS_MNEMONIC_SUBPS: case ZYDIS_MNEMONIC_MULPS: case ZYDIS_MNEMONIC_DIVPS:
         case ZYDIS_MNEMONIC_MINPS: case ZYDIS_MNEMONIC_MAXPS: {
-            const char* op = M == ZYDIS_MNEMONIC_ADDPS ? "addss" : M == ZYDIS_MNEMONIC_SUBPS ? "subss" : M == ZYDIS_MNEMONIC_MULPS ? "mulss"
-                           : M == ZYDIS_MNEMONIC_DIVPS ? "divss" : M == ZYDIS_MNEMONIC_MINPS ? "minss" : "maxss";
+            const char* op = M == ZYDIS_MNEMONIC_ADDPS ? "addps" : M == ZYDIS_MNEMONIC_SUBPS ? "subps" : M == ZYDIS_MNEMONIC_MULPS ? "mulps"
+                           : M == ZYDIS_MNEMONIC_DIVPS ? "divps" : M == ZYDIS_MNEMONIC_MINPS ? "minps" : "maxps";
             const int x = xmm_dst(i, d);
-            line(std::format("{{ const rt::Xmm s_ = {1}; for (int k = 0; k < 4; ++k) xmm{0}.u[k] = rt::{2}(xmm{0}.u[k], s_.u[k]); }}", x,
-                             xmm128(i, s, true), op));
+            line(std::format("xmm{0} = rt::{2}(xmm{0}, {1});", x, xmm128(i, s, true), op));
             return;
         }
         case ZYDIS_MNEMONIC_SHUFPS: {
@@ -1891,8 +1923,8 @@ bool FnEmitter::emit_x87(const Insn& i, uint8_t need) {
             // NaN results push like any others (only finite |x| >= 2^63 sets C2).
             line("if (rt::x87_trig_in_range(ST(0u))) {");
             if (M == ZYDIS_MNEMONIC_FSINCOS) {  // ST0 = sin, then push cos
-                line("const double x_ = ST(0u); ST(0u) = rt::fsin(x_); fpsw &= ~0x600u;");
-                fpush("rt::fcos(x_)");
+                line("double c_ = 0.0; ST(0u) = rt::fsincos(ST(0u), c_); fpsw &= ~0x600u;");
+                fpush("c_");
             } else {
                 line("ST(0u) = rt::ftan(ST(0u)); fpsw &= ~0x600u;");
                 fpush("1.0");
@@ -2188,6 +2220,8 @@ void FnEmitter::sync(const std::vector<std::vector<size_t>>& succ, const std::ve
                 if (stores & (1u << g)) done += std::format("c.{0} = {0}; ", kGpr[size_t(g)]);
             for (int j = 0; j < 8; ++j)
                 if (stores & (1u << (8 + j))) done += std::format("c.xmm[{0}] = xmm{0}; ", j);
+            for (int j = 0; j < 8; ++j)
+                if (mm_used_ & (1u << j)) done += std::format("c.mm[{0}] = mm{0}; ", j);
             // Moving TOP at run time (not fstatic_), the tags are physical
             // here, relative to TOP in the Context: stored after TOP, with it.
             if ((stores & kTopTags) && (cut_[k] & kTopTags) != kTopTags)
@@ -2213,6 +2247,8 @@ void FnEmitter::sync(const std::vector<std::vector<size_t>>& succ, const std::ve
                                                      : std::format("{0} = c.{0}; ", kGpr[size_t(g)]);
             for (int j = 0; j < 8; ++j)
                 if (loads & (1u << (8 + j))) done += std::format("xmm{0} = c.xmm[{0}]; ", j);
+            for (int j = 0; j < 8; ++j)
+                if (mm_used_ & (1u << j)) done += std::format("mm{0} = c.mm[{0}]; ", j);
             for (int j = 0; j < 4; ++j)
                 if (loads & (1u << (16 + j)))
                     done += j == FTAG ? std::string("ftag = rt::ftag_phys(c.ftag, c.ftop); ") : std::format("{0} = c.{0}; ", kX87[size_t(j)]);
@@ -2691,6 +2727,13 @@ std::string FnEmitter::run() {
     if (inline_mode_ && (!callees_.empty() || opaque_ || calls_ || esp0_ || flags_in(f_.start) || flags_out(f_.start) ||
                          (conv_ && conv_->stack_glue.contains(f_.start))))
         throw Abort{{LiftFailure::Kind::Unsupported, f_.start, {}, {}, "not a leaf: it can't run inline"}};
+    for (int k = 0; k < 8; ++k) {  // MMX registers: locals, synced by sync (mm_used_)
+        const std::string in_context = std::format("c.mm[{}]", k), local = std::format("mm{}", k);
+        if (out_.find(in_context) == std::string::npos) continue;
+        mm_used_ |= uint8_t(1u << k);
+        opaque_ = true;  // not a leaf to inline, and its callers sync everything: MMX isn't in Refs' bits
+        for (size_t at = 0; (at = out_.find(in_context, at)) != std::string::npos; at += local.size()) out_.replace(at, in_context.size(), local);
+    }
     sync(succ, falls);
 
     // Prologue: the registers this function references, loaded if they are
@@ -2736,8 +2779,18 @@ std::string FnEmitter::run() {
         fn += "    [[maybe_unused]] const rt::Mem m{c.mem, c.mem_size};\n";
     }
     if (esp0_) fn += "    const uint32_t esp0_ = c.esp;\n";
+    // The MMX registers the function names: locals (out_ names them so
+    // since sync), loaded at entry, stored at every call and exit and loaded
+    // again after a call, all of them (which a callee changes isn't
+    // tracked). In the Context each operation loaded and stored its
+    // register, as the host compiler can't tell that guest memory isn't the
+    // Context.
+    std::string mms;
+    for (int k = 0; k < 8; ++k)
+        if (mm_used_ & (1u << k)) mms += std::format("{}mm{} = c.mm[{}]", mms.empty() ? "" : ", ", k, k);
     if (!gprs.empty()) fn += std::format("    uint32_t {};\n", gprs);
     if (!xmms.empty()) fn += std::format("    rt::Xmm {};\n", xmms);
+    if (!mms.empty()) fn += std::format("    uint64_t {};\n", mms);
     if (!fx.empty()) fn += std::format("    uint32_t {};\n", fx);
     if (x87_ && !fstatic_) fn += "    [[maybe_unused]] auto ST = [&](uint32_t k) -> double& { return c.st[(ftop + k) & 7u]; };\n";
     if (fstatic_) {

@@ -27,6 +27,7 @@
 #include "strf.hpp"
 #include "time.hpp"
 #include "host.hpp"
+#include "input.hpp"
 #include "hud_placement.hpp"
 #include "texture_packs.hpp"
 
@@ -109,6 +110,7 @@ struct Guest {
 };
 
 uint32_t g_seen = 0;
+std::vector<uint32_t> g_io_completion;  // an I/O completion routine and its arguments, as the scheduler ran it
 void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns their sum
     g_seen = host::arg(c, 0) + host::arg(c, 1);
     host::ret(c, g_seen, 8);
@@ -388,6 +390,34 @@ int main() {
         CHECK(guest.call("NtAllocateVirtualMemory", {base, 0, size, 0x3000, 4}) == 0xC0000017);  // STATUS_NO_MEMORY
         CHECK(host::virtual_memory().reserved_bytes() == 0);
         CHECK(guest.u32(base) == 0 && guest.u32(size) == 0x80000);
+
+        const uint32_t contiguous = guest.call("MmAllocateContiguousMemory", {0x1001});
+        CHECK(contiguous != 0);
+        CHECK(guest.call("MmQueryAllocationSize", {contiguous}) == 0x2000);
+        CHECK(guest.call("MmQueryAllocationSize", {contiguous | rt::kRamCachedAlias}) == 0x2000);
+        CHECK(guest.call("MmQueryAllocationSize", {contiguous | rt::kRamWriteCombinedAlias}) == 0x2000);
+        const uint32_t physical = contiguous + 0x123;
+        CHECK(guest.call("MmGetPhysicalAddress", {physical}) == physical);
+        CHECK(guest.call("MmGetPhysicalAddress", {physical | rt::kRamCachedAlias}) == physical);
+        CHECK(guest.call("MmGetPhysicalAddress", {physical | rt::kRamWriteCombinedAlias}) == physical);
+        guest.call("MmFreeContiguousMemory", {contiguous});
+        CHECK(guest.call("MmQueryAllocationSize", {contiguous}) == 0);
+        CHECK(guest.call("MmGetPhysicalAddress", {physical}) == 0);
+        const uint32_t sys = guest.call("MmAllocateSystemMemory", {0x2500, 4});
+        CHECK(sys != 0 && guest.call("MmQueryAllocationSize", {sys}) == 0x3000);
+        CHECK(guest.call("MmFreeSystemMemory", {sys, 0x2500}) == 3);
+
+        CHECK(guest.call("MmCreateKernelStack", {0, 0}) == 0);
+        CHECK(guest.call("MmCreateKernelStack", {0x3000, 1}) == 0);
+        const uint32_t stack_top = guest.call("MmCreateKernelStack", {0x3000, 0});
+        CHECK(stack_top > 0x3000);
+        const uint32_t stack_limit = stack_top - 0x3000;
+        CHECK(host::virtual_memory().query(stack_limit - 1)->state == host::VirtualMemory::kMemReserve);
+        CHECK(host::virtual_memory().query(stack_limit)->state == host::VirtualMemory::kMemCommit);
+        CHECK(host::virtual_memory().committed_bytes() == 0x3000);
+        CHECK(guest.call("MmQueryAllocationSize", {stack_limit}) == 0x3000);
+        guest.call("MmDeleteKernelStack", {stack_top, stack_limit});
+        CHECK(guest.call("MmQueryAllocationSize", {stack_limit}) == 0);
         host::vm().init(nullptr, 0, 0);
         host::virtual_memory().init(nullptr, 0, 0);
     }
@@ -414,6 +444,10 @@ int main() {
         CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\BUNDLES\\common.DAT", kDos), iosb, 1, 0x60}) == 0);
         const uint32_t h = g.u32(handle);
         CHECK(h != 0 && g.u32(iosb) == 0 && g.u32(iosb + 4) == 1);  // FILE_OPENED
+        CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 4, 7}) == 0 && g.u32(buf) == 0);
+        CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 4, 8}) == 0 && g.u32(buf) == 0x120089);
+        CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 4, 16}) == 0 && g.u32(buf) == 0x20);
+        CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 4, 17}) == 0 && g.u32(buf) == 0);
         g.put32(off, 0);
         g.put32(off + 4, 0);
         CHECK(g.call("NtReadFile", {h, 0, 0, 0, iosb, buf, 5, off}) == 0 && g.u32(iosb + 4) == 5);
@@ -423,6 +457,20 @@ int main() {
         CHECK(g.call("NtReadFile", {h, 0, 0, 0, iosb, buf, 100, 0}) == 0xC0000011);  // STATUS_END_OF_FILE
         CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 24, 5}) == 0);           // FileStandardInformation
         CHECK(g.u32(buf + 8) == 10 && g.ram[buf + 21] == 0);                              // EndOfFile; not a directory
+        // FileInternalInformation (GetFileInformationByHandle's file index):
+        // the same for the file opened again by a name of another case, not
+        // the same as another file's.
+        CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 8, 6}) == 0 && g.u32(iosb + 4) == 8);
+        CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 4, 6}) == 0xC0000004);  // STATUS_INFO_LENGTH_MISMATCH
+        const uint64_t file_index = uint64_t(g.u32(buf + 4)) << 32 | g.u32(buf);
+        CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\bundles\\COMMON.dat", kDos), iosb, 1, 0x60}) == 0);
+        const uint32_t again = g.u32(handle);
+        CHECK(g.call("NtQueryInformationFile", {again, iosb, buf, 8, 6}) == 0 && (uint64_t(g.u32(buf + 4)) << 32 | g.u32(buf)) == file_index);
+        CHECK(g.call("NtClose", {again}) == 0);
+        CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\bundles\\notes.txt", kDos), iosb, 1, 0x60}) == 0);
+        const uint32_t other = g.u32(handle);
+        CHECK(g.call("NtQueryInformationFile", {other, iosb, buf, 8, 6}) == 0 && (uint64_t(g.u32(buf + 4)) << 32 | g.u32(buf)) != file_index);
+        CHECK(g.call("NtClose", {other}) == 0);
         CHECK(g.call("NtClose", {h}) == 0 && g.call("NtClose", {h}) == 0xC0000008);
 
         const uint32_t disc_existing = g.attributes("D:\\bundles\\common.dat", kDos);
@@ -520,6 +568,7 @@ int main() {
             CHECK(g.call("NtFlushBuffersFile", {out, iosb}) == 0);
             CHECK(g.call("NtClose", {out}) == 0);
         }
+        host::finish_file_work();  // the history's copies are written on a thread of their own
         std::string kept;
         std::getline(std::ifstream(history / "1.bin", std::ios::binary), kept);
         CHECK(kept == "55");
@@ -533,6 +582,7 @@ int main() {
         CHECK(g.call("NtClose", {g.u32(handle)}) == 0);
         CHECK(!fs::exists(root / "hdd" / "save-history" / "partition3"));
         // A history that can't be written refuses the change: the save stays.
+        host::finish_file_work();
         fs::remove_all(root / "hdd" / "save-history");
         std::ofstream(root / "hdd" / "save-history", std::ios::binary) << "blocked";
         CHECK(g.call("NtCreateFile", {handle, 0xC0100000, save_name, iosb, 0, 0x80, 0, 5, 0x60}) == 0xC0000022);
@@ -594,7 +644,16 @@ int main() {
         CHECK(g.call("NtSetInformationFile", {doomed, iosb, yes, 1, 13}) == 0);
         CHECK(g.call("NtClose", {doomed}) == 0);
         CHECK(!fs::exists(root / "hdd" / "partition1" / "save.dat"));
+        host::finish_file_work();
         CHECK(fs::file_size(history / "1.bin") == 7);
+        // Deleting needs DELETE access: FILE_DELETE_ON_CLOSE without it is
+        // refused at the open, FileDispositionInformation on the handle.
+        CHECK(g.call("NtCreateFile", {handle, 0xC0100000, save_name, iosb, 0, 0x80, 0, 5, 0x1060}) == 0xC0000022);
+        CHECK(g.call("NtCreateFile", {handle, 0xC0100000, save_name, iosb, 0, 0x80, 0, 5, 0x60}) == 0);
+        const uint32_t kept_file = g.u32(handle);
+        CHECK(g.call("NtSetInformationFile", {kept_file, iosb, yes, 1, 13}) == 0xC0000022);
+        CHECK(g.call("NtClose", {kept_file}) == 0);
+        CHECK(fs::exists(root / "hdd" / "partition1" / "save.dat"));
 #if !defined(_WIN32)
         // A real write failure is never success, and stays one through the
         // flush, another write and the close.
@@ -639,6 +698,7 @@ int main() {
         g.put32(buf, 0);
         CHECK(g.call("NtReadFile", {cfg, 0, 0, 0, iosb, buf, 0x200, off}) == 0 && g.u32(buf) == 0x97315286);
         CHECK(g.call("NtClose", {cfg}) == 0);
+        host::finish_file_work();
         fs::remove_all(root, ec);
     }
 
@@ -1045,6 +1105,8 @@ int main() {
                     CHECK(false);  // the thread exits without returning
                     return;
                 }
+                g_io_completion = {fn};
+                g_io_completion.insert(g_io_completion.end(), args);
             });
 
         const uint32_t out = g.alloc(4), previous = g.alloc(4), immediate = g.alloc(8);
@@ -1073,8 +1135,12 @@ int main() {
         CHECK(g.call("NtClose", {retried_event}) == 0);
         CHECK(g.call("NtClose", {retried_mutant}) == 0);
 
-        CHECK(g.call("NtCreateEvent", {out, 0, 1, 0}) == 0);
+        CHECK(g.call("NtCreateSemaphore", {out, 0, 2, 1}) == 0xC000000D);
+        CHECK(g.call("NtCreateSemaphore", {out, 0, 0, 1}) == 0);
         const uint32_t empty = g.u32(out);
+        g.put32(previous, 0x5678);
+        CHECK(g.call("NtSetEvent", {empty, previous}) == 0xC0000024);
+        CHECK(g.u32(previous) == 0x5678);
         const uint64_t thread_baseline = host::vm().reserved_bytes();
         for (uint32_t routine : {return_thread, exit_thread, return_thread, exit_thread}) {
             CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 32, 0, routine, 0, 0, 0, 0}) == 0);
@@ -1102,7 +1168,103 @@ int main() {
             CHECK(g.call("NtReleaseMutant", {mutant, 0}) == 0);
             CHECK(g.call("NtClose", {mutant}) == 0);
         }
+        CHECK(g.call("NtCreateEvent", {out, 0, 0, 1}) == 0);
+        const uint32_t event = g.u32(out);
+        CHECK(g.call("NtWaitForSingleObject", {event, 0, immediate}) == 0);
+        CHECK(g.call("NtClearEvent", {event}) == 0);
+        CHECK(g.call("NtWaitForSingleObject", {event, 0, immediate}) == 0x102);
+        CHECK(g.call("NtClearEvent", {empty}) == 0xC0000024);
+        CHECK(g.call("NtClose", {event}) == 0);
+        CHECK(g.call("NtClearEvent", {event}) == 0xC0000008);
+        CHECK(g.call("NtCreateSemaphore", {out, g.attributes("SemaphoreTest"), 1, 2}) == 0);
+        const uint32_t handle = g.u32(out);
+        CHECK(g.call("NtCreateSemaphore", {out, g.attributes("semaphoretest"), 0, 1}) == 0x40000000);
+        const uint32_t reopened = g.u32(out);
+        CHECK(reopened != handle);
+
+        const uint32_t handles = g.alloc(8);
+        g.put32(handles, handle);
+        g.put32(handles + 4, empty);
+        CHECK(g.call("NtWaitForMultipleObjectsEx", {2, handles, 0, 0, 0, immediate}) == 0x102);
+        CHECK(g.call("NtWaitForSingleObject", {reopened, 0, immediate}) == 0);
+        CHECK(g.call("NtWaitForSingleObject", {handle, 0, immediate}) == 0x102);
+
+        CHECK(g.call("NtReleaseSemaphore", {reopened, 2, previous}) == 0);
+        CHECK(g.u32(previous) == 0);
+        g.put32(previous, 0x1234);
+        CHECK(g.call("NtReleaseSemaphore", {handle, 0x7FFFFFFF, previous}) == 0xC0000047);
+        CHECK(g.u32(previous) == 0x1234);
+        CHECK(g.call("NtReleaseSemaphore", {handle, 0, 0}) == 0xC000000D);
+        CHECK(g.call("NtWaitForSingleObject", {handle, 0, immediate}) == 0);
+        CHECK(g.call("NtWaitForSingleObject", {reopened, 0, immediate}) == 0);
+        CHECK(g.call("NtWaitForSingleObject", {handle, 0, immediate}) == 0x102);
+        const uint32_t objects = g.alloc(8);
+        g.put32(objects, host::sched::handle_object(empty));
+        g.put32(objects + 4, host::sched::handle_object(handle));
+        CHECK(g.call("KeWaitForMultipleObjects", {2, objects, 1, 6, 1, 0, immediate, 0}) == 0x102);
+        CHECK(g.call("NtReleaseSemaphore", {handle, 1, 0}) == 0);
+        CHECK(g.call("KeWaitForMultipleObjects", {2, objects, 0, 6, 1, 0, immediate, 0}) == 0x102);
+        CHECK(g.call("KeWaitForMultipleObjects", {2, objects, 1, 6, 1, 0, immediate, 0}) == 1);
+        CHECK(g.call("NtReleaseSemaphore", {empty, 1, 0}) == 0);
+        CHECK(g.call("NtReleaseSemaphore", {handle, 1, 0}) == 0);
+        CHECK(g.call("KeWaitForMultipleObjects", {2, objects, 0, 6, 1, 0, immediate, 0}) == 0);
+        CHECK(g.call("KeWaitForMultipleObjects", {4, objects, 1, 6, 1, 0, immediate, 0}) == 0xC000000D);
+        CHECK(g.call("NtClose", {reopened}) == 0);
+        CHECK(g.call("NtReleaseSemaphore", {reopened, 1, 0}) == 0xC0000008);
+        CHECK(g.call("NtReleaseSemaphore", {handle, 1, 0}) == 0);
+        CHECK(g.call("NtClose", {handle}) == 0);
         CHECK(g.call("NtClose", {empty}) == 0);
+
+        // Directory and device completions signal events immediately and
+        // deliver their callbacks only when the calling thread waits alertably.
+        namespace fs = std::filesystem;
+        const auto root = fs::temp_directory_path() / "qilin_io_completion_tests";
+        fs::create_directories(root / "disc");
+        std::ofstream(root / "disc" / "entry.dat") << "test";
+        host::register_kernel_io({root / "disc", root / "disk"});
+        const uint32_t file_handle = g.alloc(4), iosb = g.alloc(8), buffer = g.alloc(128);
+        CHECK(g.call("NtOpenFile", {file_handle, 0x80100001, g.attributes("\\Device\\CdRom0\\"), iosb, 3, 0x21}) == 0);
+        const uint32_t directory = g.u32(file_handle), mask = g.object_string("*.dat");
+        CHECK(g.call("NtCreateEvent", {out, 0, 0, 0}) == 0);
+        const uint32_t completion_event = g.u32(out);
+        CHECK(g.call("NtQueryDirectoryFile", {directory, 0xFFFFFFFF, 0, 0, iosb, buffer, 128, 1, mask, 0}) == 0xC0000008);
+        CHECK(g.call("NtQueryDirectoryFile", {directory, completion_event, 0x12345, 0x54321, iosb, buffer, 128, 1, mask, 0}) == 0);
+        CHECK(g.u32(iosb + 4) == 73 && g_io_completion.empty());
+        CHECK(g.call("NtWaitForSingleObject", {completion_event, 0, immediate}) == 0);
+        CHECK(g.call("NtWaitForSingleObject", {completion_event, 1, immediate}) == 0xC0);
+        CHECK(g_io_completion == std::vector<uint32_t>({0x12345, 0x54321, iosb, 0}));
+        CHECK(g.call("NtClearEvent", {completion_event}) == 0);
+        CHECK(g.call("NtQueryDirectoryFile", {directory, completion_event, 0, 0, iosb, buffer, 128, 1, 0, 0}) == 0x80000006);
+        CHECK(g.u32(iosb) == 0x80000006 && g.u32(iosb + 4) == 0);
+        CHECK(g.call("NtWaitForSingleObject", {completion_event, 0, immediate}) == 0);
+        CHECK(g.call("NtClose", {directory}) == 0);
+        CHECK(g.call("NtOpenFile", {file_handle, 0x80100000, g.attributes("\\Device\\Harddisk0\\Partition3"), iosb, 0, 0x18}) == 0);
+        const uint32_t device = g.u32(file_handle);
+        CHECK(g.call("NtClearEvent", {completion_event}) == 0);
+        g_io_completion.clear();
+        CHECK(g.call("NtDeviceIoControlFile", {device, completion_event, 0x12345, 0x54321, iosb, 0x74004, 0, 0, buffer, 32}) == 0);
+        CHECK(g.u32(iosb + 4) == 32);
+        CHECK(g.call("NtWaitForSingleObject", {completion_event, 0, immediate}) == 0);
+        CHECK(g.call("NtWaitForSingleObject", {completion_event, 1, immediate}) == 0xC0);
+        CHECK(g_io_completion == std::vector<uint32_t>({0x12345, 0x54321, iosb, 0}));
+        CHECK(g.call("NtClearEvent", {completion_event}) == 0);
+        CHECK(g.call("NtFsControlFile", {device, completion_event, 0, 0, iosb, 0x90020, 0, 0, 0, 0}) == 0);
+        CHECK(g.call("NtWaitForSingleObject", {completion_event, 0, immediate}) == 0);
+        CHECK(g.call("NtClose", {device}) == 0);
+        CHECK(g.call("NtOpenFile", {file_handle, 0x80100000, g.attributes("\\Device\\Harddisk0\\Partition0"), iosb, 0, 0x18}) == 0);
+        const uint32_t raw = g.u32(file_handle), offset = g.alloc(8), sector = g.alloc(512);
+        CHECK(g.call("NtClearEvent", {completion_event}) == 0);
+        g_io_completion.clear();
+        CHECK(g.call("NtReadFile", {raw, completion_event, 0x12345, 0x54321, iosb, sector, 512, offset}) == 0);
+        CHECK(g.u32(iosb + 4) == 512);
+        CHECK(g.call("NtWaitForSingleObject", {completion_event, 0, immediate}) == 0);
+        CHECK(g.call("NtWaitForSingleObject", {completion_event, 1, immediate}) == 0xC0);
+        CHECK(g_io_completion == std::vector<uint32_t>({0x12345, 0x54321, iosb, 0}));
+        CHECK(g.call("NtClose", {raw}) == 0);
+        CHECK(g.call("NtClose", {completion_event}) == 0);
+        host::finish_file_work();
+        std::error_code ec;
+        fs::remove_all(root, ec);
     }
 
     // The HUD's custom placement (hud_placement.hpp): a corner group squeezed
@@ -1138,6 +1300,36 @@ int main() {
         CHECK(!host::hud::corner_placement(prompts[2], prompts, 640, 480, 1, 10, 10, &placed));
         const auto edge = host::hud::corner_inset({486, 586, 320, 440}, {}, 720, 480, 1, 0, 0);
         CHECK(586 + edge.x == 718 && 440 + edge.y == 478);
+    }
+
+
+    // Real-time input routes must not depend on the number of frames.
+    {
+        host::clock::use_virtual();
+        std::string why;
+        CHECK(host::set_input_script("ms:100:a/200", &why, 3));
+        CHECK(host::with_script(3, {}).analog[0] == 0);
+        host::frame_shown();
+        host::clock::spend(std::chrono::milliseconds(100));
+        CHECK(host::with_script(3, {}).analog[0] == 255);
+        host::clock::spend(std::chrono::milliseconds(199));
+        CHECK(host::with_script(3, {}).analog[0] == 255);
+        host::clock::spend(std::chrono::milliseconds(1));
+        CHECK(host::with_script(3, {}).analog[0] == 0);
+        CHECK(host::set_input_script("ms:10:b", &why, 3));
+        CHECK(host::with_script(3, {}).analog[1] == 0);  // epoch reset
+        host::clock::spend(std::chrono::milliseconds(10));
+        CHECK(host::with_script(3, {}).analog[1] == 255);
+        CHECK(!host::set_input_script("ms:invalid", &why, 3));
+        CHECK(why.find("MS:BUTTONS") != std::string::npos);
+        CHECK(!host::set_input_script("ms:18446744073709551615:a/1", &why, 3));
+        CHECK(why.find("millisecond") != std::string::npos);
+        host::clock::spend(std::chrono::milliseconds(99));
+        CHECK(host::with_script(3, {}).analog[1] == 255);  // rejected routes preserve the old epoch
+        host::clock::spend(std::chrono::milliseconds(1));
+        CHECK(host::with_script(3, {}).analog[1] == 0);
+        CHECK(host::set_input_script("", &why, 3));
+        CHECK(!(host::scripted_ports() & 8));
     }
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);

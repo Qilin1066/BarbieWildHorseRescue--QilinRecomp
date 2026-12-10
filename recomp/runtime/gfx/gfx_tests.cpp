@@ -101,6 +101,11 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
     d.blend = true; d.src_color = gfx::BlendFactor::SrcAlpha; d.dst_color = gfx::BlendFactor::OneMinusSrcAlpha;
     check(cs, 0, 0, 0, 0); d.blend = false;
     cs.final_efgh = 0x20201F00; check(cs, 255, 255, 255, 0);
+    // A pixel shader's fog mux still selects its original colour with fog disabled.
+    cs = {}; cs.final_abcd = 0x13040300; cs.final_efgh = 0x1400;
+    fsu[gfx::nv2a::kFsFogColor * 4] = 1;
+    front0[0] = 0; check(cs, 0, 255, 255, 255); front0[0] = 1;
+    fsu[gfx::nv2a::kFsFogColor * 4] = 0;
     cs = {}; cs.two_sided = 1; cs.final_abcd = 4; cs.final_efgh = 0x1400;
     front0[1] = front0[2] = 0;
     check(cs, 255, 0, 0, 255);
@@ -147,7 +152,22 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
     draw(cs);
     const auto combined = r.read_back_buffer();
     CHECK(std::abs(int(combined.rgba[(5 * combined.width + 5) * 4]) - 128) <= 1);
-    d.blend = false; r.destroy_texture(scratch);
+    d.blend = false;
+    {
+        // A target given back is kept for the next of its shape once the GPU
+        // is done with it (a read back waits for that): the next starts as
+        // zeros all the same, not with what was drawn into the last.
+        const auto before = r.read_render_target(scratch);
+        CHECK(before.rgba[(5 * before.width + 5) * 4] > 0);
+        r.destroy_texture(scratch);
+        (void)r.read_back_buffer();
+        const auto again = r.create_render_target(cfg.width, cfg.height);
+        const auto fresh = r.read_render_target(again);
+        bool zeros = !fresh.rgba.empty();
+        for (const uint8_t v : fresh.rgba) zeros = zeros && v == 0;
+        CHECK(zeros);
+        r.destroy_texture(again);
+    }
 
     // More texture combinations than the deliberately small test map keeps
     // (Config::descriptor_sets): it is emptied, more pools are made, and the
@@ -287,53 +307,53 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
             r.draw(d); expect(0, 0, 255);
         }
         d.indices_u16 = nullptr, d.index_count = 0, d.base_vertex = 0;
-        // 70,000 vertices of the draw's own (the first three the triangle):
+        // 280,000 vertices of the draw's own (the first three the triangle):
         // more than a slot's, so in arena vertices given back with the submission.
-        std::vector<float> many_pos(70000 * 4, 0.0f), many_col(70000 * 4, 0.0f);
-        for (size_t v = 0; v < 70000; ++v) std::copy_n(positions[v < 3 ? v : 0], 4, &many_pos[v * 4]), std::copy_n(colours[2], 4, &many_col[v * 4]);
+        std::vector<float> many_pos(280000 * 4, 0.0f), many_col(280000 * 4, 0.0f);
+        for (size_t v = 0; v < 280000; ++v) std::copy_n(positions[v < 3 ? v : 0], 4, &many_pos[v * 4]), std::copy_n(colours[2], 4, &many_col[v * 4]);
         d.arena[0] = d.arena[3] = gfx::DrawCmd::kNoArena, d.attributes[0] = many_pos.data(), d.attributes[3] = many_col.data();
-        d.vertex_count = 70000;
+        d.vertex_count = 280000;
         for (int k = 0; k < 2; ++k) draw_one(), expect(0, 255, 0);
-        CHECK(r.counts().arena_peak >= 70000 + 13);
-        // With the arena full, draws of 30,000 vertices: the third finds the
+        CHECK(r.counts().arena_peak >= 280000 + 13);
+        // With the arena full, draws of 120,000 vertices: the third finds the
         // slot's vertices used and no room in the arena, so the next
         // submission's slot takes it.
         std::vector<std::pair<uint32_t, uint32_t>> taken;
         for (uint32_t size = 1u << 16, at = 0; size; size /= 2)
             while (r.arena_alloc(size, &at)) taken.push_back({at, size});
-        d.vertex_count = 30000;
+        d.vertex_count = 120000;
         r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
         for (int k = 0; k < 3; ++k) r.draw(d);
         expect(0, 255, 0);
         for (auto [at, size] : taken) r.arena_free(at, size);
         r.arena_free(runs[0], 3), r.arena_free(runs[1], 10);
         (void)r.read_back_buffer();  // (the arena's vertices back once that's done)
-        // 192 draws of 1,500 vertices in one submission, each a triangle in a
+        // 192 draws of 3,000 vertices in one submission, each a triangle in a
         // cell of its own in its own colour: the draw's own vertices (more
         // than a slot has, the rest in the arena), or an arena run given back
         // as soon as it's drawn (as Direct3D does with a run that changed).
         r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
-        d.vertex_count = 1500;
-        std::vector<float> cell_pos(1500 * 4), cell_col(1500 * 4);
+        d.vertex_count = 3000;
+        std::vector<float> cell_pos(3000 * 4), cell_col(3000 * 4);
         auto cell_colour = [](uint32_t i, uint32_t j) { return std::array<int, 3>{int(i * 16), int(j * 20), int((i + j) & 1 ? 200 : 60)}; };
         for (uint32_t k = 0; k < 192; ++k) {  // 4-pixel cells, 16 across and 12 down
             const uint32_t i = k % 16, j = k / 16;
             const float x = float(i * 4), y = float(j * 4);
             const auto rgb = cell_colour(i, j);
             const float tri[3][4] = {{x, y, .5f, 1}, {x + 4, y, .5f, 1}, {x, y + 4, .5f, 1}};
-            for (size_t v = 0; v < 1500; ++v) {
+            for (size_t v = 0; v < 3000; ++v) {
                 std::copy_n(tri[v < 3 ? v : 0], 4, &cell_pos[v * 4]);
                 for (int ch = 0; ch < 3; ++ch) cell_col[v * 4 + size_t(ch)] = float(rgb[size_t(ch)]) / 255.0f;
                 cell_col[v * 4 + 3] = 1;
             }
             if (k & 1) {
                 uint32_t at = 0;
-                CHECK(r.arena_alloc(1500, &at));
+                CHECK(r.arena_alloc(3000, &at));
                 std::copy(cell_pos.begin(), cell_pos.end(), r.arena_attribute(0, at));
                 std::copy(cell_col.begin(), cell_col.end(), r.arena_attribute(3, at));
                 d.arena[0] = d.arena[3] = at;
                 r.draw(d);
-                r.arena_free(at, 1500);
+                r.arena_free(at, 3000);
             } else {
                 d.arena[0] = d.arena[3] = gfx::DrawCmd::kNoArena, d.attributes[0] = cell_pos.data(), d.attributes[3] = cell_col.data();
                 r.draw(d);
@@ -675,13 +695,21 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     cfg.descriptor_sets = 32;  // a small pool, so the regressions roll over
     std::string error;
     auto r = gfx::Renderer::create(cfg, &error);
+    // QILIN_TEST_THREADED=1: every check again through the render thread (make_threaded).
+    const char* threaded_env = std::getenv("QILIN_TEST_THREADED");
+    const bool threaded = threaded_env && *threaded_env == '1';
+    if (r && threaded) {
+        r = gfx::make_threaded(std::move(r));
+        std::printf("through the render thread\n");
+    }
     if (!r) {
         if (failures) {  // the GPU-free checks above still count
             std::fprintf(stderr, "%d check(s) failed\n", failures);
             return 1;
         }
         std::printf("renderer tests skipped: %s\n", error.c_str());
-        return std::getenv("QILIN_REQUIRE_VULKAN") ? 1 : 77;
+        const char* required = std::getenv("QILIN_REQUIRE_VULKAN");
+        return required && std::string(required) == "1" ? 1 : 77;
     }
     std::printf("device: %s\n", r->device_name().c_str());
 
@@ -741,6 +769,27 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         CHECK(pixel_is(im, 10 * s - 1, 20 * s, 0, 0, 255, 255) && pixel_is(im, 13 * s, 21 * s, 0, 0, 255, 255));
         CHECK(pixel_is(im, 10 * s, 20 * s - 1, 0, 0, 255, 255) && pixel_is(im, 12 * s, 22 * s, 0, 0, 255, 255));
         CHECK(pixel_is(im, cfg.width * s - 1, 0, 0, 0, 255, 255));
+    }
+    // Every pixel of a patch in its place at uneven scales: each of the
+    // game's pixels sx wide and sy tall, the rows repeated whole.
+    for (const auto& [sx, sy] : {std::pair{3u, 2u}, std::pair{1u, 3u}}) {
+        r->set_resolution_scale(sx, sy);
+        r->clear(nullptr, 0, gfx::kClearColor, blue, 1.0f, 0);
+        gfx::Image patch{5, 3, std::vector<uint8_t>(5 * 3 * 4, 255)};
+        for (uint32_t i = 0; i < 15; ++i) patch.rgba[i * 4] = uint8_t(i * 16), patch.rgba[i * 4 + 1] = uint8_t(255 - i * 8), patch.rgba[i * 4 + 2] = uint8_t(i * 3);
+        r->write_frame_buffer_rect(r->back_index(), 7, 4, patch);
+        r->present();
+        const gfx::Image im = r->read_front_buffer_full();
+        bool all = im.width == cfg.width * sx && im.height == cfg.height * sy;
+        for (uint32_t y = 4 * sy; all && y < 7 * sy; ++y)
+            for (uint32_t x = 7 * sx; all && x < 12 * sx; ++x) {
+                const uint8_t* want = &patch.rgba[((y / sy - 4) * 5 + (x / sx - 7)) * 4];
+                all = pixel_is(im, x, y, want[0], want[1], want[2], 255);
+            }
+        CHECK(all);
+        // And nothing around it (the enlarging blit's edges).
+        CHECK(pixel_is(im, 7 * sx - 1, 4 * sy, 0, 0, 255, 255) && pixel_is(im, 12 * sx, 6 * sy, 0, 0, 255, 255));
+        CHECK(pixel_is(im, 7 * sx, 4 * sy - 1, 0, 0, 255, 255) && pixel_is(im, 11 * sx, 7 * sy, 0, 0, 255, 255));
     }
     r->set_resolution_scale(1, 1);
 
@@ -848,6 +897,35 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
                     const bool facing = (flip == 0) == (mode == 1);
                     CHECK(pixel_is(r->read_back_buffer(), 5, 5, facing ? 255 : 0, facing ? 0 : 255, 0, 255));
                 }
+            }
+            // Unwritten back outputs retain (0,0,0,1); a masked write must
+            // retain the defaults of the other components, including alpha.
+            for (uint32_t partial = 0; partial < 2; ++partial) {
+                gfx::vsh::Program defaults;
+                gfx::vsh::Instruction last = mov_d0;
+                defaults.code = {mov_pos, last};
+                if (partial) {
+                    defaults.code.back().final = false;
+                    last = mov_b0;
+                    last.out_mask = 4;  // green only
+                    defaults.code.push_back(last);
+                }
+                const auto defaults_vs = gfx::nv2a::vertex_program(defaults, 0b11001);
+                gfx::nv2a::CombinerSetup defaults_cs = cs;
+                defaults_cs.two_sided = 1;
+                const auto defaults_fs = gfx::nv2a::combiners(defaults_cs);
+                gfx::DrawCmd defaults_draw = d;
+                defaults_draw.vs_key = 0xC001 + partial;
+                defaults_draw.vs_code = &defaults_vs;
+                defaults_draw.fs_key = 11;
+                defaults_draw.fs_code = &defaults_fs;
+                defaults_draw.inputs = 0b11001;
+                defaults_draw.attributes[0] = &reversed[0][0];
+                defaults_draw.attributes[3] = &front_col[0][0];
+                defaults_draw.attributes[4] = &back_col[0][0];
+                r->clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+                r->draw(defaults_draw);
+                CHECK(pixel_is(r->read_back_buffer(), 5, 5, 0, partial ? 255 : 0, 0, 255));
             }
         }
         // A texture: a 2x2 checker sampled by PASSTHRU-free PROJECT2D at texel centres.
@@ -996,7 +1074,8 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             const gfx::TextureData cpu2 = gfx::decode_texture(shape, next.data());
             CHECK(r->update_texture(tex, gfx::texture_blocks(shape, next.data())));
             CHECK(drawn(tex, cpu2) <= kBcTolerance);
-            CHECK(!r->update_texture(tex, cpu2));  // another shape (RGBA): refused
+            if (!threaded) CHECK(!r->update_texture(tex, cpu2));  // another shape (RGBA): refused
+            else CHECK(r->update_texture(tex, cpu2) && drawn(tex, cpu2) == 0);  // made again, as RGBA
             r->destroy_texture(tex);
             const uint32_t plain = r->create_texture(cpu);
             CHECK(drawn(plain, cpu) == 0);
@@ -1105,7 +1184,7 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             for (int how = 0; how < 3; ++how) CHECK(drawn(packed, how) == drawn(rgba, how));
             gfx::TextureData colour = next;
             colour.rgba[kind == 3 ? 2 : 1] ^= 1;
-            CHECK(!r->update_texture(packed, colour));
+            CHECK(r->update_texture(packed, colour) == threaded);  // (through the render thread made again instead)
             r->destroy_texture(packed);
             r->destroy_texture(rgba);
         }

@@ -13,6 +13,8 @@
 // Direct3D, DirectSound and the controller library are registered here when
 // they arrive (they depend on the game's XDK build: docs/roadmap...md step 3).
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -82,6 +84,7 @@ int main(int argc, char** argv) {
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count();
     argv = command_line.values();
+    host::sched::run_above_background();
     const char* path = nullptr;
     const char* game_dir = nullptr;
     const char* data_dir = nullptr;
@@ -90,11 +93,47 @@ int main(int argc, char** argv) {
     std::string dump_audio;
     uint32_t audio_channels = 0;  // the device's own
     uint32_t ram_mb = host::kRetailRamMb;
+    // Strict: an unknown option, a missing value or a number with anything
+    // after it is refused, not taken for the game's path or read as zero.
+    // After "--", everything is the path.
+    bool options = true;
+    const auto number = [](const char* text, auto& value) {
+        const std::string_view input(text);
+        const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), value);
+        return !input.empty() && error == std::errc{} && end == input.data() + input.size();
+    };
     for (int k = 1; k < argc; ++k) {
         const std::string_view a = argv[k];
+        if (options && a == "--") {
+            options = false;
+            continue;
+        }
+        if (!options) {
+            if (path || a.empty()) {
+                std::fprintf(stderr, "qilin_run: expected one game path\n");
+                return 2;
+            }
+            path = argv[k];
+            continue;
+        }
+        constexpr std::array valued = {"--ram-mb", "--game-dir", "--data-dir", "--dump-audio", "--audio-channels", "--press",
+                                       "--press-port", "--dump-frames", "--dump-every", "--frames", "--gpu"};
+        constexpr std::array switches = {"--mute", "--headless", "--virtual-time", "--fullscreen", "--any-build"};
+        if (a.starts_with('-') && !std::ranges::contains(valued, a) && !std::ranges::contains(switches, a)) {
+            std::fprintf(stderr, "qilin_run: unknown option %s\n", argv[k]);
+            return 2;
+        }
+        if (std::ranges::contains(valued, a) &&
+            (k + 1 >= argc || std::string_view(argv[k + 1]).starts_with("--") || (a != "--press" && std::string_view(argv[k + 1]).empty()))) {
+            std::fprintf(stderr, "qilin_run: missing value for %s\n", argv[k]);
+            return 2;
+        }
+        if (a.empty()) {
+            std::fprintf(stderr, "qilin_run: empty game path\n");
+            return 2;
+        }
         if (a == "--ram-mb" && k + 1 < argc) {
-            ram_mb = uint32_t(std::strtoul(argv[++k], nullptr, 10));
-            if (ram_mb < host::kRetailRamMb || ram_mb > host::kMaxRamMb || ram_mb % 4) {
+            if (!number(argv[++k], ram_mb) || ram_mb < host::kRetailRamMb || ram_mb > host::kMaxRamMb || ram_mb % 4) {
                 std::fprintf(stderr, "qilin_run: --ram-mb takes a multiple of 4 from %u to %u\n", host::kRetailRamMb, host::kMaxRamMb);
                 return 2;
             }
@@ -107,15 +146,27 @@ int main(int argc, char** argv) {
         } else if (a == "--mute") {
             mute = true;
         } else if (a == "--audio-channels" && k + 1 < argc) {
-            audio_channels = uint32_t(std::strtoul(argv[++k], nullptr, 10));
-            if (audio_channels != 2 && audio_channels != 6) {
+            if (!number(argv[++k], audio_channels) || (audio_channels != 2 && audio_channels != 6)) {
                 std::fprintf(stderr, "qilin_run: --audio-channels takes 2 or 6\n");
                 return 2;
             }
-        } else if (a == "--press" && k + 1 < argc) {
+        } else if (a == "--press" || a == "--press-port") {
+            uint32_t port = 0;
+            if (a == "--press-port") {
+                const std::string_view value = k + 1 < argc ? std::string_view(argv[++k]) : std::string_view();
+                if (value.size() != 1 || value.front() < '1' || value.front() > '4') {
+                    std::fprintf(stderr, "qilin_run: --press-port takes a controller port from 1 to 4\n");
+                    return 2;
+                }
+                port = uint32_t(value.front() - '1');
+            }
+            if (k + 1 >= argc) {
+                std::fprintf(stderr, "qilin_run: controller presses need a script\n");
+                return 2;
+            }
             std::string why;
-            if (!host::set_input_script(argv[++k], &why)) {
-                std::fprintf(stderr, "qilin_run: --press: %s\n", why.c_str());
+            if (!host::set_input_script(argv[++k], &why, port)) {
+                std::fprintf(stderr, "qilin_run: controller script on port %u: %s\n", port + 1, why.c_str());
                 return 2;
             }
         } else if (a == "--headless") {
@@ -128,11 +179,20 @@ int main(int argc, char** argv) {
         } else if (a == "--dump-frames" && k + 1 < argc) {
             d3d.dump_dir = argv[++k];
         } else if (a == "--dump-every" && k + 1 < argc) {
-            d3d.dump_every = std::max<uint64_t>(1, std::strtoull(argv[++k], nullptr, 10));
+            if (!number(argv[++k], d3d.dump_every) || !d3d.dump_every) {
+                std::fprintf(stderr, "qilin_run: --dump-every takes a positive whole number\n");
+                return 2;
+            }
         } else if (a == "--frames" && k + 1 < argc) {
-            d3d.max_frames = std::strtoull(argv[++k], nullptr, 10);
+            if (!number(argv[++k], d3d.max_frames)) {
+                std::fprintf(stderr, "qilin_run: --frames takes a whole number\n");
+                return 2;
+            }
         } else if (a == "--gpu" && k + 1 < argc) {
-            d3d.gpu = int(std::strtol(argv[++k], nullptr, 10));
+            if (!number(argv[++k], d3d.gpu) || d3d.gpu < 0) {
+                std::fprintf(stderr, "qilin_run: --gpu takes a device index (0 or more)\n");
+                return 2;
+            }
         } else if (a == "--any-build") {
             any_build = true;
         } else if (!path) {
@@ -145,7 +205,7 @@ int main(int argc, char** argv) {
     if (!path) {
         std::fprintf(stderr,
                      "usage: qilin_run [--ram-mb N] [--game-dir DIR] [--data-dir DIR] [--dump-audio FILE.wav] [--mute] [--audio-channels 2|6]\n"
-                     "                 [--headless] [--fullscreen] [--dump-frames DIR [--dump-every N]] [--frames N] [--press SCRIPT] [--virtual-time] [--gpu N] [--any-build] <game>\n"
+                     "                 [--headless] [--fullscreen] [--dump-frames DIR [--dump-every N]] [--frames N] [--press SCRIPT] [--press-port N SCRIPT] [--virtual-time] [--gpu N] [--any-build] <game>\n"
                      "  <game>           an extracted disc's folder, or its default.xbe\n"
                      "  --ram-mb N       guest RAM in MB (%u by default, as the retail Xbox)\n"
                      "  --game-dir DIR   the extracted disc (default: default.xbe's directory)\n"
@@ -158,7 +218,9 @@ int main(int argc, char** argv) {
                      "  --dump-frames DIR  write each frame shown there as frame_NNNNN.png\n"
                      "  --dump-every N   with --dump-frames, only every Nth frame\n"
                      "  --frames N       stop after N frames\n"
-                     "  --press SCRIPT   controller presses on port 1 by frame: FRAME:BUTTONS[/FRAMES],... (e.g. 2100:start/8,2400:lu/60)\n"
+                     "  --press SCRIPT   controller presses on port 1 by frame: FRAME:BUTTONS[/FRAMES],... (e.g. 2100:start/8,2400:lu/60);\n"
+                     "                   ms:TIME:BUTTONS[/MS],... times them in milliseconds instead\n"
+                     "  --press-port N SCRIPT  the same for controller port N (1 to 4)\n"
                      "  --virtual-time   time moves as the game runs, not by the host's clock: a run goes the same way\n"
                      "                   every time, however fast the host (for --press scripts; no sound device)\n"
                      "  --gpu N          the Vulkan device to draw with, by index (default: the best)\n"
@@ -181,6 +243,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "qilin_run: this is not the supported build of %s (USA): its SHA-256 is %s, not %s\n",
                      std::string(game::kTitle).c_str(), sha256_hex(*file).c_str(), game::kSha256.c_str());
         return 4;
+    }
+    if (!d3d.dump_dir.empty()) {
+        std::error_code error;
+        std::filesystem::create_directories(qilin::native_path(d3d.dump_dir), error);
+        if (error) {
+            std::fprintf(stderr, "qilin_run: can't make the frame folder: %s\n", error.message().c_str());
+            return 2;
+        }
     }
     auto loaded = Xbe::parse(*file);
     if (!loaded) {
@@ -297,7 +367,10 @@ int main(int argc, char** argv) {
         if (!headless) {
             std::string why;
             window = platform::Window::create(std::string(game::kTitle).c_str(), uint32_t(std::lround(480.0f * aspect)), 480, fullscreen, &why);
-            if (!window) std::printf("qilin_run: no window (%s); running without one\n", why.c_str());
+            if (!window) {
+                std::printf("qilin_run: no window (%s); running headless\n", why.c_str());
+                headless = true;
+            }
         }
         // Controllers, read through the window's events; without a window, none.
         static std::unique_ptr<platform::Input> input;
@@ -329,7 +402,9 @@ int main(int argc, char** argv) {
                                                                                        : qilin::native_path(path).parent_path();
     if (disc.empty()) disc = ".";
     const std::filesystem::path data = data_dir ? qilin::native_path(data_dir) : platform::default_data_folder();
-    host::register_kernel_io({disc, data});
+    // With a window, the disc's files are read through once in the background (kernel_io.cpp, warm_disc);
+    // a headless run (a test, virtual time) reads only what the game does.
+    host::register_kernel_io({disc, data, !headless});
     std::printf("qilin_run: disc %s, hard disk %s\n", qilin::utf8_path(disc).c_str(), qilin::utf8_path(data).c_str());
 
     // The first thread: its information block (fs:[0] = end of the exception

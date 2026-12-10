@@ -32,6 +32,29 @@ bool on_main_thread();  // the host thread the runtime started on (SDL's events 
 // The calling guest thread gives up the processor until `t` (Swap's vblank
 // wait, which blocks the thread on the console), letting others run.
 void sleep_until(Clock::time_point t);
+// The frame pacing's waits (d3d.cpp, from GBTGhoulies), on the host's clock:
+// with virtual time each returns at once (the frame's wait is then a plain
+// sleep_until, which moves virtual time on).
+// yield_until: sleep_until, but over as soon as no other guest thread is
+// ready to run (and no DPC waits): giving way to the others without idling
+// the processor once they're done (a late frame).
+void yield_until(Clock::time_point t);
+// pace_until: sleep_until for a frame's wait: at `t` the thread takes the
+// processor from one of its own priority at once rather than at that one's
+// next wait or quantum's end (up to 20 ms), which left frames late with the
+// game's work long done.
+void pace_until(Clock::time_point t);
+// precise_wait_until: waits on the host until `t`, holding the processor,
+// to within a few microseconds (a high-resolution timer, then a short spin
+// at a raised priority): the last stretch of a frame's wait, after
+// pace_until has let the others run. In precise_wait.cpp.
+void precise_wait_until(Clock::time_point t);
+// Windows: the process at above-normal priority (QILIN_PRIORITY=normal
+// leaves it), so a busy machine's other programs (a build, say) don't take
+// the processor from the game's threads for seconds: in GBTGhoulies' self
+// test a ready thread at the same priority as theirs waited up to 2.8 s for
+// its turn. Nothing elsewhere. In precise_wait.cpp.
+void run_above_background();
 
 // Sets a KEVENT in guest memory from runtime code (a DirectSound packet's
 // completion event, a critical section's hand-over, an I/O's completion),

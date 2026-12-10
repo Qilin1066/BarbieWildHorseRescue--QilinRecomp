@@ -1190,6 +1190,12 @@ inline double fcos(double a) {
     if (!finite64(a)) return x87_nan1(a);
     return a == 0 ? 1.0 : xm::cos(a);
 }
+// fsincos in range: fsin(a), and fcos(a) in c, sharing the reduction.
+inline double fsincos(double a, double& c) {
+    if (!finite64(a)) return c = x87_nan1(a), c;
+    if (a == 0) return c = 1.0, a;
+    return xm::sincos(a, c);
+}
 inline double ftan(double a) {
     if (!finite64(a)) return x87_nan1(a);
     return a == 0 ? a : xm::tan(a);
@@ -1384,6 +1390,46 @@ inline double fprem(double a, double b, uint32_t& sw) {
 inline uint32_t minss(uint32_t a, uint32_t b) { return f32(a) < f32(b) ? a : b; }
 inline uint32_t maxss(uint32_t a, uint32_t b) { return f32(a) > f32(b) ? a : b; }
 
+// ---- packed SSE (addps, subps, mulps, divps, minps, maxps): each lane as
+// the scalar operation above. On x86-64 hosts the host's own instruction
+// does the four lanes at once, its result taken unless a lane of it is a
+// NaN (for min and max: unless an operand's is), where the scalar
+// operations pick the NaN as the x86 does whatever order the compiler gave
+// the operands. Other results are IEEE's exact ones, the same either way.
+// (Lane by lane, each a branch on its NaN test, the game's matrix code ran
+// four times the instructions.) From GBTGhoulies.
+#if defined(QILIN_MMX_SSE2)
+QILIN_HOT __m128 xmm_ps(const Xmm& x) { return _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x.u))); }
+QILIN_HOT Xmm ps_xmm(__m128 v) {
+    Xmm x;
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(x.u), _mm_castps_si128(v));
+    return x;
+}
+#define QILIN_PACKED(name, scalar, host, check_operands)                                                   \
+    inline Xmm name(const Xmm& a, const Xmm& b) {                                                         \
+        const __m128 va = xmm_ps(a), vb = xmm_ps(b);                                                      \
+        if (check_operands) {                                                                             \
+            if (!_mm_movemask_ps(_mm_cmpunord_ps(va, vb))) [[likely]] return ps_xmm(host(va, vb));        \
+        } else {                                                                                          \
+            const __m128 r = host(va, vb);                                                                \
+            if (!_mm_movemask_ps(_mm_cmpunord_ps(r, r))) [[likely]] return ps_xmm(r);                     \
+        }                                                                                                 \
+        return Xmm{{scalar(a.u[0], b.u[0]), scalar(a.u[1], b.u[1]), scalar(a.u[2], b.u[2]), scalar(a.u[3], b.u[3])}}; \
+    }
+#else
+#define QILIN_PACKED(name, scalar, host, check_operands)                                                   \
+    inline Xmm name(const Xmm& a, const Xmm& b) {                                                         \
+        return Xmm{{scalar(a.u[0], b.u[0]), scalar(a.u[1], b.u[1]), scalar(a.u[2], b.u[2]), scalar(a.u[3], b.u[3])}}; \
+    }
+#endif
+QILIN_PACKED(addps, addss, _mm_add_ps, false)
+QILIN_PACKED(subps, subss, _mm_sub_ps, false)
+QILIN_PACKED(mulps, mulss, _mm_mul_ps, false)
+QILIN_PACKED(divps, divss, _mm_div_ps, false)
+QILIN_PACKED(minps, minss, _mm_min_ps, true)
+QILIN_PACKED(maxps, maxss, _mm_max_ps, true)
+#undef QILIN_PACKED
+
 }  // namespace qilin::rt
 
 // The generated function table (table.cpp), sorted by address.
@@ -1397,4 +1443,17 @@ extern const size_t kFunctionCount;
 // The lifted function at addr, or nullptr: the hash table beside kFunctions
 // (table.cpp; also declared in the generated functions.hpp).
 const Entry* lookup(uint32_t addr);
+// An indirect call or jump's own cache (a static at each site in the lifted
+// code): the table entry of the last target it went to. Most sites call one
+// target, or one at a time, so the call is a load, a compare and the call;
+// otherwise dispatch_miss (table.cpp) looks the target up, as dispatch does,
+// and remembers it. An entry is in a constant table and the pointer is one
+// word, so a site run by two threads at once reads one entry or the other.
+using DispatchCache = std::atomic<const Entry*>;
+void dispatch_miss(qilin::rt::Context& c, uint32_t target, DispatchCache& cache);
+QILIN_HOT void dispatch(qilin::rt::Context& c, uint32_t target, DispatchCache& cache) {
+    const Entry* e = cache.load(std::memory_order_relaxed);
+    if (e && e->addr == target) [[likely]] e->fn(c);
+    else dispatch_miss(c, target, cache);
+}
 }  // namespace qilin::gen

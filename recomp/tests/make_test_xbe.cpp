@@ -5,7 +5,10 @@
 //   qilin_make_test_xbe hello|x87|missing|files <out.xbe>
 //
 // hello:   calls the kernel (RtlInitAnsiString) through its thunk table,
-//          loops, writes its data section, and returns 42 from its entry point.
+//          loops, writes its data section, sets and tests a bit in a bit string
+//          on the stack (bts, bt), calls a function through a register and
+//          tail-calls another the same way (the indirect-call dispatch), and
+//          returns 42 from its entry point.
 // x87:     keeps a value on the x87 stack over a call to a function that
 //          returns one in ST0, and joins a call on one path with a push on
 //          another (the stack in locals across calls), returning 87.
@@ -103,7 +106,25 @@ int main(int argc, char** argv) {
         b({0xA3}), d32(kData + 0x800);             // mov [bss], eax
         b({0x03, 0x05}), d32(kData + 0x800);       // add eax, [bss]                  = 66
         b({0x83, 0xE8, 0x18});                     // sub eax, 24                     = 42
-        b({0xC3});                                 // ret
+        // A bit string on the stack, as the C runtime's strpbrk builds one:
+        // bit 37 is bit 5 of the second dword.
+        b({0x6A, 0x00, 0x6A, 0x00});               // push 0; push 0
+        b({0xB9}), d32(37);                        // mov ecx, 37
+        b({0x0F, 0xAB, 0x0C, 0x24});               // bts [esp], ecx
+        b({0x0F, 0xA3, 0x0C, 0x24});               // bt [esp], ecx                   CF = 1
+        b({0x83, 0xD0, 0x00});                     // adc eax, 0                      = 43
+        b({0x5A, 0x5A});                           // pop edx; pop edx                edx = 0x20
+        b({0xC1, 0xEA, 0x05});                     // shr edx, 5                      = 1
+        b({0x29, 0xD0});                           // sub eax, edx                    = 42
+        // Indirect calls, through the generated dispatch: two helpers at
+        // fixed places after the code, found by their immediates.
+        b({0xBA}), d32(kText + kHelpers);          // mov edx, add5
+        b({0xFF, 0xD2});                           // call edx                        = 47
+        b({0xBA}), d32(kText + kHelpers + 0x10);   // mov edx, sub5
+        b({0xFF, 0xE2});                           // jmp edx: a tail call, returning 42
+        helpers = {0x83, 0xC0, 0x05, 0xC3,         // add5: add eax, 5; ret
+                   0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+                   0x83, 0xE8, 0x05, 0xC3};        // sub5: sub eax, 5; ret
     } else if (what == "x87") {
         headers({});
         put32(0x1100 + 0x50, 0x40100000);          // .rdata: 2.25f

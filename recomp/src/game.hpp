@@ -201,6 +201,14 @@ inline CfgConfig cfg_config(const Xbe& xbe, bool supported) {
     c.lib_data_section = kLibDataSection;
     c.lib_dataptr_lo = kLibDataPointers.lo;
     c.lib_dataptr_hi = kLibDataPointers.hi;
+    // What the runtime calls and the replaced libraries' functions lifted one
+    // by one are functions however the code reaches them (some only through
+    // a table in their library's code section). `qilin lift` stops if one
+    // isn't a function's entry.
+    c.entries = kStartupRoots;
+    c.entries.insert(c.entries.end(), kLiftedLibraryFunctions.begin(), kLiftedLibraryFunctions.end());
+    // Pointer tables into the unaligned library code (the C runtime's fmod).
+    for (const Range& r : kLibraries) c.library_tables.emplace_back(r.lo, r.hi);
     return c;
 }
 

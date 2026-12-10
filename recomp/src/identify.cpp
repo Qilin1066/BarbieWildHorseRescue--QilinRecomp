@@ -205,6 +205,7 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
         }
         xbe_path = input;
         folder = input.parent_path();
+        if (folder.empty()) folder = ".";  // a bare relative "default.xbe"
     }
 
     std::vector<uint8_t> bytes;
