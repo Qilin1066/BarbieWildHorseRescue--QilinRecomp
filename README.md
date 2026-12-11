@@ -15,7 +15,7 @@ The settings are in the game's own menu (F1 or Esc; on a controller, Back and St
 - **Widescreen and ultrawide** — 4:3, 16:10, 16:9, 21:9 and 32:9, or the screen's own shape; the cameras see more at the sides rather than stretching.
 - **HUD placement** — on screens wider than 4:3 the HUD and menus sit at the screen's edges, in the middle 4:3 or stretched as the game draws them; or moved in from the screen's edges, each corner of it together, by insets you choose (Custom, 0–25%).
 - **Higher render resolution** — 1× to 4× the original 480 lines, or matched to the window's size.
-- **SMAA and AMD FSR 1** — SMAA anti-aliasing, and FSR 1 upscaling with adjustable sharpness.
+- **SMAA, AMD FSR 1 and FSR 3** — SMAA anti-aliasing, FSR 1 upscaling with adjustable sharpness, and FSR 3's temporal anti-aliasing and upscaling of the 3D scene (the HUD drawn whole after it), with frame generation.
 - **Anisotropic filtering** — up to whatever the graphics card offers, for sharper textures at an angle.
 - **CRT look** — optional scanlines and phosphor stripes, besides sharp whole-multiple scaling, fit or fill.
 - **Texture packs** — replacement textures loaded from the data folder, and the game's own textures saved out to make them.
@@ -172,7 +172,7 @@ On Windows, with Visual Studio 2022 17.10 or later ("Desktop development with C+
 | `tools/difftest/` | The differential test |
 | `tools/gen/` | Generators for committed tables and shaders |
 | `tools/analyse-game.ps1` | What `Analyse game.bat` runs |
-| `third_party/` | Vendored dependencies: Zydis and Zycore, Dear ImGui, FSR 1, SMAA and volk (MIT), the Vulkan headers (Apache-2.0 or MIT), nxdk's kernel export list (CC0), XbSymbolDatabase's licence (MIT; the XDK function names). See `third_party/README.md` |
+| `third_party/` | Vendored dependencies: Zydis and Zycore, Dear ImGui, FSR 1, the FidelityFX SDK's licence (FSR 3), SMAA and volk (MIT), the Vulkan headers (Apache-2.0 or MIT), nxdk's kernel export list (CC0), XbSymbolDatabase's licence (MIT; the XDK function names). See `third_party/README.md` |
 | `docs/` | The roadmap and design targets, the recompiler core, the runtime, graphics, the executable and code analysis, naming, prior art, validation records |
 
 ## Versions and changes
