@@ -81,6 +81,9 @@ int qilin_run_main(int argc, char** argv) {
 #else
 int main(int argc, char** argv) {
 #endif
+#if !defined(QILIN_IOS)
+    host::report_crashes();  // (the iPad has its own: platform/ios.cpp)
+#endif
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count();
     argv = command_line.values();
@@ -401,7 +404,15 @@ int main(int argc, char** argv) {
                                  : std::filesystem::is_directory(qilin::native_path(path)) ? qilin::native_path(path)
                                                                                        : qilin::native_path(path).parent_path();
     if (disc.empty()) disc = ".";
-    const std::filesystem::path data = data_dir ? qilin::native_path(data_dir) : platform::default_data_folder();
+    std::filesystem::path data = data_dir ? qilin::native_path(data_dir) : platform::default_data_folder();
+    // A test run (selftest.txt, which the Direct3D side plays) gets a hard
+    // disk of its own, empty each time: the player's saves aren't touched,
+    // and the run starts the same way every time.
+    if (std::error_code ec; std::filesystem::exists(data / "selftest.txt", ec)) {
+        data /= "selftest-disk";
+        std::filesystem::remove_all(data, ec);
+        std::filesystem::create_directories(data, ec);
+    }
     // With a window, the disc's files are read through once in the background (kernel_io.cpp, warm_disc);
     // a headless run (a test, virtual time) reads only what the game does.
     host::register_kernel_io({disc, data, !headless});

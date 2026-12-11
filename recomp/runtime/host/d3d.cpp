@@ -29,12 +29,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <unordered_map>
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -1297,6 +1300,91 @@ void trace_line(const std::string& line) {
     if (trace_wanted(line)) std::fputs(line.c_str(), stderr), g_trace_matched = true;
 }
 
+bool g_capture_wanted = false;  // a test run asks for a capture
+
+// A test run (GBTGhoulies' 0.44, as The Simpsons: Road Rage has it): if the
+// data folder has selftest.txt when the game starts, its lines are played,
+// each "SECONDS what": `key NAME [held SECONDS]` holds a key (SDL's name, as
+// in the settings file; a quarter of a second unless said), `capture` is
+// F9, `quit` ends the run. Seconds count from the first frame, on the
+// runtime's clock (with --virtual-time the same steps every run), leaving
+// out the frames a capture spans (each takes far longer than the game's
+// step). The file is renamed selftest.ran first, so it runs once. It lets a
+// build be tried on a player's machine, on their GPU, without them playing
+// it: the log and the captures say what happened; and with QILIN_PROFILE it
+// is the benchmark the sister projects measure with.
+struct TestStep {
+    double at = 0;
+    enum What : uint8_t { Down, Up, Capture, Quit } what = Down;
+    std::string key;
+};
+void test_run(Device& d) {
+    static std::vector<TestStep> steps;
+    static size_t next = 0;
+    static const auto began = host::clock::now();
+    static const bool loaded = [&] {
+        if (d.config.settings_folder.empty()) return false;  // no data folder (a test program): not the working directory's
+        const std::filesystem::path file = qilin::native_path(d.config.settings_folder) / "selftest.txt";
+        std::ifstream in(file);
+        if (!in) return false;
+        for (std::string line; std::getline(in, line);) {
+            std::istringstream words(line);
+            TestStep s;
+            std::string what;
+            if (!(words >> s.at >> what)) continue;
+            if (what == "key") {
+                double held = 0.25;
+                std::string name, more;
+                if (!(words >> name)) continue;
+                // A name of two words ("Keypad 4", "Left Shift"), then perhaps the time held.
+                while (words >> more) {
+                    if (more == "held") words >> held;
+                    else name += " " + more;
+                }
+                steps.push_back({s.at, TestStep::Down, name});
+                steps.push_back({s.at + held, TestStep::Up, name});
+            } else if (what == "capture") {
+                steps.push_back({s.at, TestStep::Capture, {}});
+            } else if (what == "quit") {
+                steps.push_back({s.at, TestStep::Quit, {}});
+            }
+        }
+        in.close();
+        std::ranges::stable_sort(steps, {}, &TestStep::at);
+        std::error_code ec;
+        std::filesystem::rename(file, std::filesystem::path(file).replace_extension(".ran"), ec);
+        std::printf("qilin_run: a test run from %s: %zu steps\n", qilin::utf8_path(file).c_str(), steps.size());
+        std::fflush(stdout);
+        return true;
+    }();
+    if (!loaded) return;
+    // The script's clock stands still through a capture: a captured frame
+    // takes from hundreds of milliseconds to seconds, and on the wall clock
+    // the steps after it would land while the game had barely moved.
+    static auto last = began;
+    static double now = 0;
+    const auto tick = host::clock::now();
+    if (!gfx::capture::active()) now += std::chrono::duration<double>(tick - last).count();
+    last = tick;
+    for (; next < steps.size() && steps[next].at <= now; ++next) {
+        const TestStep& s = steps[next];
+        switch (s.what) {
+            case TestStep::Down:
+            case TestStep::Up:
+                if (!platform::hold_key(s.key, s.what == TestStep::Down))
+                    std::printf("qilin_run: the test run names a key SDL doesn't know: %s\n", s.key.c_str());
+                break;
+            case TestStep::Capture: g_capture_wanted = true; break;
+            case TestStep::Quit:
+                std::fflush(stderr);
+                std::printf("qilin_run: the test run ended after %u frames\n", d.swaps);
+                std::fflush(stdout);
+                host::shutdown_player();
+                std::exit(0);
+        }
+    }
+}
+
 // F9 (the settings menu takes it): a capture of the next frames, begun at
 // the Swap after it and ended kFrames later (gfx/capture.hpp), the menu
 // showing where it went. As The Simpsons: Road Rage has it (from
@@ -1313,7 +1401,8 @@ void capture_step(Device& d) {
         const char* e = std::getenv("QILIN_CAPTURE");
         return e && *e ? uint32_t(std::strtoul(e, nullptr, 10)) : 0u;
     }();
-    const bool asked = (d.menu && d.menu->take_capture()) || (scripted && d.swaps == scripted);
+    const bool test_asked = std::exchange(g_capture_wanted, false) && !gfx::capture::active();
+    const bool asked = (d.menu && d.menu->take_capture()) || (scripted && d.swaps == scripted) || test_asked;
     if (gfx::capture::active() || !asked) return;
     const platform::Settings* s = d.config.settings;
     const std::string header =
@@ -1673,6 +1762,7 @@ void swap(rt::Context& c) {
         d.last_shown = {};
     }
     ++d.swaps;
+    test_run(d);
     capture_step(d);
     if (d.menu && d.menu->take_reload_textures()) d.packs.reload();
     d.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
@@ -1738,6 +1828,10 @@ void swap(rt::Context& c) {
     // (gfx::Renderer::Counts; docs/graphics.md, "The renderer").
     static const bool draw_stats = std::getenv("QILIN_DRAW_STATS") != nullptr;
     if (draw_stats && d.swaps % 300 == 0) {
+        static double cpu_from = 0;  // the game thread's CPU time per frame, its waits left out
+        const double cpu = host::thread_cpu_ms();
+        std::fprintf(stderr, "qilin: the game thread worked %.2f ms a frame over the last 300\n", (cpu - cpu_from) / 300);
+        cpu_from = cpu;
         const gfx::Renderer::Counts k = d.renderer->counts();
         const double per = k.draws ? 100.0 / double(k.draws) : 0.0;
         std::fprintf(stderr,

@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- A test run, as GBTGhoulies and The Simpsons: Road Rage have it: if the data folder has `selftest.txt` when the game starts, its lines are played, each `SECONDS what`: `key NAME [held SECONDS]` holds a key (SDL's name, as in the settings file), `capture` is F9, `quit` ends the run. Seconds count from the first frame on the runtime's clock (so with `--virtual-time` the steps land the same way every run), leaving out the frames a capture spans. The file is renamed `selftest.ran` first, so it runs once, and the run gets a hard disk of its own (`selftest-disk` in the data folder, emptied each time), so it starts the same way every time and leaves the player's saves alone. It lets a build be tried on a player's machine without them playing it, and with `QILIN_PROFILE=1` it is the benchmark the sister projects measure with.
+- Crash reports, from ApbArcade--QilinRecomp (Toy Commander's and Metropolis Street Racer's) and Ridge Racer 7: a crash in native code (not a fault in guest memory, which already stops the run naming the guest address) leaves a line on stderr, the launcher's `run.log`, before the system ends the program as it would have. On Windows it gives the exception's code, the module and the offset in it (`qilin_run.exe+0x…`, which the build's PDB turns into a function), the address an access violation read or wrote, and the thread; elsewhere the signal and the address. An exception nobody caught prints its message (a `std::terminate` handler). Every guest thread keeps 64 KB of its stack for that line, so a stack overflow is reported too: before, it ended the program with nothing said (`recomp/runtime/host/crash.cpp`).
+- `QILIN_DRAW_STATS=1` also prints the game thread's CPU time per frame (its work, not its waits) every 300 frames, as GBTGhoulies has it.
+
 ## [0.19.0] - 2026-12-10
 
 ### Added
