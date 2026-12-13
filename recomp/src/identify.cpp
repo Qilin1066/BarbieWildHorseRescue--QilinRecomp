@@ -6,12 +6,11 @@
 #include <array>
 #include <cctype>
 #include <format>
-#include <fstream>
-#include <iterator>
 #include <optional>
 #include <system_error>
 #include <vector>
 
+#include "game_file.hpp"
 #include "path.hpp"
 #include "xbe.hpp"
 #include "xiso.hpp"
@@ -95,9 +94,6 @@ std::optional<fs::directory_entry> find_entry(const fs::path& dir, std::string_v
     return std::nullopt;
 }
 
-// Whether `file` is an Xbox disc image (its file system reads).
-bool is_xiso(const fs::path& file) { return Xiso::open(utf8_path(file)).has_value(); }
-
 // Why a folder with no default.xbe can't be used, as helpfully as it can
 // say: a disc image in it (not yet extracted), or the extracted disc one
 // folder further down.
@@ -109,12 +105,12 @@ std::string no_xbe(const fs::path& folder) {
         std::error_code entry_ec;
         if (it->is_directory(entry_ec)) {
             if (!inner) {
-                const auto xbe = find_entry(it->path(), "default.xbe");
-                if (xbe && xbe->is_regular_file(entry_ec)) inner = name;
+                const auto xbe = find_extracted_xbe(it->path());
+                if (xbe && !xbe->empty()) inner = name;
             }
         } else if (!image && it->is_regular_file(entry_ec)) {
             const std::string ext = lower(utf8_path(it->path().extension()));
-            if ((ext == ".iso" || ext == ".xiso") && is_xiso(it->path())) image = name;
+            if ((ext == ".iso" || ext == ".xiso") && Xiso::has_volume_descriptor(it->path())) image = name;
         }
     }
     if (inner) return std::format("There's no default.xbe in this folder, but the folder {} inside it has one: choose that folder.", *inner);
@@ -190,15 +186,15 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
     fs::path folder, xbe_path;
     if (fs::is_directory(status)) {
         folder = input;
-        // Whatever its case, as `qilin lift` and the runtime find it.
-        const auto entry = find_entry(folder, "default.xbe");
-        if (!entry || !entry->is_regular_file(ec)) return answer(2, no_xbe(folder));
-        xbe_path = entry->path();
+        const auto executable = find_extracted_xbe(folder);
+        if (!executable) return answer(2, executable.error());
+        if (executable->empty()) return answer(2, no_xbe(folder));
+        xbe_path = *executable;
     } else {
         // A file: default.xbe itself (its folder is the disc's), else the
         // disc image, or something that isn't an Xbox disc at all.
         if (lower(utf8_path(input.filename())) != "default.xbe") {
-            if (is_xiso(input))
+            if (Xiso::has_volume_descriptor(input))
                 return answer(2, "This is the disc image, not a folder: extract it first (with extract-xiso or xdvdfs, for example), "
                                  "then choose the folder that holds default.xbe.");
             return answer(2, "This is a file, not a folder. Choose the folder you extracted your disc into, the one holding default.xbe.");
@@ -208,13 +204,8 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
         if (folder.empty()) folder = ".";  // a bare relative "default.xbe"
     }
 
-    std::vector<uint8_t> bytes;
-    {
-        std::ifstream f(xbe_path, std::ios::binary);
-        if (!f) return answer(2, "Can't read this folder's default.xbe: it may be in use, or not yours to read.");
-        bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-        if (f.bad()) return answer(2, "Can't read this folder's default.xbe to the end.");
-    }
+    const auto bytes = read_xbe_file(xbe_path);
+    if (!bytes) return answer(2, "Can't read this folder's default.xbe: " + bytes.error());
     std::string_view missing;
     for (const std::string_view needed : kDiscFolders) {
         const auto entry = find_entry(folder, needed);
@@ -223,7 +214,7 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
             break;
         }
     }
-    return identify_xbe(bytes, missing, build);
+    return identify_xbe(*bytes, missing, build);
 }
 
 std::string to_json(const Identity& i) {

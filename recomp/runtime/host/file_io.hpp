@@ -48,17 +48,21 @@ inline bool flush(std::ostream& stream) {
 // NtWriteFile's all-ones offset means append. Return the resolved offset
 // so the caller advances its file position from the actual end of file.
 inline bool write(std::iostream& stream, uint64_t& offset, const char* bytes, uint32_t length) {
+    if (length && !bytes) return false;
     stream.clear();
-    if (offset == kAppendOffset) {
+    uint64_t target = offset;
+    if (target == kAppendOffset) {
         stream.seekp(0, std::ios::end);
         const std::streamoff end = stream.tellp();
         if (end < 0 || !stream) return false;
-        offset = static_cast<uint64_t>(end);
+        target = static_cast<uint64_t>(end);
     }
-    if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) - length) return false;
-    stream.seekp(static_cast<std::streamoff>(offset));
-    stream.write(bytes, length);
-    return flush(stream);
+    if (target > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) - length) return false;
+    if (!stream.seekp(static_cast<std::streamoff>(target))) return false;
+    if (length) stream.write(bytes, length);
+    if (!flush(stream)) return false;
+    offset = target;
+    return true;
 }
 
 }  // namespace qilin::host::file_io

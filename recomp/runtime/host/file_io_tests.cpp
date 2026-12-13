@@ -56,5 +56,13 @@ int main() {
     broken.clear();
     offset = 0;
     check(!io::write(broken, offset, "save", 4), "write is unsuccessful if its flush fails");
+    offset = io::kAppendOffset;
+    check(!io::write(broken, offset, "save", 4) && offset == io::kAppendOffset,
+          "an unsuccessful append does not resolve the caller's requested offset");
+    offset = 0;
+    check(!io::write(file, offset, nullptr, 1) && file.str() == "oXdnew",
+          "a nonempty write requires a buffer");
+    check(io::write(file, offset, nullptr, 0) && file.str() == "oXdnew",
+          "an empty write never reads a buffer");
     return failures ? 1 : 0;
 }
