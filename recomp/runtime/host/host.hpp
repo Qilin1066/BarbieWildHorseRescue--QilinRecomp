@@ -207,7 +207,7 @@ void pump_audio(rt::Context& c);
 void idle(rt::Context& c);
 // The Xbox's time-stamp counter (rdtsc, 733 MHz), from the host's clock: what
 // XAPI's QueryPerformanceCounter reads.
-uint64_t tsc_now();
+uint64_t tsc_now(std::chrono::nanoseconds work = {});
 // The game's clocks stand still under the settings menu: the time-stamp
 // counter and KeTickCount (the game's frame timer and its waits' times)
 // leave out the time from game_clock_pause(true) to (false), so the game
@@ -240,6 +240,7 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port =
 // added, and the ports the script plugs in (bit n: port n).
 platform::PadState with_script(uint32_t port, platform::PadState s);
 uint32_t scripted_ports();
+uint64_t scripted_connection_id(uint32_t port);
 // Frames shown so far (Swap or an overlay update), for the script; the
 // Direct3D layer counts each with frame_shown().
 uint64_t frames_shown();

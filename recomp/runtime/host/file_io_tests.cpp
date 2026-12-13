@@ -40,8 +40,14 @@ int main() {
     offset = std::numeric_limits<uint64_t>::max() - 2;
     check(!io::write(file, offset, "bad", 3) && file.str() == "oXdnew", "invalid offset does not write");
     check(io::flush(file), "ordinary flush succeeds");
+    std::istringstream empty_file;
+    check(io::stream_size(empty_file) == 0, "empty streams report a successful zero length");
+    check(io::stream_size(file) == 6, "measures the open stream");
     file.seekg(0);
     char bytes[16]{};
+    file.read(bytes, sizeof bytes);
+    check(file.eof() && io::stream_size(file) == 6, "size query works after EOF");
+    file.seekg(0);
     file.read(bytes, sizeof bytes);
     check(file.eof() && io::flush(file), "read EOF does not turn into a flush failure");
     FlushFailure buffer;
@@ -50,5 +56,13 @@ int main() {
     broken.clear();
     offset = 0;
     check(!io::write(broken, offset, "save", 4), "write is unsuccessful if its flush fails");
+    offset = io::kAppendOffset;
+    check(!io::write(broken, offset, "save", 4) && offset == io::kAppendOffset,
+          "an unsuccessful append does not resolve the caller's requested offset");
+    offset = 0;
+    check(!io::write(file, offset, nullptr, 1) && file.str() == "oXdnew",
+          "a nonempty write requires a buffer");
+    check(io::write(file, offset, nullptr, 0) && file.str() == "oXdnew",
+          "an empty write never reads a buffer");
     return failures ? 1 : 0;
 }
