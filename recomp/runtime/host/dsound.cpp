@@ -384,9 +384,9 @@ void deliver(rt::Context& c) {
         }
     }
     // Outside the lock: the event can switch threads, the callback is guest code.
-    for (uint32_t e : events) sched::set_event(e);
+    for (uint32_t e : events) sched::set_event(e, 0);  // (no boost: as before; this build's increment unread)
     for (const Call& k : calls) {
-        if (k.event) sched::set_event(k.event);  // as KeSetEvent: what waits on it wakes
+        if (k.event) sched::set_event(k.event, 0);  // as KeSetEvent: what waits on it wakes
         if (k.callback) call_guest(c, k.callback, {k.context, k.packet_context, k.status});
     }
 }
@@ -1183,7 +1183,7 @@ void stream_flush(rt::Context& c) {
 }
 
 // HRESULT FlushEx(REFERENCE_TIME rtTimeStamp, DWORD dwFlags): as the
-// original (0x1CA73B), flags 2 and 4 let the envelope's release play out
+// original (0x1A51BA), flags 2 and 4 let the envelope's release play out
 // first, and 1 returns without waiting. With 2 the packets are flushed once
 // the release has played; with 4 the stream is held instead (its voice flag
 // 0x2000: GetStatus reports DSSTREAMSTATUS_ENVELOPE, and packets the game
@@ -1206,11 +1206,14 @@ void stream_flush_ex(rt::Context& c) {
                 if (flags & 4) b.hold_after_release = false, b.held = true;
                 else flush_stream(a, b);
             }
-        } else if (flags & 4) {
-            b.held = true;  // nothing playing to release: held now
-        } else {
+        } else if (!flags || b.voice.playing()) {
             flush_stream(a, b);
         }
+        // With flags, a stream whose voice isn't running (never started, or
+        // stopped) is left as it is, as this build's original (0x1A8C9E:
+        // nothing unless the voice's state is 3); without, the original
+        // flushes it whatever its state (0x1A5206). Flag 4 used to hold such
+        // a stream, which nothing then flushed (GBTGhoulies 0.42.0).
     }
     deliver(c);
     ret(c, kDsOk, 16);
