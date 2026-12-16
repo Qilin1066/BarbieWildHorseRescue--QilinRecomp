@@ -4,7 +4,18 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.19.6] - 2026-12-16
+
 - Choose which controller button, trigger or stick direction presses each control in the settings menu's Controls page, saved in the new [controller] section of wildhorserescue.ini; Back to the defaults resets keys and buttons
+- The build's version and platform are now the first line of every log and crash report
+- Take controller and keyboard input in the settings menu every time it is opened, not only the first time
+- Stop F3 from being bound to a game control: it always toggles the frame-time overlay, so each press also rewrote the settings file
+- Keep controller rumble running for as long as the game asks, instead of stopping after 250 ms
+- Read wildhorserescue.ini's sections, names and values whatever their case
+- List every graphics device in the log by number, and tell the player what to do when the graphics fail to start or the command line is wrong
+- Start Play sooner: the launcher remembers fingerprints of the game's files instead of reading them all again on every start
+- Keep Windows builds going when an antivirus or the search indexer briefly holds a file, and start correctly from frontends that pass `\\?\` paths or extra arguments of their own
+- Clear away folders left by an interrupted update at the next start, and replace the unpacked copy of a changed disc image instead of keeping both
 
 ## [0.19.5] - 2026-12-15
 
