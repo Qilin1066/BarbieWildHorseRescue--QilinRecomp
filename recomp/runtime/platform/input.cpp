@@ -411,7 +411,12 @@ void Input::rumble(uint32_t port, uint16_t left, uint16_t right) {
     }
 #endif
     if (!slot.pad) return;
-    if (SDL_RumbleGamepad(slot.pad, scale(left), scale(right), 250)) {
+    // XInputSetState's motors run until the game sets them again (as the
+    // XInput path above has them), so the rumble is held as long as SDL
+    // allows (its longest, about 65 s) rather than ending after a moment:
+    // a game that starts the motors and stops them later felt only a tap.
+    constexpr uint32_t kUntilChanged = 0xFFFF;
+    if (SDL_RumbleGamepad(slot.pad, scale(left), scale(right), kUntilChanged)) {
         slot.left = left;
         slot.right = right;
     } else {

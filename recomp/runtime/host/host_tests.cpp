@@ -1,8 +1,11 @@
 // Tests for the runtime's host side; no game files needed.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <cstdint>
 #include <cstring>
@@ -26,6 +29,7 @@
 #include "surface_memory.hpp"
 #include "strf.hpp"
 #include "time.hpp"
+#include "build_line.hpp"
 #include "host.hpp"
 #include "input.hpp"
 #include "hud_placement.hpp"
@@ -119,6 +123,17 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
 }  // namespace
 
 int main() {
+    // The build's line (build_line.hpp), the log's first: the game, the
+    // project's version, the system and processor; made by the first call.
+    {
+        host::announce_build("Test Game");
+        const std::string line = std::string("Test Game QilinRecomp ") + QILIN_VERSION + " (" + qilin::kBuildSystem + " " +
+                                 qilin::kBuildProcessor + ")";
+        CHECK(qilin::g_build_line == line && qilin::g_build_line_size == line.size());
+        CHECK(!line.contains("unknown"));
+        host::announce_build("Another Game");
+        CHECK(qilin::g_build_line == line);
+    }
     // Padded render surfaces track every pixel without consuming row padding.
     {
         const host::SurfaceMemory padded{17, 3, 128, true};
@@ -206,6 +221,51 @@ int main() {
         CHECK(!host::set_input_script("5:unknown", nullptr));
         CHECK(host::set_input_script("5:a+up/2", &why) && why.empty());
         CHECK(host::set_input_script("", &why));  // none: no scripted controller
+    }
+
+    // The picture's shape (aspect.cpp): the engine's projection at 0x28F5B0
+    // widened after each build by k = (4/3)/A about the viewport's centre
+    // (x column: k*x + (1-k)*tx*w, tx the viewport matrix's x offset at
+    // 0x28F830 + 48), the other columns untouched; 4:3 leaves it exactly as
+    // built, a change between frames rewrites the last build, and the shape
+    // asked for is clamped to 4:3-4:1 (none: 16:9).
+    {
+        constexpr uint32_t kProjection = 0x28F5B0, kViewportX = 0x28F830 + 48;
+        std::vector<uint8_t> memory(0x290000);
+        rt::Context pc{};
+        pc.mem = memory.data();
+        pc.mem_size = uint32_t(memory.size());
+        const rt::Mem pm{pc.mem, pc.mem_size};
+        const auto put = [&](uint32_t a, float v) { const uint32_t u = std::bit_cast<uint32_t>(v); std::memcpy(memory.data() + a, &u, 4); };
+        const auto get = [&](uint32_t a) { uint32_t u; std::memcpy(&u, memory.data() + a, 4); return std::bit_cast<float>(u); };
+        float built[16];
+        for (uint32_t i = 0; i < 16; ++i) put(kProjection + 4 * i, built[i] = 0.25f * float(i + 1));
+        put(kViewportX, 0.5f);
+        CHECK(host::game_aspect_ratio(0.0f) == 16.0f / 9.0f && host::game_aspect_ratio(1.0f) == 4.0f / 3.0f);
+        CHECK(host::game_aspect_ratio(10.0f) == host::kMaxGameAspect && host::game_aspect_ratio(64.0f / 27.0f) == 64.0f / 27.0f);
+        host::set_game_aspect(pm, 4.0f / 3.0f, false);
+        host::projection_built(pc);
+        for (uint32_t i = 0; i < 16; ++i) CHECK(get(kProjection + 4 * i) == built[i]);
+        const auto widened = [&](float aspect) {
+            const float k = (4.0f / 3.0f) / aspect;
+            bool ok = true;
+            for (uint32_t i = 0; i < 16; ++i) {
+                const float want = i % 4 ? built[i] : k * built[i] + (1.0f - k) * 0.5f * built[i + 3];
+                ok = ok && std::fabs(get(kProjection + 4 * i) - want) <= 1e-5f;
+            }
+            return ok;
+        };
+        host::set_game_aspect(pm, 16.0f / 9.0f, true);  // between frames: the last build, widened
+        CHECK(widened(16.0f / 9.0f));
+        for (uint32_t i = 0; i < 16; ++i) put(kProjection + 4 * i, built[i] = 0.5f * float(i) - 1.0f);  // the engine builds again
+        host::projection_built(pc);
+        CHECK(widened(16.0f / 9.0f));
+        host::set_game_aspect(pm, 0.0f, true);  // none asked: 16:9, so nothing changes
+        CHECK(widened(16.0f / 9.0f));
+        host::set_game_aspect(pm, 32.0f / 9.0f, true);
+        CHECK(widened(32.0f / 9.0f));
+        host::set_game_aspect(pm, 4.0f / 3.0f, true);  // back to 4:3: the build exactly
+        for (uint32_t i = 0; i < 16; ++i) CHECK(get(kProjection + 4 * i) == built[i]);
     }
     host::set_regions({{0x11000, 0x14A840, "game"}});
     CHECK(host::describe(0x12345) == "game code at 00012345");
@@ -602,6 +662,28 @@ int main() {
         CHECK(g.call("NtClose", {guarded}) == 0);
         CHECK(fs::file_size(root / "hdd" / "partition1" / "save.dat") == 2);
         fs::remove(root / "hdd" / "save-history");
+        // A copy the closer's thread couldn't publish (1.bin not a file): that
+        // change went ahead; the next save's copy is made before its change,
+        // which is refused while it can't be, and the thread takes over again
+        // once one is published.
+        fs::create_directories(history / "1.bin");
+        const auto change_save = [&](uint32_t expected) {
+            CHECK(g.call("NtOpenFile", {handle, 0xC0100000, save_name, iosb, 0, 0x60}) == 0);
+            const uint32_t changer = g.u32(handle);
+            CHECK(g.call("NtWriteFile", {changer, 0, 0, 0, iosb, text, 1, 0}) == expected);
+            CHECK(g.call("NtClose", {changer}) == 0);
+        };
+        change_save(0);
+        host::finish_file_work();
+        CHECK(fs::is_directory(history / "1.bin") && !fs::exists(history / "2.bin"));
+        change_save(0xC0000022);
+        fs::remove(history / "1.bin");
+        change_save(0);
+        CHECK(fs::file_size(history / "1.bin") == 2);  // made before the change, with no wait for the thread
+        change_save(0);
+        host::finish_file_work();
+        CHECK(fs::file_size(history / "2.bin") == 2 && fs::exists(history / "1.bin"));
+        fs::remove_all(root / "hdd" / "save-history");
 
         CHECK(g.call("NtOpenFile", {handle, 0xC0100000, save_name, iosb, 0, 0x60}) == 0);
         const uint32_t rw = g.u32(handle);
@@ -844,6 +926,25 @@ int main() {
         CHECK((g.call("RtlTimeFieldsToTime", {fields, back}) & 0xFF) == 0 && get64(back) == 0x1234);
         std::memcpy(g.ram.get() + fields, bad2, 16);
         CHECK((g.call("RtlTimeFieldsToTime", {fields, back}) & 0xFF) == 0);
+    }
+
+    // The whole user section of the settings (XC_MAX_OS) agrees with the
+    // single settings it holds: language, video, the parental controls, the
+    // misc flags and the DVD region.
+    {
+        host::register_kernel();
+        Guest g;
+        const uint32_t type = g.alloc(4), section = g.alloc(0x60), one = g.alloc(4), length = g.alloc(4);
+        std::memset(g.ram.get() + section, 0xCC, 0x60);
+        CHECK(g.call("ExQueryNonVolatileSetting", {0xFF, type, section, 0x60, length}) == 0);
+        CHECK(g.u32(type) == 3 && g.u32(length) == 0x60);
+        const std::pair<uint32_t, uint32_t> fields[] = {{0x007, 0x30}, {0x008, 0x34}, {0x00A, 0x3C}, {0x00B, 0x40},
+                                                        {0x00C, 0x44}, {0x011, 0x58}, {0x012, 0x5C}};
+        for (const auto& [index, offset] : fields) {
+            CHECK(g.call("ExQueryNonVolatileSetting", {index, type, one, 4, length}) == 0);
+            CHECK(g.u32(section + offset) == g.u32(one));
+        }
+        CHECK(g.u32(section + 0x5C) == 1);  // DVD region 1, as the single setting says
     }
 
     // Virtual time (last: it can't be switched off): still until the guest
@@ -1233,6 +1334,10 @@ int main() {
                 CHECK(g.call("RtlCompareString", {lhs, rhs, 0}) > 0);
                 CHECK(g.call("RtlCompareString", {lhs, rhs, 1}) == 0);
                 CHECK((g.call("RtlEqualString", {lhs, rhs, 1}) & 0xFF) == 1);
+                // Case folding is to upper case: "_" (0x5F) sorts after "A" (0x41), not before "a".
+                const uint32_t underscore = g.object_string("_"), letter = g.object_string("a");
+                CHECK(int32_t(g.call("RtlCompareString", {underscore, letter, 1})) > 0);
+                CHECK(int32_t(g.call("RtlCompareString", {underscore, letter, 0})) < 0);
 
                 const uint32_t work = g.alloc(16);
                 g.put32(destination, 0x00020000);
@@ -1286,7 +1391,7 @@ int main() {
             CHECK(g.call("RtlNtStatusToDosError", {0xC0000001}) == 31);
             CHECK(g.call("RtlNtStatusToDosError", {0xC000004B}) == 5);
             CHECK(g.call("RtlNtStatusToDosError", {0x102}) == 1460);
-            CHECK(g.call("RtlNtStatusToDosError", {0xDEADBEEF}) == 317);
+            CHECK(g.call("RtlNtStatusToDosError", {0xC0000056}) == 5);
             CHECK(g.call("RtlNtStatusToDosError", {0xD0000008}) == 6);
             CHECK(g.call("RtlNtStatusToDosError", {0x80070005}) == 5);
             CHECK(g.call("RtlNtStatusToDosError", {0xE0000001}) == 0xE0000001);

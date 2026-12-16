@@ -41,6 +41,7 @@
 #include "fsr3/fsr3_fg.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
+#include "build_line.hpp"
 #include "file_store.hpp"
 #include "path.hpp"
 #include "spirv.hpp"
@@ -87,6 +88,7 @@ constexpr uint64_t kAcquireWaitNs = 250'000'000;
 
 [[noreturn]] void fatal(const char* what, VkResult r) {
     std::fflush(stdout);
+    qilin::say_build_line(stderr);
     std::fprintf(stderr, "qilin: Vulkan: %s failed (VkResult %d)\n", what, int(r));
     std::fflush(stderr);
     // At once, without exit's destructors: they wait on the render thread
@@ -1042,16 +1044,31 @@ bool VulkanRenderer::pick_device(std::string* error) {
         return false;
     }
     std::string rejected;
+    // Every device by its index (what --gpu takes), its kind and Vulkan
+    // version, and why it can't be used: said once on stderr, so a log
+    // shows what there was to choose from.
+    std::string listing;
+    bool old_driver = false;
+    uint32_t chosen = 0;
     int best_score = -1;
     for (uint32_t i = 0; i < devices.size(); ++i) {
-        if (config_.gpu >= 0 && uint32_t(config_.gpu) != i) continue;
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(devices[i], &props);
+        const char* kind = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? "discrete"
+                           : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? "integrated"
+                           : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? "virtual"
+                           : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU            ? "software"
+                                                                                        : "other";
+        listing += (listing.empty() ? "" : "; ") + std::to_string(i) + " " + props.deviceName + " (" + kind + ", Vulkan " +
+                   std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." + std::to_string(VK_API_VERSION_MINOR(props.apiVersion)) +
+                   "." + std::to_string(VK_API_VERSION_PATCH(props.apiVersion)) + ")";
+        if (config_.gpu >= 0 && uint32_t(config_.gpu) != i) continue;
         std::string why;
         uint32_t family = UINT32_MAX;
         if (props.apiVersion < VK_API_VERSION_1_3) {
             why = "its driver has Vulkan " + std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." +
                   std::to_string(VK_API_VERSION_MINOR(props.apiVersion)) + ", not 1.3";
+            old_driver = true;
         } else {
             VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
             VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -1085,6 +1102,7 @@ bool VulkanRenderer::pick_device(std::string* error) {
         }
         if (!why.empty()) {
             rejected += std::string(rejected.empty() ? "" : "; ") + props.deviceName + ": " + why;
+            listing += " can't be used: " + why;
             continue;
         }
         int score = 1;
@@ -1093,6 +1111,7 @@ bool VulkanRenderer::pick_device(std::string* error) {
         else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) score = 2;
         if (score > best_score) {
             best_score = score;
+            chosen = i;
             gpu_ = devices[i];
             queue_family_ = family;
             device_name_ = props.deviceName;
@@ -1100,10 +1119,15 @@ bool VulkanRenderer::pick_device(std::string* error) {
     }
     if (gpu_ == VK_NULL_HANDLE) {
         *error = config_.gpu >= 0 && uint32_t(config_.gpu) >= devices.size()
-                     ? "there is no Vulkan device number " + std::to_string(config_.gpu)
-                     : "no graphics device can run the renderer (" + rejected + ")";
+                     ? "there is no Vulkan device number " + std::to_string(config_.gpu) + " (there are: " + listing + ")"
+                     : "no graphics device can run the renderer (" + rejected + ")" +
+                           (old_driver ? ": update the graphics driver to one with Vulkan 1.3" : "");
         return false;
     }
+    static std::atomic<bool> listed{false};
+    if (!listed.exchange(true))
+        std::fprintf(stderr, "qilin: Vulkan devices: %s; drawing with %u%s\n", listing.c_str(), chosen,
+                     devices.size() > 1 && config_.gpu < 0 ? " (--gpu N picks another)" : "");
     vkGetPhysicalDeviceMemoryProperties(gpu_, &memory_);
     uint32_t e = 0;
     vkEnumerateDeviceExtensionProperties(gpu_, nullptr, &e, nullptr);

@@ -159,6 +159,20 @@ int main() {
         CHECK(parse_settings("[display]\nfsr3_frame_generation = on\n", warnings).fsr3_fg);
         CHECK(parse_settings("[display]\nfsr3_mode = performance\n", warnings).fsr3 == Settings::Fsr3::Off);
         CHECK(warnings.empty());
+        // Sections, names and words in any case, as a hand edit may write
+        // them; the sound device's name and the keys keep theirs.
+        {
+            const Settings c = parse_settings("[Display]\nVSync = Off\nFrame_Rate = Unlimited\nAntialiasing = FSR3\nFSR3_Mode = Quality\n"
+                                              "Aspect = Auto\nResolution = AUTO\n[SOUND]\nMute_Unfocused = TRUE\nDevice = USB Headset\n"
+                                              "[Controls]\nRumble = No\nA = Space, K\n",
+                                              warnings);
+            CHECK(warnings.empty());
+            CHECK(!c.vsync && c.frame_rate == Settings::FrameRate::Unlimited && c.fsr3 == Settings::Fsr3::Quality);
+            CHECK(!c.aspect_w && !c.aspect_h && c.resolution == 0 && c.mute_unfocused && !c.rumble);
+            CHECK(c.sound_device == "USB Headset" && c.keys[kCtlA] == std::vector<std::string>({"Space", "K"}));
+            CHECK(parse_settings("[display]\nvsync = maybe\n", warnings).vsync == default_settings().vsync && warnings.size() == 1);
+            warnings.clear();
+        }
         CHECK(b.frame_rate == Settings::FrameRate::Unlimited && !b.low_latency && b.performance_overlay && b.anisotropy == 16);
         CHECK(!b.texture_packs && b.dump_textures);
         CHECK(b.aspect_w == 21 && b.aspect_h == 9 && b.resolution == 3 && b.hud == Settings::Hud::Middle);
@@ -201,7 +215,14 @@ int main() {
         CHECK(y == 3 && x >= 3);
     }
     // The keys the program keeps for itself can't be given to the game.
-    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
+    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F3") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
+    {
+        // F3 toggles the frame-time overlay (and saves the settings) at each
+        // press, so a control bound to it in the file is dropped, not kept.
+        std::vector<std::string> warnings;
+        const Settings parsed = parse_settings("[controls]\na = F3, Space\n", warnings);
+        CHECK(warnings.empty() && parsed.keys[kCtlA] == std::vector<std::string>{"Space"});
+    }
 
     // A data folder outside the code page (on Windows, a Japanese or accented
     // user name in LOCALAPPDATA): the folder is the one named, the settings

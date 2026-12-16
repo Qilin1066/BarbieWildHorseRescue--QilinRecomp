@@ -85,6 +85,7 @@ int qilin_run_main(int argc, char** argv) {
 #else
 int main(int argc, char** argv) {
 #endif
+    host::announce_build(std::string(game::kTitle).c_str());  // the log's first line (iPadOS: made already)
 #if !defined(QILIN_IOS)
     host::report_crashes();  // (the iPad has its own: platform/ios.cpp)
 #endif
@@ -205,8 +206,9 @@ int main(int argc, char** argv) {
         } else if (!path) {
             path = argv[k];
         } else {
-            path = nullptr;
-            break;
+            std::fprintf(stderr, "qilin_run: two game paths, %s and %s: give one (an extracted disc's folder, or its default.xbe)\n", path,
+                         argv[k]);
+            return 2;
         }
     }
     if (!path) {
@@ -247,9 +249,23 @@ int main(int argc, char** argv) {
     }
     const bool supported = !game::kSha256.empty() && sha256_hex(*file) == game::kSha256;
     if (!game::kSha256.empty() && !supported && !any_build) {
-        std::fprintf(stderr, "qilin_run: this is not the supported build of %s (USA): its SHA-256 is %s, not %s\n",
+        std::fprintf(stderr,
+                     "qilin_run: this is not the supported build of %s (USA): its SHA-256 is %s, not %s "
+                     "(--any-build runs it anyway, for testing: without this game's replacements, window or sound)\n",
                      std::string(game::kTitle).c_str(), sha256_hex(*file).c_str(), game::kSha256.c_str());
         return 4;
+    }
+    std::filesystem::path disc = game_dir ? qilin::native_path(game_dir)
+                                 : std::filesystem::is_directory(qilin::native_path(path)) ? qilin::native_path(path)
+                                                                                       : qilin::native_path(path).parent_path();
+    if (disc.empty()) disc = ".";
+    // A --game-dir that isn't a folder would only show when the game first
+    // opens a file from it, as that file missing: said here instead, before
+    // the window and the sound device are opened.
+    if (std::error_code ec; !std::filesystem::is_directory(disc, ec)) {
+        std::fprintf(stderr, "qilin_run: the disc folder %s isn't a folder%s%s\n", qilin::utf8_path(disc).c_str(), ec ? ": " : "",
+                     ec ? ec.message().c_str() : "");
+        return 2;
     }
     if (!d3d.dump_dir.empty()) {
         std::error_code error;
@@ -404,10 +420,6 @@ int main(int argc, char** argv) {
         host::set_audio_surround(sound && sound->channels() == 6);
         host::register_dsound(dump_audio, sound.get());
     }
-    std::filesystem::path disc = game_dir ? qilin::native_path(game_dir)
-                                 : std::filesystem::is_directory(qilin::native_path(path)) ? qilin::native_path(path)
-                                                                                       : qilin::native_path(path).parent_path();
-    if (disc.empty()) disc = ".";
     std::filesystem::path data = data_dir ? qilin::native_path(data_dir) : platform::default_data_folder();
     // A test run (selftest.txt, which the Direct3D side plays) gets a hard
     // disk of its own, empty each time: the player's saves aren't touched,
@@ -573,6 +585,7 @@ char* g_args[3];
 }  // namespace
 
 int main(int argc, char** argv) {
+    host::announce_build(std::string(game::kTitle).c_str());  // log.txt's first line once start has made it the output
     platform::ios::start();
     std::printf("qilin_run: %s for iPadOS; data folder %s\n", std::string(game::kTitle).c_str(),
                 qilin::utf8_path(platform::default_data_folder()).c_str());

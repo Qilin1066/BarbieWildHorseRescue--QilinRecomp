@@ -423,12 +423,14 @@ add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/k
                               recomp/runtime/host/d3d.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp
                               recomp/runtime/host/game_hooks.cpp recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp)
 target_include_directories(qilin_host PUBLIC recomp/runtime/host PRIVATE recomp/src)
+target_compile_definitions(qilin_host PRIVATE QILIN_VERSION="${PROJECT_VERSION}")  # the build's line (host/crash.cpp)
 target_link_libraries(qilin_host PUBLIC qilin_runtime qilin_gfx qilin_audio qilin_platform qilin_ui PRIVATE qilin_warnings)
 if(WIN32)
     target_link_libraries(qilin_host PRIVATE dbghelp)  # QILIN_PROFILE's names (host/profiler.cpp)
 endif()
 add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)
+target_compile_definitions(qilin_host_tests PRIVATE QILIN_VERSION="${PROJECT_VERSION}")  # the build's line
 add_test(NAME qilin_host_tests COMMAND qilin_host_tests)
 
 # Direct3D's device made twice and shut down (a real renderer, synthetic
@@ -651,3 +653,11 @@ qilin_add_program(files "the entry point returned 1818")
 # A kernel function the runtime doesn't provide stops it, named, with its caller.
 qilin_add_program(missing "no replacement for kernel DbgPrint \\(ordinal 8\\), called from 0001100B")
 
+# qilin_run's command line: two game paths, or a disc folder that isn't
+# one, are refused at once and said plainly.
+add_test(NAME qilin_run_two_paths COMMAND qilin_program_hello --any-build ${CMAKE_BINARY_DIR}/programs/hello/disc ${CMAKE_BINARY_DIR}/programs/x87/disc)
+add_test(NAME qilin_run_missing_game_dir COMMAND qilin_program_hello --any-build --game-dir ${CMAKE_BINARY_DIR}/programs/hello/no-such-folder
+         --data-dir ${CMAKE_BINARY_DIR}/programs/hello/data ${CMAKE_BINARY_DIR}/programs/hello/disc)
+set_tests_properties(qilin_run_two_paths PROPERTIES PASS_REGULAR_EXPRESSION "two game paths" TIMEOUT 60)
+set_tests_properties(qilin_run_missing_game_dir PROPERTIES PASS_REGULAR_EXPRESSION "isn't a folder" TIMEOUT 60
+                     ENVIRONMENT "QILIN_EXIT_AFTER_ENTRY=1")
