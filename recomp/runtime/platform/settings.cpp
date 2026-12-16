@@ -166,6 +166,14 @@ void default_keys(Settings& s) {
     for (uint32_t c = 0; c < kControlCount; ++c) s.keys[c] = info(Control(c)).keys;
 }
 
+void bind_pad(Settings& s, Control c, Control from) {
+    if (c >= kControlCount || from >= kControlCount) return;
+    const Control before = s.pad[c];
+    for (uint32_t other = 0; other < kControlCount; ++other)
+        if (other != c && s.pad[other] == from) s.pad[other] = before;
+    s.pad[c] = from;
+}
+
 float aspect_ratio(const Settings& s, float screen) {
     return s.aspect_w && s.aspect_h ? float(s.aspect_w) / float(s.aspect_h) : screen;
 }
@@ -327,6 +335,11 @@ std::string settings_text(const Settings& s) {
         for (size_t k = 0; k < s.keys[c].size(); ++k) o << (k ? ", " : "") << write_string(s.keys[c][k]);
         o << "\n";
     }
+    o << "\n[controller]\n"
+         "# Which of the controller's buttons, triggers or stick directions (by the\n"
+         "# names above, in the Xbox controller's layout) presses each control: each\n"
+         "# its own by default. The settings menu exchanges two when one is moved.\n";
+    for (uint32_t c = 0; c < kControlCount; ++c) o << control_name(Control(c)) << " = " << control_name(s.pad[c]) << "\n";
     o << "\n[sound]\n"
          "# 0-100.\n"
          "volume = " << s.volume << "\n"
@@ -452,6 +465,12 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                     if (ok) s.keys[c] = std::move(keys);
                 }
             }
+        } else if (section == "controller") {
+            uint32_t c = 0, from = 0;
+            while (c < kControlCount && key != control_name(Control(c))) ++c;
+            while (from < kControlCount && lv != control_name(Control(from))) ++from;
+            ok = c < kControlCount && from < kControlCount;
+            if (ok) s.pad[c] = Control(from);
         } else if (section == "sound") {
             if (key == "volume") ok = read_uint(v, 0, 100, &s.volume);
             else if (key == "mute_unfocused") ok = read_bool(lv, &s.mute_unfocused);

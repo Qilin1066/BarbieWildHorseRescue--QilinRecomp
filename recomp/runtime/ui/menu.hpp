@@ -90,6 +90,9 @@ private:
     std::vector<std::string> frame_details_;
     int capture_ = -1;            // the control waiting for a key, or -1
     uint64_t capture_until_ = 0;  // when waiting gives up
+    bool capture_pad_ = false;    // capture_ waits for a controller's button rather than a key
+    bool pad_armed_ = false;      // ... and what was held when it began has been let go
+    bool pad_quiet_ = false;      // the menu ignores the controller until the button just taken is let go
     std::string note_;
     bool capture_frames_ = false;
     bool reload_textures_ = false;

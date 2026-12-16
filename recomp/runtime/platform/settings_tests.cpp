@@ -301,6 +301,27 @@ int main() {
         const Settings bad = parse_settings("[controls]\nrumble_strength = 101\nstick_deadzone = 51\n[sound]\nmute_unfocused = maybe\n", notes);
         CHECK(notes.size() == 3 && !bad.mute_unfocused && bad.rumble_strength == 100 && bad.stick_deadzone == 0);
     }
+    // The controller's buttons: each its own by default and in a file without
+    // [controller]; one moved exchanges places with the control that had it;
+    // kept by the file, and a line naming no control named and left as it was.
+    {
+        const Settings d = default_settings();
+        CHECK(d.pad == default_pad_map() && d.pad[kCtlRightStickLeft] == kCtlRightStickLeft);
+        std::vector<std::string> notes;
+        CHECK(parse_settings("[controls]\na = Space\n", notes).pad == default_pad_map() && notes.empty());
+        CHECK(has(settings_text(d), "[controller]") && has(settings_text(d), "\nleft_trigger = left_trigger\n"));
+        Settings t = d;
+        bind_pad(t, kCtlA, kCtlB);
+        CHECK(t.pad[kCtlA] == kCtlB && t.pad[kCtlB] == kCtlA);
+        bind_pad(t, kCtlStart, kCtlRightTrigger);
+        CHECK(t.pad[kCtlStart] == kCtlRightTrigger && t.pad[kCtlRightTrigger] == kCtlStart);
+        bind_pad(t, kCtlX, kCtlX);
+        CHECK(t.pad[kCtlX] == kCtlX);
+        const Settings back = parse_settings(settings_text(t), notes);
+        CHECK(notes.empty() && back.pad == t.pad);
+        const Settings bad = parse_settings("[Controller]\nA = B\nb = nothing\nnothing = a\n", notes);
+        CHECK(notes.size() == 2 && bad.pad[kCtlA] == kCtlB && bad.pad[kCtlB] == kCtlB);
+    }
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

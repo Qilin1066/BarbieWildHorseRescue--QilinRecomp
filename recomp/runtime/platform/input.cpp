@@ -100,13 +100,6 @@ XInputApi& xinput() {
 }
 #endif
 
-// SDL's trigger axes run 0 to 32767; the Xbox's analog buttons 0 to 255.
-uint8_t trigger(int16_t v) { return uint8_t(std::clamp(int(v), 0, 32767) * 255 / 32767); }
-
-// SDL's stick y runs positive down, the Xbox's positive up: negated, with
-// -32768 (full down in SDL's terms) becoming 32767.
-int16_t flip(int16_t v) { return int16_t(v == -32768 ? 32767 : -v); }
-
 // Two inputs on one stick axis (controller and keyboard): the larger push wins.
 int16_t stronger(int16_t a, int16_t b) { return std::abs(int(a)) >= std::abs(int(b)) ? a : b; }
 
@@ -280,35 +273,29 @@ uint64_t Input::connection_id(uint32_t port) const {
 PadState Input::state(uint32_t port) const {
     PadState s;
     if (port >= kPorts) return s;
+    // How far each of the controller's own controls is pressed (map_pad),
+    // then each control from the one the settings give it.
+    std::array<int32_t, kControlCount> raw{};
     if (SDL_Gamepad* g = ports_[port].pad; g && SDL_GamepadConnected(g)) {
         s.connected = true;
-        auto button = [&](SDL_GamepadButton b) { return SDL_GetGamepadButton(g, b); };
-        auto axis = [&](SDL_GamepadAxis a) { return SDL_GetGamepadAxis(g, a); };
-        if (button(SDL_GAMEPAD_BUTTON_DPAD_UP)) s.buttons |= kPadUp;
-        if (button(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) s.buttons |= kPadDown;
-        if (button(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) s.buttons |= kPadLeft;
-        if (button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) s.buttons |= kPadRight;
-        if (button(SDL_GAMEPAD_BUTTON_START)) s.buttons |= kPadStart;
-        if (button(SDL_GAMEPAD_BUTTON_BACK)) s.buttons |= kPadBack;
-        if (button(SDL_GAMEPAD_BUTTON_LEFT_STICK)) s.buttons |= kPadLeftThumb;
-        if (button(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) s.buttons |= kPadRightThumb;
         // Face buttons by position (SDL's south, east, west, north), so the
         // layout is the Xbox's on every controller; on Xbox pads they're A B X Y.
         // The original controller's face buttons are pressure-sensitive; SDL's
         // aren't, so a press is fully pressed.
-        auto digital = [&](PadAnalog a, SDL_GamepadButton b) { s.analog[a] = button(b) ? 255 : 0; };
-        digital(kPadA, SDL_GAMEPAD_BUTTON_SOUTH);
-        digital(kPadB, SDL_GAMEPAD_BUTTON_EAST);
-        digital(kPadX, SDL_GAMEPAD_BUTTON_WEST);
-        digital(kPadY, SDL_GAMEPAD_BUTTON_NORTH);
-        digital(kPadWhite, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
-        digital(kPadBlack, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
-        s.analog[kPadLeftTrigger] = trigger(axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
-        s.analog[kPadRightTrigger] = trigger(axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
-        s.thumbs[0] = axis(SDL_GAMEPAD_AXIS_LEFTX);
-        s.thumbs[1] = flip(axis(SDL_GAMEPAD_AXIS_LEFTY));
-        s.thumbs[2] = axis(SDL_GAMEPAD_AXIS_RIGHTX);
-        s.thumbs[3] = flip(axis(SDL_GAMEPAD_AXIS_RIGHTY));
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+            if (Control c{}; pad_control_for_button(b, &c) && SDL_GetGamepadButton(g, SDL_GamepadButton(b))) raw[c] = 32767;
+        auto axis = [&](SDL_GamepadAxis a) { return int32_t(SDL_GetGamepadAxis(g, a)); };
+        raw[kCtlLeftTrigger] = std::clamp(axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), 0, 32767);
+        raw[kCtlRightTrigger] = std::clamp(axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), 0, 32767);
+        // SDL's stick y runs positive down.
+        const auto stick = [&](SDL_GamepadAxis x, SDL_GamepadAxis y, Control up) {
+            raw[up] = std::max(0, -axis(y));
+            raw[up + 1] = std::max(0, axis(y));
+            raw[up + 2] = std::max(0, -axis(x));
+            raw[up + 3] = std::max(0, axis(x));
+        };
+        stick(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, kCtlLeftStickUp);
+        stick(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, kCtlRightStickUp);
     }
 #ifdef _WIN32
     // No controller through SDL: Windows' XInput slot of the same number.
@@ -316,19 +303,29 @@ PadState Input::state(uint32_t port) const {
     // layout (y positive up); the shoulders are White and Black, as above.
     if (XiState xi{}; !any_sdl_pad() && xinput().read(port, &xi)) {
         s.connected = true;
-        s.buttons = uint16_t(xi.pad.buttons & 0xFF);
-        auto digital = [&](PadAnalog a, uint32_t bit) { s.analog[a] = (xi.pad.buttons & bit) ? 255 : 0; };
-        digital(kPadA, 0x1000);
-        digital(kPadB, 0x2000);
-        digital(kPadX, 0x4000);
-        digital(kPadY, 0x8000);
-        digital(kPadWhite, 0x0100);
-        digital(kPadBlack, 0x0200);
-        s.analog[kPadLeftTrigger] = xi.pad.left_trigger;
-        s.analog[kPadRightTrigger] = xi.pad.right_trigger;
-        s.thumbs[0] = xi.pad.lx, s.thumbs[1] = xi.pad.ly, s.thumbs[2] = xi.pad.rx, s.thumbs[3] = xi.pad.ry;
+        static constexpr std::pair<Control, uint32_t> kBits[] = {
+            {kCtlUp, 0x1}, {kCtlDown, 0x2}, {kCtlLeft, 0x4}, {kCtlRight, 0x8}, {kCtlStart, 0x10}, {kCtlBack, 0x20},
+            {kCtlLeftThumb, 0x40}, {kCtlRightThumb, 0x80}, {kCtlWhite, 0x0100}, {kCtlBlack, 0x0200},
+            {kCtlA, 0x1000}, {kCtlB, 0x2000}, {kCtlX, 0x4000}, {kCtlY, 0x8000}};
+        for (const auto& [c, bit] : kBits) raw[c] = (xi.pad.buttons & bit) ? 32767 : 0;
+        // 0-255 up to SDL's range, rounded up so map_pad gives back the same value.
+        const auto trigger_raw = [](BYTE v) { return (int32_t(v) * 32767 + 254) / 255; };
+        raw[kCtlLeftTrigger] = trigger_raw(xi.pad.left_trigger);
+        raw[kCtlRightTrigger] = trigger_raw(xi.pad.right_trigger);
+        const auto stick = [&](SHORT x, SHORT y, Control up) {
+            raw[up] = std::max(0, int32_t(y));
+            raw[up + 1] = std::max(0, -int32_t(y));
+            raw[up + 2] = std::max(0, -int32_t(x));
+            raw[up + 3] = std::max(0, int32_t(x));
+        };
+        stick(xi.pad.lx, xi.pad.ly, kCtlLeftStickUp);
+        stick(xi.pad.rx, xi.pad.ry, kCtlRightStickUp);
     }
 #endif
+    if (s.connected) {
+        s = map_pad(raw, pad_);
+        s.connected = true;
+    }
     if (stick_deadzone_) {  // the controller's sticks (not the keyboard's, added below)
         stick_dead_zone(&s.thumbs[0], &s.thumbs[1], stick_deadzone_);
         stick_dead_zone(&s.thumbs[2], &s.thumbs[3], stick_deadzone_);
@@ -422,6 +419,76 @@ void Input::rumble(uint32_t port, uint16_t left, uint16_t right) {
     } else {
         slot.left = slot.right = 0;
     }
+}
+
+PadState map_pad(const std::array<int32_t, kControlCount>& raw, const PadMap& pad) {
+    PadState s;
+    const auto value = [&](Control c) { return pad[c] < kControlCount ? std::clamp(raw[pad[c]], 0, 32768) : 0; };
+    static constexpr std::pair<Control, uint16_t> kButtons[] = {
+        {kCtlUp, kPadUp}, {kCtlDown, kPadDown}, {kCtlLeft, kPadLeft}, {kCtlRight, kPadRight}, {kCtlStart, kPadStart},
+        {kCtlBack, kPadBack}, {kCtlLeftThumb, kPadLeftThumb}, {kCtlRightThumb, kPadRightThumb}};
+    for (const auto& [c, bit] : kButtons)
+        if (value(c) >= 16384) s.buttons |= bit;
+    static constexpr std::pair<Control, PadAnalog> kAnalog[] = {
+        {kCtlA, kPadA}, {kCtlB, kPadB}, {kCtlX, kPadX}, {kCtlY, kPadY}, {kCtlWhite, kPadWhite}, {kCtlBlack, kPadBlack},
+        {kCtlLeftTrigger, kPadLeftTrigger}, {kCtlRightTrigger, kPadRightTrigger}};
+    for (const auto& [c, a] : kAnalog) s.analog[a] = uint8_t(std::min(value(c), 32767) * 255 / 32767);
+    const auto axis = [&](Control neg, Control pos) { return int16_t(std::clamp(value(pos) - value(neg), -32768, 32767)); };
+    s.thumbs[0] = axis(kCtlLeftStickLeft, kCtlLeftStickRight);
+    s.thumbs[1] = axis(kCtlLeftStickDown, kCtlLeftStickUp);
+    s.thumbs[2] = axis(kCtlRightStickLeft, kCtlRightStickRight);
+    s.thumbs[3] = axis(kCtlRightStickDown, kCtlRightStickUp);
+    return s;
+}
+
+bool pad_control_for_button(int sdl_button, Control* out) {
+    switch (sdl_button) {
+        case SDL_GAMEPAD_BUTTON_SOUTH: *out = kCtlA; return true;
+        case SDL_GAMEPAD_BUTTON_EAST: *out = kCtlB; return true;
+        case SDL_GAMEPAD_BUTTON_WEST: *out = kCtlX; return true;
+        case SDL_GAMEPAD_BUTTON_NORTH: *out = kCtlY; return true;
+        case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: *out = kCtlWhite; return true;
+        case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: *out = kCtlBlack; return true;
+        case SDL_GAMEPAD_BUTTON_START: *out = kCtlStart; return true;
+        case SDL_GAMEPAD_BUTTON_BACK: *out = kCtlBack; return true;
+        case SDL_GAMEPAD_BUTTON_DPAD_UP: *out = kCtlUp; return true;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: *out = kCtlDown; return true;
+        case SDL_GAMEPAD_BUTTON_DPAD_LEFT: *out = kCtlLeft; return true;
+        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: *out = kCtlRight; return true;
+        case SDL_GAMEPAD_BUTTON_LEFT_STICK: *out = kCtlLeftThumb; return true;
+        case SDL_GAMEPAD_BUTTON_RIGHT_STICK: *out = kCtlRightThumb; return true;
+        default: return false;
+    }
+}
+
+bool pad_control_for_axis(int sdl_axis, int value, Control* out) {
+    if (value > -16384 && value < 16384) return false;
+    const bool negative = value < 0;
+    switch (sdl_axis) {
+        case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: *out = kCtlLeftTrigger; return !negative;
+        case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: *out = kCtlRightTrigger; return !negative;
+        case SDL_GAMEPAD_AXIS_LEFTX: *out = negative ? kCtlLeftStickLeft : kCtlLeftStickRight; return true;
+        case SDL_GAMEPAD_AXIS_LEFTY: *out = negative ? kCtlLeftStickUp : kCtlLeftStickDown; return true;
+        case SDL_GAMEPAD_AXIS_RIGHTX: *out = negative ? kCtlRightStickLeft : kCtlRightStickRight; return true;
+        case SDL_GAMEPAD_AXIS_RIGHTY: *out = negative ? kCtlRightStickUp : kCtlRightStickDown; return true;
+        default: return false;
+    }
+}
+
+bool gamepad_held() {
+    if (!SDL_WasInit(SDL_INIT_GAMEPAD)) return false;
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&count);
+    bool held = false;
+    for (int i = 0; ids && i < count && !held; ++i) {
+        SDL_Gamepad* g = SDL_GetGamepadFromID(ids[i]);
+        if (!g) continue;
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && !held; ++b)
+            if (Control c{}; pad_control_for_button(b, &c)) held = SDL_GetGamepadButton(g, SDL_GamepadButton(b));
+        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT && !held; ++a) held = std::abs(int(SDL_GetGamepadAxis(g, SDL_GamepadAxis(a)))) > 8192;
+    }
+    SDL_free(ids);
+    return held;
 }
 
 bool hold_key(const std::string& name, bool down) {

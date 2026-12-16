@@ -29,7 +29,7 @@ In F1, tick **Original** to compare the original picture with your current displ
 
 ### Play
 
-- **Controllers** — any controller SDL3 knows (Xbox, PlayStation, Switch and others), up to four, with rumble (its strength set in the menu) and a stick dead zone of your choice; Windows' XInput is read directly when SDL sees none.
+- **Controllers** — any controller SDL3 knows (Xbox, PlayStation, Switch and others), up to four, with rumble (its strength set in the menu) and a stick dead zone of your choice; Windows' XInput is read directly when SDL sees none; each control's button (or trigger or stick direction) can be changed in the menu's Controls page.
 - **Keyboard** — plays controller 1, with keys rebound in the menu.
 - **Five languages** — the disc's English, German, French, Spanish and Italian text, which the US release never offers.
 - **Sound** — 5.1 surround or stereo, on the sound device you choose; muted while another window is in front, if you like.

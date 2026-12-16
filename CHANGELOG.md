@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Choose which controller button, trigger or stick direction presses each control in the settings menu's Controls page, saved in the new [controller] section of wildhorserescue.ini; Back to the defaults resets keys and buttons
+
 ## [0.19.5] - 2026-12-15
 
 - Include the runtime and player-kit fixes integrated on main since the last release candidate.

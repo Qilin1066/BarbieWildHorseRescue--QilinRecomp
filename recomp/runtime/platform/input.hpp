@@ -79,6 +79,8 @@ public:
     void stop_rumble();
     // The keyboard's keys for each control (SDL's key names).
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);
+    // Which of a controller's controls presses each (Settings::pad).
+    void set_pad(const PadMap& pad) { pad_ = pad; }
 
 private:
     struct Port {
@@ -92,10 +94,27 @@ private:
     bool focused_ = true;  // the window has the keyboard focus (true with no window)
     uint32_t rumble_strength_ = 100, stick_deadzone_ = 0;
     std::array<std::vector<int>, kControlCount> keys_;  // SDL scancodes
+    PadMap pad_ = default_pad_map();
     void attach(uint32_t id);
     void detach(uint32_t id);
     bool any_sdl_pad() const;  // a gamepad is open through SDL (Windows' XInput is read directly only when none is)
 };
+
+// A controller's state from how far each of its own controls is pressed
+// (`raw`, 0 to 32768: a button 0 or 32767, a trigger or one direction of a
+// stick its travel), each control taking the one `pad` gives it. A button
+// is down from halfway; the face buttons and triggers read 0-255; each
+// stick axis is its positive direction less its negative one.
+PadState map_pad(const std::array<int32_t, kControlCount>& raw, const PadMap& pad);
+// The controller's control an SDL gamepad button is (SDL_GamepadButton), or
+// false for one the Xbox controller doesn't have.
+bool pad_control_for_button(int sdl_button, Control* out);
+// The control an SDL gamepad axis (SDL_GamepadAxis) pushed to `value` is,
+// once past halfway: a trigger or a stick's direction (SDL's y is down).
+bool pad_control_for_axis(int sdl_axis, int value, Control* out);
+// A connected controller has a button down, or a trigger or stick pushed
+// beyond a quarter of its travel.
+bool gamepad_held();
 
 // A key held as if on the keyboard (a test run's script presses the game's
 // keys this way): `name` is SDL's name for it ("Return", "Space", "W",

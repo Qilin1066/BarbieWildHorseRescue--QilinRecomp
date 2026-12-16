@@ -1,12 +1,13 @@
 // The settings file: wildhorserescue.ini in the data folder, as the sister
 // projects keep theirs (ghoulies.ini in GBTGhoulies--QilinRecomp, whose file
 // this is key for key; punchout.ini in PunchOutWii--QilinRecomp, apb.ini in
-// ApbArcade--QilinRecomp): [display], [controls], [sound] and [console]
+// ApbArcade--QilinRecomp): [display], [controls], [controller], [sound] and [console]
 // sections, written with every key and comments the first time the game runs. The settings menu (F1 or Esc in the game)
 // changes them and saves them back; the file can be edited by hand too. A
 // line that can't be read is named in the log and left at its default.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -25,6 +26,13 @@ enum Control : uint32_t {
 };
 const char* control_name(Control c);   // as the file names it: "left_stick_up"
 const char* control_label(Control c);  // as the menu shows it: "Left stick up"
+// Each control pressed by its own on the controller: the controller's defaults.
+using PadMap = std::array<Control, kControlCount>;
+constexpr PadMap default_pad_map() {
+    PadMap m{};
+    for (uint32_t c = 0; c < kControlCount; ++c) m[c] = Control(c);
+    return m;
+}
 // Keys kept for the program: Escape and F1 (the menu), F3 (the frame-time overlay),
 // F9 (a capture), F11 (full screen).
 bool key_reserved(const std::string& sdl_key_name);
@@ -84,6 +92,9 @@ struct Settings {
     // 0-50 percent, the rest stretched over the whole range; 0: the game's own only.
     uint32_t stick_deadzone = 0;
     std::vector<std::string> keys[kControlCount];  // SDL's key names ("Space", "W")
+    // [controller]: which of the controller's controls (in the Xbox layout)
+    // presses each control; by default each its own.
+    PadMap pad = default_pad_map();
     // [sound]
     uint32_t volume = 100;             // 0-100
     bool mute_unfocused = false;       // silent while another window has the focus
@@ -105,6 +116,9 @@ void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uin
 
 Settings default_settings();
 void default_keys(Settings& s);  // the keyboard's controls back to the defaults (docs/input.md)
+// The controller's control `from` now presses `c`; the control it pressed
+// before (if any) takes what pressed `c`, so the two are exchanged.
+void bind_pad(Settings& s, Control c, Control from);
 
 // wildhorserescue.ini in `folder`: read it, or write the defaults there if it's missing.
 Settings load_settings(const std::filesystem::path& folder);

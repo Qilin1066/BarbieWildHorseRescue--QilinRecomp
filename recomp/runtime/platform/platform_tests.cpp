@@ -121,6 +121,33 @@ int main() {
         CHECK((zoned(1234, -4321, 0) == std::array<int16_t, 2>{1234, -4321}));
     }
 
+    // The controller's buttons: each its own by default, as the controller
+    // reads; one given another's takes its place (a button pressed for a
+    // stick direction pushes it fully; a stick for a button presses it from
+    // halfway); SDL's buttons and axes name the controls they are.
+    {
+        std::array<int32_t, kControlCount> raw{};
+        raw[kCtlA] = 32767, raw[kCtlUp] = 32767, raw[kCtlRightTrigger] = 16000, raw[kCtlLeftStickDown] = 32768, raw[kCtlRightStickRight] = 1000;
+        PadState state = map_pad(raw, default_pad_map());
+        CHECK(state.analog[kPadA] == 255 && state.analog[kPadB] == 0 && state.analog[kPadRightTrigger] == 16000 * 255 / 32767);
+        CHECK(state.buttons == kPadUp && state.thumbs[1] == -32768 && state.thumbs[2] == 1000 && state.thumbs[0] == 0);
+        PadMap pad = default_pad_map();
+        pad[kCtlB] = kCtlA, pad[kCtlA] = kCtlB;  // A and B exchanged
+        pad[kCtlLeftStickLeft] = kCtlUp;         // the d-pad's up pushes the stick left
+        pad[kCtlStart] = kCtlLeftStickDown;      // the stick down presses Start
+        state = map_pad(raw, pad);
+        CHECK(state.analog[kPadA] == 0 && state.analog[kPadB] == 255);
+        CHECK(state.thumbs[0] == -32767 && (state.buttons & kPadStart) && (state.buttons & kPadUp));
+        Control c{};
+        CHECK(pad_control_for_button(SDL_GAMEPAD_BUTTON_SOUTH, &c) && c == kCtlA);
+        CHECK(pad_control_for_button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, &c) && c == kCtlBlack);
+        CHECK(!pad_control_for_button(SDL_GAMEPAD_BUTTON_GUIDE, &c));
+        CHECK(pad_control_for_axis(SDL_GAMEPAD_AXIS_LEFTY, -20000, &c) && c == kCtlLeftStickUp);
+        CHECK(pad_control_for_axis(SDL_GAMEPAD_AXIS_RIGHTX, 20000, &c) && c == kCtlRightStickRight);
+        CHECK(pad_control_for_axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 30000, &c) && c == kCtlLeftTrigger);
+        CHECK(!pad_control_for_axis(SDL_GAMEPAD_AXIS_LEFTX, 9000, &c));
+    }
+
     // Rumble: set, stopped when the setting goes off, by the settings menu,
     // and when the controllers go (the player's shutdown).
     CHECK(SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_EVENTS));
