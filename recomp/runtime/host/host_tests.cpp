@@ -123,6 +123,8 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
 }  // namespace
 
 int main() {
+    // No lifted build here: the replacements find made-up addresses for what they look up.
+    host::use_test_build_tables();
     // The build's line (build_line.hpp), the log's first: the game, the
     // project's version, the system and processor; made by the first call.
     {
@@ -1350,6 +1352,11 @@ int main() {
                 g.put32(destination, 0x00040002);
                 CHECK(g.call("RtlAppendStringToString", {destination, destination}) == 0);
                 CHECK(g.u32(destination) == 0x00040004 && g.u32(work) == 0x62616261);
+                // With room past the copy, NT's RtlCopyString ends it with a NUL.
+                g.put32(destination, 0x00040000);
+                g.put32(work, 0xCCCCCCCC);
+                g.call("RtlCopyString", {destination, lhs});
+                CHECK(g.u32(destination) == 0x00040002 && g.u32(work) == 0xCC006261);
                 g.call("RtlCopyString", {destination, 0});
                 CHECK(g.u32(destination) == 0x00040000);
 

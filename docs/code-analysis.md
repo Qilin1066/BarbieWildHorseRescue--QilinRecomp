@@ -63,7 +63,7 @@ The same hand-written assembly as the sister game's C runtime, at other addresse
 `rdtsc` (XAPI's `QueryPerformanceCounter` at `0x14FFF7`, the engine's timers at `0x0F6026`–`0x0F60F4`) is lifted and reads the runtime's 733 MHz counter.
 
 ## The library functions by name
-`tools/gen/xdk_symbols.py` ran XbSymbolDatabase (MIT, commit `20eced5`) on the executable: **322 symbols** of XDK 5558 named (`recomp/runtime/host/xdk_symbols.inc`): 151 in Direct3D, 102 in DirectSound, 62 in XAPI and the controller library, 6 in XGraphics. None in XMV.
+XbSymbolDatabase (its library MIT, its signature database ODbL-1.0; commit `20eced5`, vendored in `third_party/xbsymboldatabase`; `qilin lift` runs its scan on the build it lifts and writes the result into `gen/build.cpp`, and `qilin xdk-symbols <game>` prints it) names **322 symbols** of XDK 5558 in the executable: 151 in Direct3D, 102 in DirectSound, 62 in XAPI and the controller library, 6 in XGraphics. None in XMV.
 
 ### What lifted code calls in the replaced libraries (the stubs)
 96 call targets have no lifted body. They are the work list for the hardware libraries:

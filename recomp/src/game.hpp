@@ -9,6 +9,7 @@
 // honestly, so `qilin coverage` fails until the code is accounted for.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@
 #include "cfg.hpp"
 #include "lifter.hpp"
 #include "regions.hpp"
+#include "shape.hpp"
 #include "xbe.hpp"
 
 namespace qilin::game {
@@ -41,7 +43,7 @@ inline constexpr uint32_t kAlignment = 16;
 inline const std::vector<Range> kLibraries = {
     {0xE9BDC, 0xEFC00},    // XAPI
     {0x146506, 0x160130},  // the C runtime and the rest of XAPI
-    {0x17A540, 0x1A4500},  // the XGRPH section: XGraphics
+    {0x17A540, 0x1A4508},  // the XGRPH section: XGraphics
     {0x1C1AE0, 0x1DAD54},  // the WMADEC section: the WMA decoder
     {0x1DAD60, 0x202B3C},  // the XMV section: the movie decoder (WMV video, WMA sound), over Direct3D's surfaces and DirectSound's streams
 };
@@ -211,5 +213,109 @@ inline CfgConfig cfg_config(const Xbe& xbe, bool supported) {
     for (const Range& r : kLibraries) c.library_tables.emplace_back(r.lo, r.hi);
     return c;
 }
+
+// ---- Other builds (build.hpp's descriptions): how the facts above are found
+//
+// Every address above that is code has an anchor (anchors.inc, made by
+// `qilin anchors` from the pinned build): the XDK symbol XbSymbolDatabase
+// names there, or a byte pattern that matches only there. Lifting the
+// pinned build checks each finds exactly its address, and that what is
+// derived from them is what is recorded here: .text's regions from the
+// anchors at their boundaries (each region's first function: XAPI's, the
+// engine's, the C runtime's, the first exception-handling funclet), the
+// libraries' ranges from their sections. Lifting an unchecked build finds
+// and derives the same, and stops naming what it couldn't find and what the
+// runtime still has only the pinned build's address of (kRuntimePinned).
+
+// The addresses the runtime hooks or calls by name (gen/build.cpp's
+// kBuildAddresses, host::build_address), found through their anchors.
+struct RuntimeAddress {
+    std::string_view name;
+    uint32_t pinned;
+};
+inline const std::vector<RuntimeAddress> kRuntimeAddresses = {
+    {"XAPI kernel patch", 0x0EBDEC},    // game_native.cpp
+    {"engine cache flush", 0x115580},   // game_native.cpp
+    {"OutputDebugStringA", 0x150018},   // game_native.cpp
+    {"XInitDevices jump", 0x20421F},    // xinput.cpp: a jump to XInitDevices, which the engine calls
+    {"projection built", 0xF2E60},      // game_hooks.cpp: after_return
+    {"package begins", 0x321C0},        // game_hooks.cpp: before_entry
+};
+
+// XDK functions the symbol database doesn't name, identified by reading
+// them: added to the build's symbol table after the scan's (the runtime
+// replaces or calls them by name).
+struct ExtraSymbol {
+    uint32_t pinned;
+    std::string_view library, name;
+};
+inline const std::vector<ExtraSymbol> kExtraSymbols = {
+    {0x167250, "D3D8", "D3DDevice_BlockUntilIdle"},  // a jump to D3D_KickOffAndWaitForIdle
+};
+
+// .text's region boundaries: the first function of each region after the
+// game (.text's own start and end bound the first and last).
+inline const std::vector<uint32_t> kRegionStarts = {0xE9BDC, 0xEFC00, 0x146506, 0x160130};
+
+// The XDK the pinned build links (every library 1.0.5558): what D3D's data
+// layout and the derived offsets in the runtime (d3d.cpp) assume.
+inline constexpr uint16_t xdk_build(std::string_view) { return 5558; }
+
+// Library ranges that are whole sections: [the first section's start, the
+// end of the last section of that name prefix), or to the next section's
+// start.
+struct SectionRange {
+    std::string_view first;   // the section's name, or a prefix with "*"
+    bool to_next = false;     // end at the next section's start, not the last's end
+};
+inline const std::vector<SectionRange> kSectionLibraries = {{"XGRPH"}, {"WMADEC"}, {"XMV"}};
+
+// What the runtime still knows only by the pinned build's address: game
+// data, D3D's and DirectSound's internals it calls or reads. An unchecked
+// build stops on these until each is found by shape and handed to the
+// runtime as kRuntimeAddresses are.
+struct PinnedOnly {
+    std::string_view where;
+    std::vector<uint32_t> addresses;
+};
+inline const std::vector<PinnedOnly> kRuntimePinned = {
+    {"d3d.cpp: D3D's internal functions it calls, and XMemAlloc",
+     {0x0EAF48, 0x167370, 0x167530, 0x169240, 0x169BA0, 0x16A460, 0x16A5A0, 0x16A650, 0x16A6C0, 0x16A860, 0x16B0B0, 0x16C5D0, 0x16D440,
+      0x16D520, 0x16D750, 0x16DA30, 0x16DB50}},
+    {"d3d.cpp: return addresses inside D3D's lifted resource code", {0x16D462, 0x16E016}},
+    {"d3d.cpp: D3D's data (fog tables, push-buffer sizes, the fixed-function shader, viewports, texture modes)",
+     {0x175778, 0x175878, 0x175890, 0x175954, 0x175A80, 0x175AB0, 0x175B70, 0x175C20, 0x176928, 0x176C90, 0x17A2A0, 0x17A2A4, 0x17A3B8,
+      0x17A4D0, 0x17A4D4, 0x20B410, 0x20B528, 0x223750, 0x223754, 0x24D0BD}},
+    {"d3d.cpp: the end of the libraries' code, for naming return addresses", {0x166F98}},
+    {"aspect.cpp: the engine's projection matrices", {0x28F5B0, 0x28F830}},
+    {"dsound.cpp: DirectSound's tables, vtables and globals",
+     {0x1C0F18, 0x1C0F4C, 0x1C0F88, 0x1C0FB4, 0x1C110C, 0x1C125C, 0x1C1260, 0x1C1914, 0x20B87C, 0x229EFC, 0x229F0C}},
+    {"game_hooks.cpp: the language call's return address", {0x0E9BD3}},
+};
+
+// Every address with an anchor: the code addresses above and the runtime's.
+inline std::vector<uint32_t> anchored_addresses() {
+    std::vector<uint32_t> a = kRegionStarts;
+    a.insert(a.end(), kLiftedLibraryFunctions.begin(), kLiftedLibraryFunctions.end());
+    a.insert(a.end(), kStartupRoots.begin(), kStartupRoots.end());
+    for (const Replaced& r : kNative) a.push_back(r.addr);
+    for (const Replaced& r : kReplaced) a.push_back(r.addr);
+    const Conventions c = conventions();
+    for (auto [address, mask] : c.flags_in) a.push_back(address);
+    for (auto [address, mask] : c.flags_out) a.push_back(address);
+    a.insert(a.end(), c.stack_glue.begin(), c.stack_glue.end());
+    a.insert(a.end(), c.returns_past_caller.begin(), c.returns_past_caller.end());
+    a.insert(a.end(), c.after_return.begin(), c.after_return.end());
+    a.insert(a.end(), c.before_entry.begin(), c.before_entry.end());
+    for (const RuntimeAddress& r : kRuntimeAddresses) a.push_back(r.pinned);
+    for (const ExtraSymbol& s : kExtraSymbols) a.push_back(s.pinned);
+    std::ranges::sort(a);
+    a.erase(std::unique(a.begin(), a.end()), a.end());
+    return a;
+}
+
+inline const std::vector<Anchor> kAnchors = {
+#include "anchors.inc"
+};
 
 }  // namespace qilin::game

@@ -2,8 +2,8 @@
 // over platform::Input (SDL3's gamepads, and the keyboard on port 1).
 //
 // From GBTGhoulies--QilinRecomp's, with the functions found by name in this
-// game's XDK build (xdk_symbols.inc) and one difference: the engine here
-// also asks about memory units, microphones and headphones (its start-up
+// game's XDK build (its XDK symbols, as the lift found them) and one
+// difference: the engine here also asks about memory units, microphones and headphones (its start-up
 // reports how many of each are connected). The runtime has none of those
 // plugged in, so for a device type that isn't the gamepad's it answers what
 // the console does with nothing in the slots: no devices and no changes.
@@ -249,14 +249,14 @@ void register_xinput(platform::Input* input) {
         const XdkSymbol* s = xdk_symbol(name);
         if (!s) {
             static std::string why;
-            why = strf("the controller library's %s isn't in xdk_symbols.inc", name);
+            why = strf("the controller library's %s isn't among this build's XDK symbols", name);
             rt::trap(0, why.c_str());
         }
         return s->address;
     };
     g_gamepad = symbol("g_DeviceType_Gamepad");
     g_set_last_error = symbol("SetLastError");
-    register_hle(0x20421F, "XInitDevices", x_init_devices);  // the library's jump to it, which the engine calls
+    register_hle(build_address("XInitDevices jump"), "XInitDevices", x_init_devices);  // the library's jump to it, which the engine calls
     register_hle(symbol("XInitDevices"), "XInitDevices", x_init_devices);
     register_hle(symbol("XGetDevices"), "XGetDevices", x_get_devices);
     register_hle(symbol("XGetDeviceChanges"), "XGetDeviceChanges", x_get_device_changes);

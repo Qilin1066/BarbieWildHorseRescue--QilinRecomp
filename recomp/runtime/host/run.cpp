@@ -31,6 +31,8 @@
 #include "build.hpp"
 #include "clock.hpp"
 #include "command_line.hpp"
+#include "file_store.hpp"
+#include <SDL3/SDL_messagebox.h>
 #include "game_file.hpp"
 #include "host.hpp"
 #include "input.hpp"
@@ -247,12 +249,20 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "qilin_run: %s\n", file.error().c_str());
         return 2;
     }
-    const bool supported = !game::kSha256.empty() && sha256_hex(*file) == game::kSha256;
-    if (!game::kSha256.empty() && !supported && !any_build) {
+    // The lift records the SHA-256 of what it lifted (gen/build.cpp): the
+    // pinned USA build, or a release lifted unchecked (build.hpp's kBuilds,
+    // named in kBuildName). A lift made with --any-build (no name) runs only
+    // with --any-build here too, without the game's replacements.
+    const std::string hash = sha256_hex(*file);
+    const bool supported = gen::kBuildName[0] && hash == gen::kBuildSha256;
+    if (!supported && !any_build) {
+        const std::string lifted =
+            gen::kBuildName[0] ? std::string(game::kTitle) + " (" + gen::kBuildName + ")" : std::string("an executable lifted with --any-build");
         std::fprintf(stderr,
-                     "qilin_run: this is not the supported build of %s (USA): its SHA-256 is %s, not %s "
-                     "(--any-build runs it anyway, for testing: without this game's replacements, window or sound)\n",
-                     std::string(game::kTitle).c_str(), sha256_hex(*file).c_str(), game::kSha256.c_str());
+                     "qilin_run: this is not the build the game was made from, %s: its SHA-256 is %s, not %s "
+                     "(give that release's disc folder, build the game again from this one, or --any-build to run it anyway, for "
+                     "testing: without this game's replacements, window or sound)\n",
+                     lifted.c_str(), hash.c_str(), gen::kBuildSha256);
         return 4;
     }
     std::filesystem::path disc = game_dir ? qilin::native_path(game_dir)
@@ -281,6 +291,17 @@ int main(int argc, char** argv) {
         return 2;
     }
     const Xbe& xbe = *loaded;
+    // What the lift found in this build: its XDK symbols and the addresses
+    // the runtime hooks or calls by name (gen/build.cpp), before anything
+    // registers by them.
+    {
+        std::vector<host::XdkSymbol> symbols;
+        for (size_t k = 0; k < gen::kXdkSymbolCount; ++k)
+            symbols.push_back({gen::kXdkSymbols[k].address, gen::kXdkSymbols[k].library, gen::kXdkSymbols[k].name});
+        std::vector<host::BuildAddress> addresses;
+        for (size_t k = 0; k < gen::kBuildAddressCount; ++k) addresses.push_back({gen::kBuildAddresses[k].name, gen::kBuildAddresses[k].address});
+        host::set_build_tables(std::move(symbols), std::move(addresses));
+    }
     host::set_memory_map(host::MemoryMap{ram_mb << 20});
     const host::MemoryMap& mm = host::memory_map();
     if (xbe.image_end() > mm.stack_bottom()) {
@@ -357,12 +378,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Code regions, for naming what the game calls.
+    // Code regions, for naming what the game calls: .text's as the lift found them.
     std::vector<host::Region> regions;
-    if (supported)
-        for (const auto& r : game::kTextRegions) regions.push_back({r.lo, r.hi, r.name});
+    for (size_t k = 0; k < gen::kBuildRegionCount; ++k)
+        regions.push_back({gen::kBuildRegions[k].lo, gen::kBuildRegions[k].hi, gen::kBuildRegions[k].name});
     for (const auto& s : xbe.sections)
-        if (s.code && (s.name != ".text" || !supported || game::kTextRegions.empty())) regions.push_back({s.va, s.va + s.vsize, s.name});
+        if (s.code && (s.name != ".text" || gen::kBuildRegionCount == 0)) regions.push_back({s.va, s.va + s.vsize, s.name});
     host::set_regions(std::move(regions));
 
     // RAM between the image and the main stack, for contiguous memory.
@@ -376,6 +397,20 @@ int main(int argc, char** argv) {
         // The settings (wildhorserescue.ini in the data folder): written with the defaults the first time.
         const std::filesystem::path data_folder = data_dir ? qilin::native_path(data_dir) : platform::default_data_folder();
         static platform::Settings settings = platform::load_settings(data_folder);
+        // One copy of the game at a time on the data folder (a second
+        // double-click, a shortcut while the launcher's copy runs): two would
+        // write over each other's saves and settings.
+        if (std::string note; !platform::lock_folder(data_folder, "qilin_run.lock", 3000, &note)) {
+            std::error_code note_ec;
+            const std::string text = "Barbie Horse Adventures: Wild Horse Rescue is already running with the data folder " +
+                                     qilin::utf8_path(std::filesystem::absolute(data_folder, note_ec)) +
+                                     ". Close it first: two copies would write over each other's saves and settings.";
+            std::fprintf(stderr, "qilin_run: %s\n", text.c_str());
+            if (!headless) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Barbie Horse Adventures: Wild Horse Rescue", text.c_str(), nullptr);
+            return 5;
+        } else if (!note.empty()) {
+            std::printf("qilin_run: %s\n", note.c_str());
+        }
         fullscreen = fullscreen || settings.fullscreen;
         if (!audio_channels) audio_channels = settings.channels;
         // The game's text language (game_hooks.cpp), and the console's.
@@ -390,6 +425,13 @@ int main(int argc, char** argv) {
         if (!headless) {
             std::string why;
             window = platform::Window::create(std::string(game::kTitle).c_str(), uint32_t(std::lround(480.0f * aspect)), 480, fullscreen, &why);
+            // Without one there's no input, menu or way to close it: the game
+            // ran on unseen, with sound, until ended in the task manager. A
+            // run that stops by itself (--frames) goes on as --headless does.
+            if (!window && !d3d.max_frames) {
+                std::fprintf(stderr, "qilin_run: can't open the game's window (%s); check the graphics driver supports Vulkan 1.3\n", why.c_str());
+                return 3;
+            }
             if (!window) {
                 std::printf("qilin_run: no window (%s); running headless\n", why.c_str());
                 headless = true;
@@ -422,6 +464,16 @@ int main(int argc, char** argv) {
         host::register_dsound(dump_audio, sound.get());
     }
     std::filesystem::path data = data_dir ? qilin::native_path(data_dir) : platform::default_data_folder();
+    // Whole paths: a relative one (default.xbe given from the disc's own
+    // folder, or "disc" from a script's) made the drive's root a path with
+    // no parent, and the game's open of the disc's root failed as if the
+    // folder weren't there.
+    if (std::error_code ec; disc.is_relative()) {
+        if (auto whole = std::filesystem::absolute(disc, ec); !ec) disc = whole;
+    }
+    if (std::error_code ec; data.is_relative()) {
+        if (auto whole = std::filesystem::absolute(data, ec); !ec) data = whole;
+    }
     // A test run (selftest.txt, which the Direct3D side plays) gets a hard
     // disk of its own, empty each time: the player's saves aren't touched,
     // and the run starts the same way every time.

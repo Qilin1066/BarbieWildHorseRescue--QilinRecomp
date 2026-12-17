@@ -37,9 +37,9 @@ void output_debug_string_a(rt::Context& c) {
 }  // namespace
 
 void register_game_natives() {
-    register_hle(0x0EBDEC, "XAPI's kernel patch", xapi_patch_kernel);
-    register_hle(0x115580, "the engine's cache flush", flush_caches);
-    register_hle(0x150018, "OutputDebugStringA", output_debug_string_a);
+    register_hle(build_address("XAPI kernel patch"), "XAPI's kernel patch", xapi_patch_kernel);
+    register_hle(build_address("engine cache flush"), "the engine's cache flush", flush_caches);
+    register_hle(build_address("OutputDebugStringA"), "OutputDebugStringA", output_debug_string_a);
     // The German loading screen (the game asks for it when its language is
     // German, which the settings can choose: game_hooks.cpp) is on European
     // discs only; the US one stands in.

@@ -4,6 +4,39 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- `qilin identify` names the release with `build.hpp`'s `select_build`: the USA build by its `default.xbe`'s SHA-256 (it went by the title ID and timestamp, leaving a changed `default.xbe` to `qilin_run`); a Europe disc as an unchecked release, with its SHA-256, timestamp, title ID and regions, and that it can't be built yet (exit 3); the USA certificate on another SHA-256 as changed or damaged. Its JSON adds `"build"` and `"checked"`. `qilin_run` runs the `default.xbe` the game was lifted from (the lift records its SHA-256 in `gen/build.cpp`, `kBuildSha256`), not only the USA one.
+- Licences: XbSymbolDatabase is compiled into the download's `qilin` now. Its library is MIT, but its signature database files are marked ODbL-1.0, whose text upstream doesn't ship: `third_party/xbsymboldatabase/ODbL-1.0.txt` is added, and every download carries `LICENSES/XbSymbolDatabase` with `LICENSE.txt`, `ODbL-1.0.txt` and a README saying what is included (it said "None of its code is included"). The Windows, Linux and macOS checks and the Android packager look for them.
+- README, "Your disc": the releases (USA supported, Europe unchecked), what identify says about each, what to report, and the shared save folder (same title ID; whether another release takes USA saves depends on its signature key, untested).
+- Groundwork for the European release: `build.hpp` describes each release (the USA build pinned by its SHA-256, Europe unchecked, known by its certificate), picked by hash, then title ID, region and timestamp. `qilin lift` runs XbSymbolDatabase's scan itself (now vendored in `third_party/xbsymboldatabase`) instead of reading the committed `xdk_symbols.inc`, finds every code address `game.hpp` records by its XDK symbol or a byte pattern (`recomp/src/anchors.inc`, made by the new `qilin anchors`), derives `.text`'s regions and the libraries' ranges from them, and writes what it found into `gen/build.cpp`, from which the runtime takes its XDK symbols, D3D's globals (the device pointer, render-state, texture-stage and stream tables) and the addresses it hooks. On the USA build every finding is checked against the recorded value; an unchecked build stops with what wasn't found and what the runtime still knows only by the USA addresses. `qilin xdk-symbols <game>` prints the scan. XGraphics' library range now ends at its section's end (`0x1A4508`, eight bytes of zero fill past `0x1A4500`).
+- The intro no longer logs "frame 1241 took 9229 ms" and "frame 1788 took 3196 ms": those were its two movies, shown through the video overlay without a Swap, counted as one frame each. A movie's pictures are now frames of their own in the long-frame log (over 150 ms) and in `QILIN_PROFILE`.
+- The window opens at three quarters of the screen's usable area each way (it opened at 90%: 2985x1289 on a 3440x1440 screen, nearly all of it).
+- Movies keep their own 4:3 shape on a wide window, with bars at the sides, instead of being stretched across it (the letterboxed intro became about 3.6:1 on a 21:9 screen); the game's own pictures are still widened as before.
+- The Windows download takes the Xbox disc image (.iso or .xiso) as well as the extracted folder: the launcher has the download's `qilin extract` unpack it once, into its data folder (`qilin identify --allow-disc-image`, as The Simpsons: Road Rage's)
+- `qilin identify` names what a wrong choice is: an Xbox disc image is read for its default.xbe (another game or release named, the right one told to be extracted), and another game's message says whether it is an extracted disc or an image, with its version; another release's gives its ID. The README's new "Your disc" section says which disc works, what to choose and what the check says
+- A settings file that can't be written (a full disk, the file held by a sync client or a virus scanner) is said on screen when the menu closes, not only on a console the launcher doesn't show, so the player knows the changes last only until the game closes
+- Settings menu: "Quit the game" asks first ("Keep playing" is focused; Esc or the controller's cancel button keeps playing). It sits beside Close, where a controller press or a slip of the mouse lands, and used to quit at once, losing what the game hadn't saved
+- A texture drawn from a picture the game rendered earlier (a render or depth target) can no longer be drawn from freed GPU memory: the renderer kept its texture bindings for a target after the target was given back and destroyed, and a new one that happened to get the same handle used them (wrong textures, or a crash with VK_ERROR_DEVICE_LOST)
+- The settings menu and the frame-time overlay are no longer rewritten while the GPU still draws them: their buffers were a ring as long as the window's images (two with vsync on), not the three frames the renderer keeps in flight, which with vsync turned off and the GPU behind could garble the menu or crash
+- A Vulkan failure that stops the game names the error (`VK_ERROR_DEVICE_LOST`, `VK_ERROR_OUT_OF_DEVICE_MEMORY`, ...) and says what to try (update the driver, lower the render resolution), not only a bare number such as -4
+- With FSR 3 upscaling (Quality, Balanced, Performance), depth-offset decals such as projected shadows sit on their surfaces as at native resolution: the offset no longer grows by the upscale factor (up to twice in Performance mode)
+- When the game asks for a disc file the game folder lacks, the log now says to extract the whole disc again (every file and folder, not only default.xbe), as the game shows only its disc-error screen
+- RtlCopyString ends the copy with a NUL where the buffer has room, as the Xbox kernel does, so code that reads the copy as a C string no longer runs on into stale bytes
+- run-errors.log no longer fills with disc reads that ran at an ordinary disk's speed: a read is logged as slow only past 3 ms plus its bytes' time at 50 MB/s
+- On widescreen pictures the stable yard's "Talk" prompt stays in the right-hand column with the other prompts, its text inside its box, instead of being pulled towards the middle beside the stamina bar
+- Alt+Enter switches full screen without also pressing Start (Return's default control)
+- Closing the window while the settings menu is open keeps that visit's changes
+- Starting once with --fullscreen no longer makes full screen the saved setting for every later start
+- On widescreen pictures the minigames' menu keeps its buttons inside their frames and the description inside its panel, instead of tearing them apart
+- With no sound device the log says so once instead of every second
+- If the game's window can't be opened (no Vulkan 1.3 driver, a broken display) it says so and stops, instead of running on unseen with no way to close it
+- A disc or data folder given as a relative path (or default.xbe started from its own folder) works: the game's open of the disc's root no longer fails
+- A second copy of the game on the same data folder says the game is already running and stops, instead of the two writing over each other's saves and settings
+- Binding a key on the Controls page takes it off a control it was written on by hand in another case ("space" and "Space")
+- "Back to the defaults" on the Controls page cancels a key or button binding still waiting, instead of the next press landing on top of the defaults
+- Fix "Analyse game.bat" failing, and asking for the game every time, when the project folder or the game's path contains [ or ]
+- The launcher: a build that fails because the drive filled up says so, naming the drive and its free space (it said only "failed (exit code 1)", with "No space left on device" in build.log), and its text wraps only between words (a file type such as `.wbfs` was split as "(." and "wbfs").
+- Windows: the data folder's `.lock` file is no longer left behind after the game closes. It is deleted when it is let go, by the game or by Windows however the game ends, as in Billy Hatcher; a player took the one left there for a sign the game hadn't closed properly.
+
 ## [0.19.6] - 2026-12-16
 
 - Choose which controller button, trigger or stick direction presses each control in the settings menu's Controls page, saved in the new [controller] section of wildhorserescue.ini; Back to the defaults resets keys and buttons
@@ -398,7 +431,6 @@ Every function lifts, the lifted game compiles, and it starts: XAPI's entry poin
 
 ### Fixed
 - **Every controller works the F1 menu**, not only the first one SDL lists (which can be a virtual pad or a wheel's base): Dear ImGui's SDL3 backend is set to read them all, as in the other QilinRecomp projects.
-
 
 ## [0.4.0] - 2026-11-21
 

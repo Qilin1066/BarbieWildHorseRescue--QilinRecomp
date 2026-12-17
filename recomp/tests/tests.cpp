@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <iterator>
@@ -35,8 +36,10 @@
 #include "path.hpp"
 #include "lifter.hpp"
 #include "sha256.hpp"
+#include "shape.hpp"
 #include "xbe.hpp"
 #include "xiso.hpp"
+#include "xdk_scan.hpp"
 
 using namespace qilin;
 
@@ -404,6 +407,23 @@ Xiso::ReadFn reader(const std::vector<uint8_t>& img, uint64_t partition = 0) {
     };
 }
 
+// The image with `xbe` as its default.xbe (from sector 40) and `folders`
+// (directories) beside it, a chain to the right in the root's tree.
+std::vector<uint8_t> make_disc_with(const std::vector<uint8_t>& xbe, const std::vector<std::string>& folders) {
+    auto img = make_disc();
+    img.resize(40 * 2048 + (xbe.size() + 2047) / 2048 * 2048, 0);
+    std::vector<std::pair<uint32_t, DiscEntry>> root;
+    for (size_t k = 0; k <= folders.size(); ++k) {
+        const uint32_t off = uint32_t(k) * 32;
+        const uint16_t next = k == folders.size() ? 0 : uint16_t((off + 32) / 4);
+        if (k == 0) root.push_back({off, {"default.xbe", 0, next, 40, uint32_t(xbe.size()), 0x20}});
+        else root.push_back({off, {folders[k - 1], 0, next, 34, 2048, 0x10}});
+    }
+    put_dir(img, 0, 33, root);
+    std::memcpy(&img[40 * 2048], xbe.data(), xbe.size());
+    return img;
+}
+
 #include "input_cases.inc"
 
 // The launcher's contract (identify.hpp): the supported build, another
@@ -420,26 +440,58 @@ void test_identify() {
         return d;
     };
     const auto right = with(b.title_id, b.timestamp, 3);  // USA and Japan, as the disc's
-    Identity i = identify_xbe(right, "");
+    // The releases as build.hpp describes them, with this test's executable
+    // as the pinned USA build.
+    const std::string right_sha = sha256_hex(right);
+    const game::BuildDescription releases[] = {
+        {"USA", "Barbie Horse Adventures: Wild Horse Rescue (USA)", b.title_id, 3, b.timestamp, right_sha},
+        {"Europe", "Barbie Horse Adventures: Wild Horse Rescue (Europe)", b.title_id, 4, 0, {}},
+    };
+    auto id_xbe = [&](std::span<const uint8_t> x, std::string_view missing) { return identify_xbe(x, missing, b, {}, releases); };
+    auto id = [&](const fs::path& input, std::string_view want = {}, bool image = false) { return identify(input, want, b, image, releases); };
+    Identity i = id_xbe(right, "");
     CHECK(i.code == 0 && i.ok && i.title == "Barbie Horse Adventures: Wild Horse Rescue (USA)" && i.id == "VU-042" && i.version == "0");
+    CHECK(i.build == "USA" && i.checked);
     CHECK(i.message == "This is Barbie Horse Adventures: Wild Horse Rescue (USA), VU-042 (built 26 September 2003): the right disc.");
 
     // Another game, named from its certificate.
-    i = identify_xbe(with(0x4D530053u, b.timestamp, 1), "");
+    i = id_xbe(with(0x4D530053u, b.timestamp, 1), "");
     CHECK(i.code == 3 && !i.ok && i.id == "MS-083" && i.title == "T\xF0\x9F\x98\x80 (USA)");
-    CHECK(i.message.starts_with("This is T\xF0\x9F\x98\x80 (USA, MS-083), not Barbie Horse Adventures: Wild Horse Rescue.") &&
+    CHECK(i.message.starts_with("This is T\xF0\x9F\x98\x80 (USA, MS-083, version 0), not Barbie Horse Adventures: Wild Horse Rescue.") &&
           i.message.ends_with("This download is for Barbie Horse Adventures: Wild Horse Rescue (USA), VU-042 (built 26 September 2003)."));
-    // Another release of this one: another region, another build date.
-    i = identify_xbe(with(b.title_id, b.timestamp + 40 * 86400, 4), "");
-    CHECK(i.code == 3 && !i.ok && i.id == "VU-042" && i.title == "T\xF0\x9F\x98\x80 (Europe)");
-    CHECK(i.message.starts_with(
-        "This is Barbie Horse Adventures: Wild Horse Rescue (Europe), but another release of it: its default.xbe was built 5 November 2003"));
-    i = identify_xbe(with(0x12345678u, b.timestamp, 0), "");
-    CHECK(i.code == 3 && i.id == "12345678" && i.message.contains("(12345678), not "));
+    // Another release of this one, by its certificate: unchecked, named
+    // with its hash, timestamp, title ID and regions, and not built yet (the
+    // runtime still holds USA-only addresses: game.hpp's kRuntimePinned).
+    {
+        const auto europe = with(b.title_id, b.timestamp + 40 * 86400, 4);
+        i = id_xbe(europe, "");
+        CHECK(!game::kRuntimePinned.empty());
+        CHECK(i.code == 3 && !i.ok && i.id == "VU-042" && i.title == "Barbie Horse Adventures: Wild Horse Rescue (Europe)" && i.build == "Europe" &&
+              !i.checked);
+        CHECK(i.message.starts_with("This is Barbie Horse Adventures: Wild Horse Rescue (Europe), VU-042 version 0: a release this port knows by its "
+                                    "certificate (SHA-256 " + sha256_hex(europe) +
+                                    ", timestamp 1068050583 (built 5 November 2003), title ID 5655002A, regions 4 (Europe)), but has only been "
+                                    "checked against the USA release. It can't be built yet"));
+        CHECK(i.message.ends_with("This download is for Barbie Horse Adventures: Wild Horse Rescue (USA), VU-042 (built 26 September 2003)."));
+        // The USA certificate on other bytes: changed or damaged, refused.
+        auto changed = right;
+        changed.push_back(0x90);
+        i = id_xbe(changed, "");
+        CHECK(i.code == 3 && !i.ok && i.build == "USA" && !i.checked &&
+              i.message.starts_with("This is Barbie Horse Adventures: Wild Horse Rescue (USA) by its certificate, but its default.xbe isn't the "
+                                    "one this port was checked against: its SHA-256 is " + sha256_hex(changed) + ", not " + right_sha + "."));
+        // The USA regions with another timestamp: no release described.
+        i = id_xbe(with(b.title_id, b.timestamp + 86400, 3), "");
+        CHECK(i.code == 3 && i.build.empty() && i.message.contains("but a release this port doesn't know: its default.xbe was built 27 September 2003"));
+        // The real build.hpp: this test's executable isn't the pinned one.
+        CHECK(identify_xbe(right, "").message.contains("changed (patched) or damaged"));
+    }
+    i = id_xbe(with(0x12345678u, b.timestamp, 0), "");
+    CHECK(i.code == 3 && i.id == "12345678" && i.message.contains("(12345678, version 0), not "));
 
-    i = identify_xbe(right, "Video");
+    i = id_xbe(right, "Video");
     CHECK(i.code == 2 && !i.ok && i.title == "Barbie Horse Adventures: Wild Horse Rescue (USA)" && i.message.contains("no Video folder"));
-    CHECK(identify_xbe(std::vector<uint8_t>{9, 0}, "").code == 2);
+    CHECK(id_xbe(std::vector<uint8_t>{9, 0}, "").code == 2);
     CHECK(xbe_date(0) == "1 January 1970" && xbe_date(951782400) == "29 February 2000" && xbe_date(b.timestamp) == "26 September 2003");
 
     // On folders, as the launcher runs it (a Unicode name, any case).
@@ -453,42 +505,74 @@ void test_identify() {
         output.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
     };
     put(dir / "Default.XBE", right);
-    i = identify(dir);
+    i = id(dir);
     CHECK(i.code == 2 && i.message.contains("no Video folder"));
     fs::create_directories(dir / "VIDEO");
-    CHECK(identify(dir).code == 0);
-    CHECK(identify(dir, "Barbie Horse Adventures: Wild Horse Rescue (USA)").code == 0);
-    CHECK(identify(dir, "Barbie Horse Adventures: Wild Horse Rescue (Europe)").code == 2);
-    CHECK(identify(dir / "missing").code == 2);
-    i = identify(dir / "packages");
+    CHECK(id(dir).code == 0);
+    CHECK(id(dir, "Barbie Horse Adventures: Wild Horse Rescue (USA)").code == 0);
+    CHECK(id(dir, "Barbie Horse Adventures: Wild Horse Rescue (Europe)").code == 2);
+    CHECK(id(dir / "missing").code == 2);
+    i = id(dir / "packages");
     CHECK(i.code == 2 && i.message.starts_with("There's no default.xbe in this folder.") && i.message.contains("extract-xiso"));
     // The folder above the extracted disc: told which folder to choose.
-    i = identify(top);
+    i = id(top);
     CHECK(i.code == 2 && i.message == "There's no default.xbe in this folder, but the folder disc inside it has one: choose that folder.");
     // A disc image, not yet extracted: chosen itself, or the folder it is in.
     const fs::path images = top / "images";
     fs::create_directories(images);
     put(images / "Wild Horse Rescue.xiso.iso", make_disc());
-    i = identify(images);
+    i = id(images);
     CHECK(i.code == 2 && i.message.starts_with("This folder holds the disc image Wild Horse Rescue.xiso.iso, not the extracted disc."));
-    i = identify(images / "Wild Horse Rescue.xiso.iso");
+    i = id(images / "Wild Horse Rescue.xiso.iso");
     CHECK(i.code == 2 && i.message.starts_with("This is the disc image, not a folder: extract it first"));
     const uint8_t two[] = {9, 0};
     put(images / "notes.txt", two);
-    i = identify(images / "notes.txt");
+    i = id(images / "notes.txt");
     CHECK(i.code == 2 && i.message.starts_with("This is a file, not a folder."));
+    // A disc image of another game, chosen itself or in the folder chosen:
+    // named from its default.xbe, as an image. The right one: told to be
+    // extracted, or with --allow-disc-image taken (its folders there).
+    const auto other_game = with(0x4D530053u, b.timestamp, 1);
+    const fs::path others = top / "others";
+    fs::create_directories(others);
+    put(others / "Other.iso", make_disc_with(other_game, {"Packages", "Video"}));
+    i = id(others / "Other.iso");
+    CHECK(i.code == 3 && !i.ok && i.id == "MS-083" &&
+          i.message.starts_with("This Xbox disc image is T\xF0\x9F\x98\x80 (USA, MS-083, version 0), not Barbie Horse Adventures: Wild Horse Rescue."));
+    CHECK(id(others / "Other.iso", {}, true).code == 3);
+    i = id(others);
+    CHECK(i.code == 3 && i.message.starts_with("This folder holds the disc image Other.iso, not the extracted disc. This Xbox disc image is T"));
+    const fs::path mine = top / "mine";
+    fs::create_directories(mine);
+    put(mine / "Wild Horse Rescue.iso", make_disc_with(right, {"Packages", "Video"}));
+    i = id(mine / "Wild Horse Rescue.iso");
+    CHECK(i.code == 2 && i.id == "VU-042" && i.message.starts_with("This is the disc image of Barbie Horse Adventures: Wild Horse Rescue (USA), the right disc"));
+    i = id(mine);
+    CHECK(i.code == 2 && i.message.contains("It is Barbie Horse Adventures: Wild Horse Rescue (USA), the right disc.") && i.message.contains("extract-xiso"));
+    i = id(mine / "Wild Horse Rescue.iso", "Barbie Horse Adventures: Wild Horse Rescue (USA)", true);
+    CHECK(i.code == 0 && i.ok && i.message.ends_with(": the right disc."));
+    put(mine / "Part.iso", make_disc_with(right, {"Packages"}));
+    i = id(mine / "Part.iso", {}, true);
+    CHECK(i.code == 2 && i.message.contains("no Video folder"));
+    // Another game extracted: said to be the extracted disc.
+    const fs::path other_dir = top / "other-dir";
+    fs::create_directories(other_dir / "Packages");
+    fs::create_directories(other_dir / "Video");
+    put(other_dir / "default.xbe", other_game);
+    i = id(other_dir);
+    CHECK(i.code == 3 && i.message.starts_with("This extracted disc is T\xF0\x9F\x98\x80 (USA, MS-083, version 0), not "));
     // A damaged default.xbe; then default.xbe chosen itself (its folder is the disc's).
     put(dir / "Default.XBE", two);
-    CHECK(identify(dir).code == 2);
+    CHECK(id(dir).code == 2);
     fs::remove(dir / "Default.XBE", ec);
     put(dir / "default.xbe", right);
-    CHECK(identify(dir / "default.xbe").code == 0);
+    CHECK(id(dir / "default.xbe").code == 0);
     // A bare relative filename still has the current directory as its disc root.
     {
         const auto previous = fs::current_path();
         fs::current_path(dir);
-        CHECK(identify("default.xbe").code == 0);
-        CHECK(identify("./default.xbe").code == 0);
+        CHECK(id("default.xbe").code == 0);
+        CHECK(id("./default.xbe").code == 0);
         fs::current_path(previous);
     }
     fs::remove_all(top, ec);
@@ -520,9 +604,12 @@ void test_identify() {
             return std::pair{code, std::string(std::istreambuf_iterator<char>(in), {})};
         };
         auto [code, text] = run_identify(unicode);
-        CHECK(code == 0 && text.starts_with("{\"ok\": true, \"title\": \"Barbie Horse Adventures: Wild Horse Rescue (USA)\""));
+        // (This test's default.xbe has the USA certificate but not its
+        // bytes: refused as changed, which shows it was read.)
+        CHECK(code == 3 && text.starts_with("{\"ok\": false, \"title\": \"T") && text.contains("\"build\": \"USA\", \"checked\": false") &&
+              text.contains("changed (patched) or damaged"));
         std::tie(code, text) = run_identify(unicode / "default.xbe");
-        CHECK(code == 0 && text.starts_with("{\"ok\": true"));
+        CHECK(code == 3 && text.contains("changed (patched) or damaged"));
         // A name it can't find comes back in the message as it was given.
         const std::u8string missing = u8"\u00e9\u4fdd\u5b58-missing";
         std::tie(code, text) = run_identify(unicode / fs::path(missing));
@@ -533,7 +620,8 @@ void test_identify() {
 
     Identity quoted;
     quoted.message = "a \"b\"\n";
-    CHECK(to_json(quoted) == "{\"ok\": false, \"title\": \"\", \"id\": \"\", \"version\": \"\", \"message\": \"a \\\"b\\\"\\n\"}\n");
+    CHECK(to_json(quoted) ==
+          "{\"ok\": false, \"title\": \"\", \"id\": \"\", \"version\": \"\", \"build\": \"\", \"checked\": false, \"message\": \"a \\\"b\\\"\\n\"}\n");
 }
 
 // The MMX lane helpers the lifter emits (rt::mmx), against values worked by hand.
@@ -716,6 +804,46 @@ int main(int argc, char** argv) {
     CHECK(x.code_section_at(0x113FF) == &x.sections[0]);
     CHECK(x.code_section_at(0x11400) == nullptr);
     CHECK(x.code_section_at(0x12000) == nullptr);  // .rdata is not code
+
+    // ------------------------------------------------- other builds (shape.hpp)
+    {
+        // The build description: by hash, then by certificate.
+        const auto& usa = game::kBuilds[0];
+        CHECK(usa.pinned() && usa.sha256 == game::kSha256);
+        auto pick = game::select_build(usa.sha256, 0, 0, 0);
+        CHECK(pick.build == &usa && pick.match == game::BuildMatch::Pinned);
+        pick = game::select_build("0", usa.title_id, 1, usa.timestamp);  // the USA's certificate, another hash
+        CHECK(pick.build == &usa && pick.match == game::BuildMatch::Unchecked);
+        pick = game::select_build("0", usa.title_id, 4, 12345);  // a European certificate
+        CHECK(pick.build && pick.build->name == "Europe" && pick.match == game::BuildMatch::Unchecked);
+        pick = game::select_build("0", usa.title_id, 1, 12345);  // a USA certificate of another build
+        CHECK(pick.match == game::BuildMatch::None);
+        CHECK(game::select_build("0", 0x12345678u, 7, 0).match == game::BuildMatch::None);
+
+        // Patterns: parsed, found only where they match, "??" any byte.
+        CHECK(!BytePattern::parse("8B4").has_value() && !BytePattern::parse("8BZZ").has_value());
+        const auto p = BytePattern::parse("??????");
+        CHECK(p && p->bytes.size() == 3 && !p->fixed[0]);
+        const auto led = BytePattern::parse("90|C3");  // the address after the bytes leading up to it
+        CHECK(led && led->offset == 1 && led->bytes.size() == 2 && !BytePattern::parse("9|0C3").has_value());
+        const std::vector<uint32_t> found = find_pattern(x, *BytePattern::parse(std::format("{:02X}", x.u8(0x11000))), 1);
+        CHECK(found.size() == 1 && found[0] >= 0x11000 && found[0] < 0x11400);
+        const std::vector<uint32_t> none = find_pattern(x, *BytePattern::parse("0102030405060708090A0B0C0D0E0F"));
+        CHECK(none.empty());
+
+        // Every address game.hpp records as code has its anchor, once.
+        std::vector<uint32_t> anchored;
+        for (const Anchor& a : game::kAnchors) {
+            CHECK(a.symbol.empty() != a.pattern.empty());
+            if (!a.pattern.empty()) CHECK(BytePattern::parse(a.pattern).has_value());
+            anchored.push_back(a.pinned);
+        }
+        std::ranges::sort(anchored);
+        CHECK(anchored == game::anchored_addresses());
+
+        // The scan runs on any XBE (the synthetic one has no XDK libraries).
+        CHECK(scan_xdk_symbols(make_xbe()).empty());
+    }
 
     {
         auto bad = make_xbe();

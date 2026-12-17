@@ -13,18 +13,18 @@ The files are named `Wild Horse Rescue` (as the clone's `Play Wild Horse Rescue.
 
 ## What the player gives it
 
-An extracted disc: the folder holding `default.xbe` and the game's `Packages` and `Video` folders (`input=folder` in `game.txt`), made with extract-xiso or xdvdfs.
+An extracted disc: the folder holding `default.xbe` and the game's `Packages` and `Video` folders, made with extract-xiso, xdvdfs or `qilin extract <image> --out <folder>`. The Windows download takes the Xbox disc image (`.iso` or `.xiso`) too (`input=either`, `extract_disc_images=1` in its `game.txt`, as The Simpsons: Road Rage's): the launcher has the kit's `qilin extract` unpack it once, into the data folder's `discs/`, and that folder is the input from then on; the same image chosen again isn't unpacked again. The Linux and macOS downloads take the folder (`input=folder`).
 
-A folder rather than the disc image because the runtime reads the game's files from that folder while it runs (`qilin_run <folder>`; `kernel_io.cpp` maps the disc onto it). Taking the `.iso` would mean a first step extracting all 588 MB of it into `work/` (a second copy on the player's disk, read through again at every rebuild), and a player who already has an extracted folder couldn't use it. `qilin identify` makes the image case plain instead: a folder holding an Xbox disc image, or the image itself, is told to be extracted first, and a folder one level above the extracted disc is told which folder to choose.
+The runtime reads the game's files from that folder while it runs (`qilin_run <folder>`; `kernel_io.cpp` maps the disc onto it), so an image is always extracted first, once (588 MB, a second copy on the player's disk). Where the folder is asked for, `qilin identify` makes the image case plain: a folder holding an Xbox disc image, or the image itself, is named from the image's own `default.xbe` and told to be extracted, and a folder one level above the extracted disc is told which folder to choose.
 
-The launcher runs `qilin identify <folder> --json --build "Barbie Horse Adventures: Wild Horse Rescue (USA)"` (`recomp/src/identify.cpp`) when the folder is chosen and at every start:
+The launcher runs `qilin identify <folder> --json --build "Barbie Horse Adventures: Wild Horse Rescue (USA)"` (`recomp/src/identify.cpp`; on Windows with `--allow-disc-image`, which takes an image whole) when the disc is chosen and at every start:
 
 | Exit | When | The message says |
 |---|---|---|
 | 0 | the certificate's title ID is 5655002A (VU-042) and the XBE's timestamp 1064594583 (26 September 2003): the USA release | "This is Barbie Horse Adventures: Wild Horse Rescue (USA), VU-042 (built 26 September 2003): the right disc." |
-| 3 | another title ID | the game the certificate names, its regions and ID, and what this download is for |
-| 3 | the same title ID, another timestamp | another release of the game: its regions and build date, and the one needed |
-| 2 | no such folder; a disc image, chosen itself or lying in the folder; another file; no `default.xbe` (any case), with the folder inside that has one if there is; an XBE that doesn't parse; no `Packages` or `Video` folder (any case) | what's wrong and how to extract the disc |
+| 3 | another title ID | what was chosen (an extracted disc, an Xbox disc image), the game the certificate names, its regions, ID and version, and what this download is for |
+| 3 | the same title ID, another timestamp | another release of the game: its regions, ID, build date and version, and the one needed |
+| 2 | no such folder; the right disc's image, chosen itself or lying in the folder, without `--allow-disc-image`; with it, an image without the `Packages` or `Video` folder; another file; no `default.xbe` (any case), with the folder inside that has one if there is; an XBE that doesn't parse; no `Packages` or `Video` folder (any case) | what's wrong and how to extract the disc |
 
 `title`, `id` (the certificate's title ID, as "VU-042") and `version` (the certificate's version: 5 on the USA disc) describe what was chosen. Nothing is written; only `default.xbe` is read, or a candidate image's file system.
 

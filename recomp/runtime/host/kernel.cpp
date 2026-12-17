@@ -557,8 +557,12 @@ void rtl_copy_string(rt::Context& c) {
         if constexpr (Wide) count &= ~1u;
         const uint32_t dst = ld(c, d + 4);
         copy_string_bytes(m, dst, ld(c, s + 4), count);
+        // NT ends the copy with a NUL where there's room past it, the ANSI
+        // string's as the Unicode one's (RtlAppendStringToString doesn't).
         if constexpr (Wide) {
             if (count + 2 <= max) rt::st16(m, dst + count, 0, 0);
+        } else {
+            if (count < max) rt::st8(m, dst + count, 0, 0);
         }
     }
     rt::st16(m, d, uint16_t(count), 0);
