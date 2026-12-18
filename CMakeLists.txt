@@ -693,3 +693,15 @@ add_test(NAME qilin_run_missing_game_dir COMMAND qilin_program_hello --any-build
 set_tests_properties(qilin_run_two_paths PROPERTIES PASS_REGULAR_EXPRESSION "two game paths" TIMEOUT 60)
 set_tests_properties(qilin_run_missing_game_dir PROPERTIES PASS_REGULAR_EXPRESSION "isn't a folder" TIMEOUT 60
                      ENVIRONMENT "QILIN_EXIT_AFTER_ENTRY=1")
+# Options that would be ignored or replaced, unsaid: refused.
+set(qilin_hello_disc ${CMAKE_BINARY_DIR}/programs/hello/disc)
+add_test(NAME qilin_run_empty_press COMMAND qilin_program_hello --any-build --press "" ${qilin_hello_disc})
+add_test(NAME qilin_run_twice COMMAND qilin_program_hello --any-build --frames 10 --frames 20 ${qilin_hello_disc})
+add_test(NAME qilin_run_two_scripts COMMAND qilin_program_hello --any-build --press 10:a/1 --press-port 1 20:b/1 ${qilin_hello_disc})
+add_test(NAME qilin_run_frames_zero COMMAND qilin_program_hello --any-build --frames 0 ${qilin_hello_disc})
+add_test(NAME qilin_run_dump_every_alone COMMAND qilin_program_hello --any-build --dump-every 5 ${qilin_hello_disc})
+set_tests_properties(qilin_run_empty_press PROPERTIES PASS_REGULAR_EXPRESSION "missing value for --press" TIMEOUT 60)
+set_tests_properties(qilin_run_twice PROPERTIES PASS_REGULAR_EXPRESSION "--frames given twice" TIMEOUT 60)
+set_tests_properties(qilin_run_two_scripts PROPERTIES PASS_REGULAR_EXPRESSION "two scripts for controller port 1" TIMEOUT 60)
+set_tests_properties(qilin_run_frames_zero PROPERTIES PASS_REGULAR_EXPRESSION "--frames takes a positive whole number" TIMEOUT 60)
+set_tests_properties(qilin_run_dump_every_alone PROPERTIES PASS_REGULAR_EXPRESSION "--dump-every goes with --dump-frames" TIMEOUT 60)

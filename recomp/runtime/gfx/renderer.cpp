@@ -474,6 +474,11 @@ private:
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swap_format_ = VK_FORMAT_UNDEFINED;
     VkExtent2D swap_extent_{};
+    // The window's size the swapchain was made for: what a new size is told
+    // by. Where the swapchain sizes the window (Wayland) the images' own
+    // (swap_extent_) can differ from it for good, clamped to the device's
+    // largest, and compared with that the swapchain was made again every frame.
+    VkExtent2D swap_requested_{};
     std::vector<VkImage> swap_images_;
     std::vector<VkImageView> swap_views_;  // when the window's images can be drawn into (present_pass_)
     bool present_pass_ = false;
@@ -511,6 +516,8 @@ private:
     bool takes_blocks_ = false;  // BC1-3 textures sampled as they are
 public:
     bool takes_blocks() const override { return takes_blocks_; }
+    uint32_t max_texture_size_ = 4096;
+    uint32_t max_texture_size() const override { return max_texture_size_; }
     bool wide_lines() const override { return wide_lines_; }
     bool wide_lines_ = false;
     float line_width_max_ = 1;
@@ -1231,6 +1238,7 @@ void VulkanRenderer::create_device() {
         vkGetPhysicalDeviceProperties(gpu_, &props);
         line_width_max_ = wide_lines_ ? props.limits.lineWidthRange[1] : 1.0f;
         lod_bias_max_ = props.limits.maxSamplerLodBias;
+        max_texture_size_ = std::max<uint32_t>(4096, props.limits.maxImageDimension2D);
     }
     // BC1-3 sampled with filtering, where the device has them; QILIN_NO_BC=1 decodes them on the CPU instead.
     if (have.textureCompressionBC && !(std::getenv("QILIN_NO_BC") && *std::getenv("QILIN_NO_BC") == '1')) {
@@ -1886,7 +1894,7 @@ void VulkanRenderer::recreate_surface() {
     swap_images_.clear();
     if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = VK_NULL_HANDLE;
-    swap_extent_ = {};
+    swap_extent_ = swap_requested_ = {};
     vkDestroySurfaceKHR(instance_, surface_, nullptr);
     std::string error;
     surface_ = VkSurfaceKHR(config_.surface.create(instance_, &error));
@@ -1918,7 +1926,7 @@ bool VulkanRenderer::acquire_early() {
     if (!surface_ || !swapchain_ || swap_stale_ || surface_lost_ || early_index_ >= 0) return false;
     uint32_t w = 0, h = 0;
     if (config_.surface.size) config_.surface.size(&w, &h);
-    if (w != swap_extent_.width || h != swap_extent_.height) return false;  // the next present makes the swapchain again
+    if (w != swap_requested_.width || h != swap_requested_.height) return false;  // the next present makes the swapchain again
     uint32_t index = 0;
     const VkSemaphore sem = take_acquire_semaphore();
     const VkResult got = vkAcquireNextImageKHR(device_, swapchain_, kAcquireWaitNs, sem, VK_NULL_HANDLE, &index);
@@ -1978,7 +1986,8 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
         check(asked, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     }
     VkExtent2D extent = caps.currentExtent;
-    if (extent.width == UINT32_MAX) {  // the window takes its size from the swapchain (Wayland)
+    const bool sized_by_swapchain = extent.width == UINT32_MAX;
+    if (sized_by_swapchain) {  // the window takes its size from the swapchain (Wayland)
         extent.width = std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width);
         extent.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
@@ -2069,6 +2078,11 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
     if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = made;
     swap_extent_ = extent;
+    // Where the swapchain sets the window's size, a size clamped to the
+    // device's limits stays clamped: the window's own size is what tells a
+    // change. Elsewhere the surface's extent follows the window (one that
+    // still lags behind a resize is made again at the next frame).
+    swap_requested_ = sized_by_swapchain ? VkExtent2D{width, height} : extent;
     swap_stale_ = false;
 
     vkGetSwapchainImagesKHR(device_, swapchain_, &n, nullptr);
@@ -2125,8 +2139,8 @@ void VulkanRenderer::show(Target& frame) {
     uint32_t w = 0, h = 0;
     if (config_.surface.size) config_.surface.size(&w, &h);
     if (w == 0 || h == 0) return submit();  // minimised: nothing to show
-    if (w != swap_extent_.width || h != swap_extent_.height) suboptimal_remakes_ = 0;  // a new size: a new count
-    if (!swapchain_ || swap_stale_ || surface_lost_ || (w != swap_extent_.width || h != swap_extent_.height))
+    if (w != swap_requested_.width || h != swap_requested_.height) suboptimal_remakes_ = 0;  // a new size: a new count
+    if (!swapchain_ || swap_stale_ || surface_lost_ || (w != swap_requested_.width || h != swap_requested_.height))
         if (!make_swapchain(w, h)) return submit();
     uint32_t index = 0;
     if (early_index_ >= 0) {  // taken already (acquire_early)

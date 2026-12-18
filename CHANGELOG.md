@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- `qilin_run` refuses options that would be ignored or replaced without a word: `--press ""` (an empty script), an option given twice, two scripts for one controller port, `--frames 0` and `--dump-every` without `--dump-frames`
+- `aspect` in wildhorserescue.ini outside 4:3 to 4:1 is named in the log and left at its default, as the file's comment says (1:1 was read, shown in the menu and drawn at 4:3)
+- A texture pack picture larger than the graphics card makes (over 4096 pixels on a Raspberry Pi 4) is said in the log once and the game's own texture drawn, instead of the game stopping with a Vulkan error
+- Wayland: a window larger than the graphics card's largest picture no longer makes the swapchain again every frame (a stutter at such sizes)
 - F11 and Alt+Enter switch full screen with the settings menu open, as its Full screen entry says (the menu took the keys and nothing happened)
 - The menu's Full screen box saves full screen only when the switch worked; a refused switch is said in the log instead of being kept for the next start
 - Rumble comes back after the game's window is in front again, after the settings menu closes and after it's turned on again in the menu, as the game left it (the motors stayed off until the game happened to change them)

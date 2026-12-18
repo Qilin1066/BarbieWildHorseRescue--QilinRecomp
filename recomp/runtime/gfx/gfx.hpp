@@ -281,6 +281,10 @@ public:
     // Whether create_texture takes BC1-3 blocks (TextureData::blocks): the
     // GPU samples them (desktop GPUs, Apple's); else they're decoded first.
     virtual bool takes_blocks() const = 0;
+    // The largest texture side the device makes (maxImageDimension2D; Vulkan
+    // promises 4096, which is the Raspberry Pi 4's): a texture pack's larger
+    // picture isn't asked for (an image past it is invalid use, often a lost device).
+    virtual uint32_t max_texture_size() const { return 4096; }
     // Whether lines wider than a pixel are drawn (Vulkan's wideLines).
     virtual bool wide_lines() const = 0;
     // New texels for a texture made by create_texture, of the same shape,

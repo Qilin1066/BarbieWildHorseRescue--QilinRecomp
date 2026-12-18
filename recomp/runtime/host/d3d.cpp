@@ -43,6 +43,7 @@
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -2893,7 +2894,14 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
             const std::string name =
                 pack_name(t.width, t.height, pack_key(pack_bytes_hash(texels, shape.bytes), format, size, palette ? pack_bytes_hash(palette, kPaletteBytes) : 0));
             if (d.packs.has(name)) {
-                if (const PackImage* p = d.packs.replacement(name, t.levels > 1)) {
+                const PackImage* p = d.packs.replacement(name, t.levels > 1);
+                if (p && std::max(p->width, p->height) > d.renderer->max_texture_size()) {
+                    // Larger than the GPU makes: the game's own texture, said once.
+                    static std::set<std::string> said;
+                    if (said.insert(name).second)
+                        std::printf("qilin_run: texture pack: %s is %ux%u, larger than this graphics card's %u: the game's own texture is drawn\n",
+                                    name.c_str(), p->width, p->height, d.renderer->max_texture_size());
+                } else if (p) {
                     // (Every level, one after the other, as TextureData lays them out.)
                     t = gfx::TextureData{};
                     t.width = p->width, t.height = p->height, t.levels = p->levels;

@@ -194,6 +194,9 @@ bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
     if (colon == std::string::npos || !read_uint(trim(v.substr(0, colon)), 1, 10000, &a) ||
         !read_uint(trim(v.substr(colon + 1)), 1, 10000, &b))
         return false;
+    // 4:3 to 4:1, as the file's comment says: a narrower or wider shape was
+    // read without a word, then drawn at 4:3 or 4:1 while the menu showed it.
+    if (uint64_t(a) * 3 < uint64_t(b) * 4 || uint64_t(a) > uint64_t(b) * 4) return false;
     return *w = a, *h = b, true;
 }
 
