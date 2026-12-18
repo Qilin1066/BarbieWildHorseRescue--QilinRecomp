@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Two sound devices with the same name (two of the same headset) are listed apart in the settings menu ("Name", "Name (2)") and either can be chosen; only the first could be
+- `qilin_menu_preview --data-dir` takes a folder named outside the Windows code page
 - `qilin_run` refuses options that would be ignored or replaced without a word: `--press ""` (an empty script), an option given twice, two scripts for one controller port, `--frames 0` and `--dump-every` without `--dump-frames`
 - `aspect` in wildhorserescue.ini outside 4:3 to 4:1 is named in the log and left at its default, as the file's comment says (1:1 was read, shown in the menu and drawn at 4:3)
 - A texture pack picture larger than the graphics card makes (over 4096 pixels on a Raspberry Pi 4) is said in the log once and the game's own texture drawn, instead of the game stopping with a Vulkan error
