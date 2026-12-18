@@ -1247,6 +1247,14 @@ int main() {
         g.put32(previous, 0x5678);
         CHECK(g.call("NtSetEvent", {empty, previous}) == 0xC0000024);
         CHECK(g.u32(previous) == 0x5678);
+        // A semaphore given to file I/O as its event: refused, its count
+        // untouched (it was reset and set as an event's, a free count).
+        {
+            const uint32_t io_status = g.alloc(8), io_buf = g.alloc(16);
+            CHECK(g.call("NtReadFile", {0xFFFCu, empty, 0, 0, io_status, io_buf, 1, 0}) == 0xC0000024);
+            CHECK(g.call("NtWriteFile", {0xFFFCu, empty, 0, 0, io_status, io_buf, 1, 0}) == 0xC0000024);
+            CHECK(g.call("NtWaitForSingleObject", {empty, 0, immediate}) == 0x102);  // STATUS_TIMEOUT: still empty
+        }
         {
             constexpr uint32_t invalid = 0xC000000D, mismatch = 0xC0000024;
             const uint32_t snapshot = g.alloc(8), aliases = g.alloc(8), semaphore = g.alloc(20);

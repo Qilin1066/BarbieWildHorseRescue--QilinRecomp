@@ -448,6 +448,10 @@ void mmio_write32(uint32_t addr, uint32_t value, uint32_t at) {
     // Shown too: nobody sees an app's output (the log has the rest).
     platform::ios::show_fatal(strf("The game reached something this port doesn't do yet (at %08X): %s", guest_addr, why).c_str());
 #endif
+    // The files the game wrote, closed, and the save history's copies still
+    // queued, written: a save the game has just begun rewriting is otherwise
+    // lost with its copy (kernel_io.cpp's Closer).
+    host::finish_file_work();
     std::_Exit(3);  // other guest threads may be blocked: no static destructors
 }
 

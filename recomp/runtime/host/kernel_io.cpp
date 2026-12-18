@@ -55,7 +55,7 @@ std::atomic<std::chrono::steady_clock::rep> g_last_game_read{0};  // when its la
 constexpr uint32_t kSuccess = 0, kNoMoreFiles = 0x80000006, kBufferOverflow = 0x80000005,
                    kInfoLengthMismatch = 0xC0000004, kInvalidHandle = 0xC0000008, kInvalidParameter = 0xC000000D,
                    kNoSuchFile = 0xC000000F, kInvalidDeviceRequest = 0xC0000010, kBufferTooSmall = 0xC0000023, kEndOfFile = 0xC0000011,
-                   kAccessDenied = 0xC0000022, kObjectNameInvalid = 0xC0000033, kNameNotFound = 0xC0000034,
+                   kAccessDenied = 0xC0000022, kObjectTypeMismatch = 0xC0000024, kDiskFull = 0xC000007F, kObjectNameInvalid = 0xC0000033, kNameNotFound = 0xC0000034,
                    kNameCollision = 0xC0000035, kPathNotFound = 0xC000003A, kDeletePending = 0xC0000056, kWriteProtected = 0xC00000A2,
                    kFileIsADirectory = 0xC00000BA, kDirectoryNotEmpty = 0xC0000101, kNotADirectory = 0xC0000103;
 
@@ -63,6 +63,9 @@ uint32_t filesystem_status(const std::error_code& ec, uint32_t missing = kPathNo
     if (ec == std::errc::no_such_file_or_directory) return missing;
     if (ec == std::errc::not_a_directory) return kNotADirectory;
     if (ec == std::errc::directory_not_empty) return kDirectoryNotEmpty;
+    // A full disk is the game's "disk full", not "access denied" (XAPI's
+    // ERROR_DISK_FULL), which a save screen tells apart.
+    if (ec == std::errc::no_space_on_device || ec == std::errc::file_too_large) return kDiskFull;
     return kAccessDenied;
 }
 
@@ -914,9 +917,15 @@ void transfer(rt::Context& c, bool write, const char* fn) {
     // IoStatusBlock, 0), run at the thread's next alertable wait) follow it.
     uint32_t event_object = 0;
     if (event) {
-        event_object = sched::handle_object(event);
-        if (!event_object) {
+        // An event's handle only: another object (a semaphore, a mutant, a
+        // thread) would have its signal state reset and set as an event's.
+        if (!sched::handle_object(event)) {
             ret(c, kInvalidHandle, 32);
+            return;
+        }
+        event_object = sched::event_object(event);
+        if (!event_object) {
+            ret(c, kObjectTypeMismatch, 32);
             return;
         }
     }
@@ -967,7 +976,11 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         } else if (file_io::write(*h->file, off, reinterpret_cast<const char*>(c.mem + buf), len)) {
             done = len;
         } else {
-            status = kAccessDenied;
+            // A stream doesn't say why; a disk without room for the bytes is
+            // the game's "disk full" (XAPI's ERROR_DISK_FULL).
+            std::error_code space_error;
+            const fs::space_info space = fs::space(h->host.parent_path(), space_error);
+            status = !space_error && space.available < len ? kDiskFull : kAccessDenied;
             h->write_failed = true;
         }
     } else {
@@ -1325,9 +1338,9 @@ bool wildcard(std::string_view mask, std::string_view name) {  // * and ?, case-
 // for the scheduler's next alertable wait, like NtReadFile and NtWriteFile.
 bool begin_io_completion(rt::Context& c, uint32_t& event_object) {
     const uint32_t event = arg(c, 1);
-    event_object = event ? sched::handle_object(event) : 0;
+    event_object = event ? sched::event_object(event) : 0;
     if (event && !event_object) {
-        ret(c, kInvalidHandle, 40);
+        ret(c, sched::handle_object(event) ? kObjectTypeMismatch : kInvalidHandle, 40);
         return false;
     }
     if (event_object) st(c, event_object + 4, 0);

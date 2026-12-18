@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- macOS, Linux and Android: the game's threads get a 16 MB stack, as on Windows (they had the system's default: 512 KB on macOS, about 1 MB on Android, which the game's deepest calls can outgrow and crash on)
+- Linux and macOS: a crash from a stack overflow is now said in run-errors.log (the crash handler runs on a stack of its own), as on Windows
+- A stop the port reports (a part of the game it doesn't do yet) first finishes writing the files the game wrote and the save history's copies, so a save the game had just begun rewriting isn't lost with its backup
+- A save that can't be written because the disk is full is reported to the game as a full disk, not as "access denied"
+- File reads and writes given a semaphore, mutant or thread handle for their event are refused as the Xbox kernel refuses them (STATUS_OBJECT_TYPE_MISMATCH), instead of resetting and signalling that object as if it were an event
+- XcSHAUpdate and XcHMAC (the game's save signatures) hash the game's memory where it is, and a length past the end of the address space stops with a message naming it instead of an out-of-memory exception
+
 ## [0.20.0] - 2026-12-17
 
 - `qilin identify` names the release with `build.hpp`'s `select_build`: the USA build by its `default.xbe`'s SHA-256 (it went by the title ID and timestamp, leaving a changed `default.xbe` to `qilin_run`); a Europe disc as an unchecked release, with its SHA-256, timestamp, title ID and regions, and that it can't be built yet (exit 3); the USA certificate on another SHA-256 as changed or damaged. Its JSON adds `"build"` and `"checked"`. `qilin_run` runs the `default.xbe` the game was lifted from (the lift records its SHA-256 in `gen/build.cpp`, `kBuildSha256`), not only the USA one.

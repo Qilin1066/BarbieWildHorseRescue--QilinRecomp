@@ -34,7 +34,7 @@
 #include <string>
 #include <thread>
 #include <vector>
-#if defined(QILIN_IOS)
+#if !defined(_WIN32)
 #include <cstdlib>
 #include <functional>
 #include <pthread.h>
@@ -80,12 +80,13 @@ constexpr auto kQuantum = std::chrono::milliseconds(20);
 constexpr uint32_t kMaxWaitObjects = 64;
 
 // A guest thread's host thread, detached. Lifted calls nest as deeply as
-// the guest's, so on iPadOS and iOS, whose threads get 512 KB, it has a
-// 16 MB stack (what Windows gives every thread of the desktop game);
-// elsewhere a std::thread, as before.
+// the guest's, so off Windows it has a 16 MB stack (what Windows gives every
+// thread of the desktop game, -Wl,--stack): a std::thread gets the system's
+// default, 512 KB on macOS, iPadOS and iOS, about 1 MB on Android, which the
+// game's own main thread (started through PsCreateSystemThreadEx) outgrows.
 template <class F>
 void start_host_thread(F body) {
-#if defined(QILIN_IOS)
+#if !defined(_WIN32)
     auto* fn = new std::function<void()>(std::move(body));
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -94,6 +95,7 @@ void start_host_thread(F body) {
     pthread_t id;
     const int r = pthread_create(&id, &attr, [](void* p) -> void* {
         std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()>*>(p));
+        guard_thread_stack();
         (*f)();
         return nullptr;
     }, fn);
