@@ -315,7 +315,7 @@ std::string settings_text(const Settings& s) {
          "antialiasing = " << (s.fsr3 != Settings::Fsr3::Off ? "fsr3" : s.smaa ? "smaa" : "off") << "\n"
          "# FSR 3: native (at the render resolution), or quality, balanced or\n"
          "# performance (drawn 1.5, 1.7 or 2 times smaller).\n"
-         "fsr3_mode = " << fsr3_mode_name(s.fsr3) << "\n"
+         "fsr3_mode = " << fsr3_mode_name(s.fsr3 != Settings::Fsr3::Off ? s.fsr3 : s.fsr3_mode) << "\n"
          "# With FSR 3, its frame generation: a frame made halfway between each two\n"
          "# of the game's and shown between them (best with vsync).\n"
          "fsr3_frame_generation = " << on(s.fsr3_fg) << "\n"
@@ -554,6 +554,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         if (!ok) warn("can't read \"" + line + "\"");
     }
     s.fsr3 = fsr3_on ? fsr3_mode : Settings::Fsr3::Off;
+    s.fsr3_mode = fsr3_mode;
     return s;
 }
 

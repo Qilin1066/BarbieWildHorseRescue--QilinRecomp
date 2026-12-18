@@ -13,10 +13,12 @@ fsr3_<pass>_names[] (the HLSL name of each binding, in the same order).
 The SDK files and DXC are fetched from GitHub at the versions pinned below and
 checked against their SHA-256s. Run from anywhere:
 
-    python3 tools/fsr3_sdk.py [--work DIR] [--dxc PATH] [--spirv-val PATH]
+    python3 tools/fsr3_sdk.py [--work DIR] [--dxc PATH] [--spirv-val PATH | --no-spirv-val]
 
 --work holds the downloads (default build/fsr3_sdk). spirv-val (SPIRV-Tools, in
-the Vulkan SDK) checks each module when it's given or on PATH. --pin prints the
+the Vulkan SDK) checks each module: it's needed, given or on PATH, as the other
+shader scripts need it; --no-spirv-val writes the modules unchecked and says
+so. --pin prints the
 SHA-256 table for the files the passes include, for updating the pins."""
 import argparse
 import hashlib
@@ -508,6 +510,8 @@ def main():
     ap.add_argument("--work", type=Path, default=ROOT / "build/fsr3_sdk")
     ap.add_argument("--dxc")
     ap.add_argument("--spirv-val", dest="spirv_val", default=shutil.which("spirv-val"))
+    ap.add_argument("--no-spirv-val", dest="no_spirv_val", action="store_true",
+                    help="write the modules without spirv-val's check (said in the output)")
     ap.add_argument("--pin", action="store_true")
     args = ap.parse_args()
     src = args.work / f"FidelityFX-SDK-{SDK_COMMIT[:12]}"
@@ -515,6 +519,13 @@ def main():
         for rel, digest in sorted(fetch_sdk(src, True).items()):
             print(f'    "{rel}": "{digest}",')
         return
+    if args.no_spirv_val:
+        args.spirv_val = None
+    elif not args.spirv_val:
+        sys.exit("fsr3_sdk: spirv-val (SPIRV-Tools, in the Vulkan SDK) isn't on PATH: give --spirv-val PATH, "
+                 "or --no-spirv-val to write the modules unchecked")
+    elif not shutil.which(args.spirv_val):
+        sys.exit(f"fsr3_sdk: --spirv-val {args.spirv_val}: no such program")
     fetch_sdk(src, False)
     # docs/license.md puts the SDK's sources under MIT by listing them; check that each used file is listed.
     mit = (src / K / "docs/license.md").read_text(encoding="utf-8").split("These source files", 1)[1]
@@ -558,6 +569,8 @@ def main():
     for fname, lines in (("fsr3_upscale_spirv.inc", up), ("fsr3_fg_spirv.inc", fg)):
         write_generated(OUT / fname, lines[:-1])
         print(f"wrote {OUT / fname}")
+    if not args.spirv_val:
+        print("fsr3_sdk: warning: the SPIR-V wasn't validated (--no-spirv-val)", file=sys.stderr)
 
 
 if __name__ == "__main__":

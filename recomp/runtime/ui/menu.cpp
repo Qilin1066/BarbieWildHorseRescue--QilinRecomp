@@ -570,7 +570,11 @@ void Menu::display_page() {
         static const char* const kAa[] = {"Off", "SMAA", "AMD FSR 3: native", "AMD FSR 3: quality (1.5x)", "AMD FSR 3: balanced (1.7x)",
                                           "AMD FSR 3: performance (2x)"};
         int aa = s_.fsr3 != Fsr3::Off ? 1 + int(s_.fsr3) : s_.smaa ? 1 : 0;
-        if (ImGui::Combo("Anti-aliasing", &aa, kAa, 6)) s_.smaa = aa == 1, s_.fsr3 = aa >= 2 ? Fsr3(aa - 1) : Fsr3::Off, changed();
+        if (ImGui::Combo("Anti-aliasing", &aa, kAa, 6)) {
+            s_.smaa = aa == 1, s_.fsr3 = aa >= 2 ? Fsr3(aa - 1) : Fsr3::Off;
+            if (s_.fsr3 != Fsr3::Off) s_.fsr3_mode = s_.fsr3;  // kept for the file while it's off
+            changed();
+        }
         ImGui::SameLine();
         ImGui::TextDisabled(aa >= 3   ? "(the 3D scene smoothed over frames, drawn smaller and upscaled)"
                             : aa == 2 ? "(the 3D scene smoothed over frames)"

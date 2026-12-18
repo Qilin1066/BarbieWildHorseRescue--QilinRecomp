@@ -51,6 +51,9 @@ struct Settings {
     // 1.5 (Quality), 1.7 (Balanced) or 2 (Performance), and made whole.
     enum class Fsr3 { Off, Native, Quality, Balanced, Performance };
     Fsr3 fsr3 = Fsr3::Off;
+    // fsr3_mode kept while the anti-aliasing isn't FSR 3 (so the file and the
+    // next switch back to FSR 3 keep it); never Off.
+    Fsr3 fsr3_mode = Fsr3::Native;
     bool fsr3_fg = false;  // with FSR 3, its frame generation: a frame made between each two
     enum class Look : uint8_t { Plain, Crt } look = Look::Plain;
     uint32_t scanlines = 60;           // CRT: the gaps between raster lines, 0-100 (percent dark)

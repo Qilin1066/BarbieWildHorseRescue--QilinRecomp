@@ -69,6 +69,11 @@ struct View {
 // each as much of RAM as fits below the device registers (0xFD000000),
 // then RAM's first 64 KB again at 4 GB, where register + displacement
 // wraps (map_guest_ram requires at least 64 KB of RAM).
+// Tests: the step of map() made to fail (the views by index, then the
+// virtual memory's reservation as views(ram).size()), or -1 for none.
+int g_fail_map_step = -1;
+bool step_fails(size_t step) { return g_fail_map_step >= 0 && size_t(g_fail_map_step) == step; }
+
 std::vector<View> views(uint32_t ram) {
     return {{0, ram},
             {rt::kRamCachedAlias, std::min<uint64_t>(ram, rt::kMmioLo - rt::kRamCachedAlias)},
@@ -79,6 +84,22 @@ std::vector<View> views(uint32_t ram) {
 #if defined(_WIN32)
 using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
 using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+
+// A failed map's reservation given back whole: its views unmapped, then each
+// placeholder or reservation left in the range released (a split
+// placeholder is released piece by piece).
+void release_reservation(uint8_t* base) {
+    for (uint8_t* p = base; p < base + kReservation;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(p, &mbi, sizeof mbi)) break;
+        uint8_t* const next = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+        if (mbi.State != MEM_FREE) {
+            if (mbi.Type == MEM_MAPPED) UnmapViewOfFile(mbi.AllocationBase);
+            else VirtualFree(mbi.AllocationBase, 0, MEM_RELEASE);
+        }
+        p = next;
+    }
+}
 
 uint8_t* map(uint32_t ram, std::string* error) {
     // Placeholder reservations (Windows 10 1803 and later): reserve the
@@ -101,19 +122,24 @@ uint8_t* map(uint32_t ram, std::string* error) {
         CloseHandle(section);
         return nullptr;
     }
-    for (const View& v : views(ram)) {
-        if (!VirtualFree(base + v.at, v.size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ||
+    const std::vector<View> all = views(ram);
+    for (size_t k = 0; k < all.size(); ++k) {
+        const View& v = all[k];
+        if (!VirtualFree(base + v.at, v.size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) || step_fails(k) ||
             !map3(section, GetCurrentProcess(), base + v.at, 0, v.size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) {
             *error = "can't map guest RAM at " + std::to_string(v.at) + " (" + std::to_string(GetLastError()) + ")";
+            CloseHandle(section);
+            release_reservation(base);
             return nullptr;
         }
     }
     CloseHandle(section);  // the views keep it
     // The virtual memory: an ordinary reservation, committed page by page.
     const SIZE_T vsize = SIZE_T(rt::kVirtualLimit) - ram;
-    if (!VirtualFree(base + ram, vsize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ||
+    if (!VirtualFree(base + ram, vsize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) || step_fails(all.size()) ||
         !alloc2(GetCurrentProcess(), base + ram, vsize, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0)) {
         *error = "can't reserve the guest's virtual memory (" + std::to_string(GetLastError()) + ")";
+        release_reservation(base);
         return nullptr;
     }
     return base;
@@ -164,14 +190,21 @@ uint8_t* map(uint32_t ram, std::string* error) {
                                                  MACH_PORT_NULL);
     if (kr != KERN_SUCCESS || size < ram) {
         *error = std::string("can't create guest RAM (mach_make_memory_entry_64: ") + mach_error_string(kr) + ")";
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        munmap(r, kReservation);
         return nullptr;
     }
-    for (const View& v : views(ram)) {
+    const std::vector<View> all = views(ram);
+    for (size_t k = 0; k < all.size(); ++k) {
+        const View& v = all[k];
         vm_address_t at = vm_address_t(base + v.at);
-        kr = vm_map(mach_task_self(), &at, vm_size_t(v.size), 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, object, 0, FALSE,
-                    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+        kr = step_fails(k) ? KERN_FAILURE
+                           : vm_map(mach_task_self(), &at, vm_size_t(v.size), 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, object, 0, FALSE,
+                                    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
         if (kr != KERN_SUCCESS || at != vm_address_t(base + v.at)) {
             *error = "can't map guest RAM at " + std::to_string(v.at) + " (vm_map: " + mach_error_string(kr) + ")";
+            mach_port_deallocate(mach_task_self(), object);
+            munmap(r, kReservation);  // the views with it
             return nullptr;
         }
     }
@@ -224,10 +257,13 @@ uint8_t* map(uint32_t ram, std::string* error) {
         return nullptr;
     }
     auto* base = static_cast<uint8_t*>(r);
-    for (const View& v : views(ram)) {
-        if (mmap(base + v.at, v.size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
-            *error = std::string("can't map guest RAM: ") + std::strerror(errno);
+    const std::vector<View> all = views(ram);
+    for (size_t k = 0; k < all.size(); ++k) {
+        const View& v = all[k];
+        if (step_fails(k) || mmap(base + v.at, v.size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
+            *error = std::string("can't map guest RAM: ") + std::strerror(step_fails(k) ? ENOMEM : errno);
             close(fd);
+            munmap(r, kReservation);  // the views with it
             return nullptr;
         }
     }
@@ -381,6 +417,8 @@ void runs(size_t lo, size_t hi, Is is, F f) {
     }
 }
 }  // namespace
+
+void fail_guest_ram_map_step_for_tests(int step) { g_fail_map_step = step; }
 
 uint8_t* map_guest_ram(uint32_t ram_size, std::string* error) {
     if (ram_size == 0 || ram_size % 0x10000) {

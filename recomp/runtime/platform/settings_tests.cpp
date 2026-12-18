@@ -158,6 +158,14 @@ int main() {
         CHECK(parse_settings("[display]\nantialiasing = fsr3\n", warnings).fsr3 == Settings::Fsr3::Native);
         CHECK(parse_settings("[display]\nfsr3_frame_generation = on\n", warnings).fsr3_fg);
         CHECK(parse_settings("[display]\nfsr3_mode = performance\n", warnings).fsr3 == Settings::Fsr3::Off);
+        // The mode survives a save while the anti-aliasing is something else.
+        {
+            const Settings k = parse_settings("[display]\nfsr3_mode = quality\nantialiasing = smaa\n", warnings);
+            CHECK(k.fsr3 == Settings::Fsr3::Off && k.smaa);
+            CHECK(settings_text(k).find("fsr3_mode = quality") != std::string::npos);
+            Settings on = parse_settings(settings_text(k), warnings);
+            CHECK(on.fsr3 == Settings::Fsr3::Off && on.fsr3_mode == Settings::Fsr3::Quality);
+        }
         CHECK(warnings.empty());
         // Sections, names and words in any case, as a hand edit may write
         // them; the sound device's name and the keys keep theirs.

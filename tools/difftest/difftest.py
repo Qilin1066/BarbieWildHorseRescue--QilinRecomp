@@ -37,14 +37,17 @@ works). --work defaults to qilin-difftest in the system's temporary folder.
 Exit status 1 if any function mismatches. Needs: pip install unicorn mpmath
 """
 import argparse
+import hashlib
 import concurrent.futures as cf
 import ctypes as C
 import fractions
+import json
 import math
 import mmap
 import os
 import random
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -266,8 +269,59 @@ def make_scratch(seed, floaty=False):
     return struct.pack(f"<{len(words)}I", *words)
 
 
+STAMP_NAME = "build-inputs.json"
+
+
+def build_inputs(args):
+    """What the library in --work was made from: the XBE's and qilin's bytes,
+    the harness and the runtime sources the lifted code compiles against, and
+    the options that change the build. --reuse takes the library only if
+    these are unchanged (a newer qilin or XBE, or an edited runtime header,
+    otherwise tested a stale library and reported its results)."""
+    def digest(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        return h.hexdigest()
+
+    runtime = os.path.join(ROOT, "recomp", "runtime")
+    sources = [os.path.join(HERE, "harness.cpp"), os.path.join(runtime, "dispatch.cpp")]
+    sources += sorted(os.path.join(runtime, f) for f in os.listdir(runtime) if f.endswith(".hpp"))
+    return {
+        "xbe": digest(args.xbe),
+        "qilin": digest(shutil.which(args.qilin) or args.qilin),
+        "sources": {os.path.relpath(s, ROOT).replace(os.sep, "/"): digest(s) for s in sources},
+        "only": args.only or "",
+        "sanitize": bool(args.sanitize),
+        "cxx": args.cxx,
+    }
+
+
+def stale_reason(work, inputs):
+    """Why the library in `work` can't be reused for `inputs` (None: it can)."""
+    for name in (LIB_NAME, "image.bin", "insns.txt", "gen"):
+        if not os.path.exists(os.path.join(work, name)):
+            return f"no {name} in {work}"
+    try:
+        with open(os.path.join(work, STAMP_NAME), encoding="utf-8") as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        return f"no record of what {LIB_NAME} was built from"
+    changed = [k for k in inputs if k != "sources" and old.get(k) != inputs[k]]
+    old_sources = old.get("sources", {})
+    if not isinstance(old_sources, dict):
+        old_sources = {}
+    changed += [s for s in sorted(set(inputs["sources"]) | set(old_sources)) if old_sources.get(s) != inputs["sources"].get(s)]
+    return f"changed since it was built: {', '.join(changed)}" if changed else None
+
+
 def build(args, work):
     gen = os.path.join(work, "gen")
+    try:  # a build that stops part way leaves no record: the next --reuse builds again
+        os.remove(os.path.join(work, STAMP_NAME))
+    except FileNotFoundError:
+        pass
     img = os.path.join(work, "image.bin")
     subprocess.run([args.qilin, "image", args.xbe, img], check=True, stdout=subprocess.DEVNULL)
     # Reachable instructions, for the emulator corrections (see EmuFixups).
@@ -306,6 +360,8 @@ def build(args, work):
     lib = os.path.join(work, LIB_NAME)
     link = ["-fsanitize=undefined"] if args.sanitize else []
     subprocess.run([*cxx, "-shared", *link, "-o", lib, *objs], check=True)
+    with open(os.path.join(work, STAMP_NAME), "w", encoding="utf-8") as f:
+        json.dump(build_inputs(args), f, indent=1)
     return img, lib
 
 
@@ -1189,7 +1245,13 @@ def main():
     os.makedirs(args.work, exist_ok=True)
     lib = os.path.join(args.work, LIB_NAME)
     img = os.path.join(args.work, "image.bin")
-    if not (args.reuse and os.path.exists(lib) and os.path.exists(img)):
+    rebuild = not args.reuse
+    if args.reuse:
+        why = stale_reason(args.work, build_inputs(args))
+        if why:
+            print(f"difftest: --reuse: rebuilding the library ({why})")
+            rebuild = True
+    if rebuild:
         img, lib = build(args, args.work)
     build_settings = settings.derive(os.path.join(args.work, "gen"), os.path.join(args.work, "insns.txt"))
     print(settings.describe(build_settings))

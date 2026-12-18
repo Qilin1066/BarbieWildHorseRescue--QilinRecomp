@@ -20,6 +20,14 @@
 #include <csignal>
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 #include "clock.hpp"
@@ -419,6 +427,43 @@ int main() {
             std::fprintf(stderr, "map_guest_ram: %s\n", error.c_str());
         }
         rt::g_ram_aliases = false;
+    }
+
+    // A guest RAM map failing part way gives back what it had reserved and
+    // mapped (4 GB of address space a time, which a retry then lacked).
+    {
+        const auto address_space_used = []() -> uint64_t {
+#if defined(_WIN32)
+            uint64_t used = 0;
+            MEMORY_BASIC_INFORMATION mbi{};
+            for (uint8_t* p = nullptr; VirtualQuery(p, &mbi, sizeof mbi); p = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize)
+                if (mbi.State != MEM_FREE) used += mbi.RegionSize;
+            return used;
+#elif defined(__linux__)
+            unsigned long long pages = 0;
+            if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+                if (std::fscanf(f, "%llu", &pages) != 1) pages = 0;
+                std::fclose(f);
+            }
+            return pages * uint64_t(sysconf(_SC_PAGESIZE));
+#else
+            return 0;  // (nothing to read it from: the failure itself is checked)
+#endif
+        };
+#if defined(_WIN32)
+        const int steps = 5;  // the four views, then the virtual memory's reservation
+#else
+        const int steps = 4;
+#endif
+        for (int step = 0; step < steps; ++step) {
+            const uint64_t before = address_space_used();
+            host::fail_guest_ram_map_step_for_tests(step);
+            std::string error;
+            CHECK(host::map_guest_ram(0x100000, &error) == nullptr && !error.empty());
+            host::fail_guest_ram_map_step_for_tests(-1);
+            const uint64_t after = address_space_used();
+            CHECK(after < before + (uint64_t(1) << 30));  // not the 4 GB reservation
+        }
     }
 
     // NtAllocateVirtualMemory / NtFreeVirtualMemory: the extents given back

@@ -315,6 +315,9 @@ uint32_t current_thread(const rt::Context& c);
 // reservation whose base is returned (the guest's address 0). Pages start
 // zero and cost nothing until touched. Null with the reason in *error.
 uint8_t* map_guest_ram(uint32_t ram_size, std::string* error);
+// Tests: make map_guest_ram's step `step` fail (each view of RAM by index, then
+// the virtual memory's reservation), -1 for none: what it reserved is given back.
+void fail_guest_ram_map_step_for_tests(int step);
 // The host pages under the guest's virtual memory [at, at + size): made
 // accessible, or given back (only those the range covers whole).
 void commit_guest_pages(uint32_t at, uint32_t size);

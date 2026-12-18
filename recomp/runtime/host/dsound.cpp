@@ -398,12 +398,28 @@ void mix_block(DirectSound& d, uint32_t n) {
 // offset past the stop point, a jump every offset between the old and the
 // new cursor, and the block after a Play none at all. A stop signals
 // DSBPN_OFFSETSTOP, as the original's does, and no offset on the way.
+// A notification's event to signal from a guest thread (deliver), with its
+// own reference: the buffer may drop its notifications (and the game close
+// the handle) before then. The DirectSound lock held (it's taken before the
+// scheduler's, as everywhere).
+void queue_notify(uint32_t event) {
+    sched::add_reference(event);
+    ds().notify_events.push_back(event);
+}
+
+// A buffer's notifications given up (replaced, or the buffer gone): the
+// events' references back.
+void drop_notifies(Buffer& b) {
+    for (const Buffer::Notify& note : b.notifies) sched::dereference_object(note.event);
+    b.notifies.clear();
+}
+
 void notify_moved(Buffer& b) {
     if (b.notifies.empty()) return;
     const bool on = b.voice.playing();
     if (b.notify_playing && !on)
         for (const Buffer::Notify& note : b.notifies)
-            if (note.offset == kNotifyStop) ds().notify_events.push_back(note.event);
+            if (note.offset == kNotifyStop) queue_notify(note.event);
     b.notify_pos = b.voice.position_bytes();
     b.notify_playing = on;
 }
@@ -430,7 +446,7 @@ void catch_up_locked() {
                     const audio::Voice::Span loop = b->voice.loop_bytes();
                     for (const Buffer::Notify& note : b->notifies) {
                         const bool passed = note.offset == kNotifyStop ? !on : notification_passed(note.offset, prev, pos, loop.start, loop.end);
-                        if (passed) d.notify_events.push_back(note.event);
+                        if (passed) queue_notify(note.event);
                     }
                 }
                 b->notify_pos = pos;
@@ -491,15 +507,17 @@ void deliver(rt::Context& c) {
             calls.push_back({pk.event, b.callback, b.context, pk.context, k.status});
             if (!b.refs && b.packets.empty()) {
                 if (b.block3d) d.spare_3d.push_back(b.block3d);
+                drop_notifies(b);
                 d.buffers.erase(it);
                 free_guest_object(k.stream);
             }
         }
     }
     // Outside the lock: the event can switch threads, the callback is guest code.
-    for (uint32_t e : events) sched::set_event(e, 0);  // (no boost: as before; this build's increment unread)
+    // Each event's reference (queue_notify's, the packet's) back once it's set.
+    for (uint32_t e : events) sched::set_event(e, 0), sched::dereference_object(e);  // (no boost: as before; this build's increment unread)
     for (const Call& k : calls) {
-        if (k.event) sched::set_event(k.event, 0);  // as KeSetEvent: what waits on it wakes
+        if (k.event) sched::set_event(k.event, 0), sched::dereference_object(k.event);  // as KeSetEvent: what waits on it wakes
         if (k.callback) call_guest(c, k.callback, {k.context, k.packet_context, k.status});
     }
 }
@@ -679,6 +697,7 @@ void buffer_release(rt::Context& c) {
             if (other->output == a) unmodelled("IDirectSoundBuffer_Release", "releasing a submix buffer other buffers still feed");
         if (b.block3d) ds().spare_3d.push_back(b.block3d);
         if (b.own) ds().spare_memory.emplace(b.own_bytes, b.own);
+        drop_notifies(b);
         ds().buffers.erase(a);
         free_guest_object(a);
     }
@@ -1304,6 +1323,7 @@ void stream_release(rt::Context& c) {
             flush_stream(address, b);
             if (b.packets.empty()) {
                 if (b.block3d) ds().spare_3d.push_back(b.block3d);
+                drop_notifies(b);
                 ds().buffers.erase(address);
                 free_guest_object(address);
             }
@@ -1364,7 +1384,7 @@ void stream_process(rt::Context& c) {
     if (b.callback) {
         p.context = either;
     } else if (either) {
-        p.event = sched::event_object(either);
+        p.event = sched::reference_object(either, true);  // given back when it's set (deliver)
         if (!p.event) unmodelled(fn, strf("a packet whose completion event handle %08X isn't an event", either));
     }
 
@@ -1585,14 +1605,18 @@ void set_notification_positions(rt::Context& c) {
     std::vector<Buffer::Notify> notifies;
     for (uint32_t k = 0; k < count; ++k) {
         const uint32_t offset = ld(c, list + 8 * k), handle = ld(c, list + 8 * k + 4);
-        const uint32_t event = sched::handle_object(handle);
+        const uint32_t event = sched::reference_object(handle);  // kept until the notifications are replaced
         if (!event) unmodelled(fn, strf("a notification whose event handle (%08X) isn't an open kernel object", handle));
         notifies.push_back({offset, event});
     }
     Lock lock_(ds().m);
     catch_up(c);
     Buffer& b = buffer(c, arg(c, 0), fn);
-    if (b.voice.playing()) return ret(c, kDsInvalidCall, 12);  // the original refuses a playing buffer's
+    if (b.voice.playing()) {  // the original refuses a playing buffer's
+        for (const Buffer::Notify& note : notifies) sched::dereference_object(note.event);
+        return ret(c, kDsInvalidCall, 12);
+    }
+    drop_notifies(b);
     b.notifies = std::move(notifies);
     b.notify_pos = b.voice.position_bytes();
     b.notify_playing = false;
