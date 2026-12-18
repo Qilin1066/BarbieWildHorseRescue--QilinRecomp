@@ -4,6 +4,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Kernel: NtYieldExecution (SwitchToThread) gives way to a ready thread of lower priority too, as the console's does: a thread spinning on it for such a thread's work was told "no yield" each time and the work never ran
+- Kernel: an alertable wait on an object that is already signalled returns it, with a queued APC left for the next alertable wait, as NT's waits do (it returned WAIT_IO_COMPLETION)
+- Kernel: NtQueryDirectoryFile refuses a buffer too small for an entry before resetting its event or queuing its APC, and on a short buffer gives the name's length as written; RtlTimeToTimeFields reads a time before 1601 (an unset or damaged FILETIME) as 1601-01-01 instead of stopping the game
+- `Analyse game.bat`: works from a network share; needs Git only for `-Pull`; finds a Visual Studio with the C++ compiler (and says to add it when the one installed has none) and uses Visual Studio 2026's generator when that's the one; cancelling the file picker ends quietly; `-AnyBuild` analyses another release (it stopped at the first step with exit code 4, now said plainly)
+- CI: the Android workflow's token is read-only except in the release job, a release tag must match CMakeLists.txt's version as in the other downloads, and the Gradle cache follows the Gradle version; ctest runs of one named test fail when no test matches; the x87 transcendental check fails on a driver that stops early; verify_decoder.py picks the newest LLVM by number
 - **The launcher no longer rebuilds the game at every start** (Windows and Linux downloads): `game.txt`'s list of old files to tidy away named `work/built-with.txt`, the launcher's own record of the build, so it was deleted before being checked
 - Sound: play-cursor notifications follow Stop, Play and SetCurrentPosition made between mix blocks: a Stop signalled every position past the cursor (not just the stop's), a jump every position between, and the first block after a Play none at all
 - Sound: the 60 ms cushion ahead of the sound device is put back when the game's sound starts and after the settings menu closes, so the first sounds after it don't crackle

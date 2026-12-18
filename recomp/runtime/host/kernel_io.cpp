@@ -1371,6 +1371,12 @@ void nt_query_directory_file(rt::Context& c) {
         ret(c, h ? kInvalidParameter : kInvalidHandle, 40);
         return;
     }
+    // Too small for an entry's fixed part: refused as the call's parameters
+    // are checked (NT's), before its event is reset or an APC queued.
+    if (len < 64) {
+        ret(c, kInfoLengthMismatch, 40);
+        return;
+    }
     uint32_t event_object;
     if (!begin_io_completion(c, event_object)) return;
     if (!h->scanned || restart) {
@@ -1401,10 +1407,6 @@ void nt_query_directory_file(rt::Context& c) {
     const fs::path p = h->entries[h->cursor].path();
     const std::string name = qilin::utf8_path(p.filename());
     const uint32_t need = 64 + uint32_t(name.size());
-    if (len < 64) {
-        complete_io(c, event_object, kInfoLengthMismatch, 0);
-        return;
-    }
     const uint64_t t = filetime(p), n = host_size(p);
     st(c, out, 0);
     st(c, out + 4, uint32_t(h->cursor));
@@ -1412,8 +1414,10 @@ void nt_query_directory_file(rt::Context& c) {
     st64(c, out + 40, n);
     st64(c, out + 48, (n + 0xFFF) & ~uint64_t(0xFFF));
     st(c, out + 56, attributes(p, h->device->writable));
-    st(c, out + 60, uint32_t(name.size()));
+    // The name's length as written: on a short buffer, what fitted (FastFat's),
+    // so a caller reading FileNameLength bytes stays within what it was given.
     const uint32_t fit = std::min<uint32_t>(uint32_t(name.size()), len - 64);
+    st(c, out + 60, fit);
     for (uint32_t k = 0; k < fit; ++k) rt::st8(mem(c), out + 64 + k, uint8_t(name[k]), 0);
     ++h->cursor;
     h->returned = true;

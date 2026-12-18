@@ -393,11 +393,14 @@ uint32_t wait_locked(std::unique_lock<std::mutex>& lk, std::span<const uint32_t>
                      std::optional<Clock::time_point> until, bool alertable) {
     Thread* me = t_self;
     if (!me) rt::trap(0, "a kernel wait outside a guest thread");
-    if (alertable && !me->apcs.empty()) return kStatusUserApc;
     std::ranges::copy(objects, me->objects.begin());
     me->object_count = objects.size();
     me->wait_all = all;
+    // A signalled object first, then a queued APC (as NT's waits test them):
+    // WaitForSingleObjectEx on a set event is WAIT_OBJECT_0 with an I/O
+    // completion pending too, and the APC waits for the next alertable wait.
     if (auto r = try_satisfy(me)) return *r;
+    if (alertable && !me->apcs.empty()) return kStatusUserApc;
     if (until && *until <= clock::now()) return kStatusTimeout;
     if (irql() >= kDispatchLevel) rt::trap(0, "a kernel wait at DISPATCH_LEVEL or above (a bug check on the Xbox)");
     me->alertable = alertable;
@@ -1295,7 +1298,7 @@ void nt_wait_for_multiple_objects_ex(rt::Context& c) {
 }
 
 // NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE, BOOLEAN Alertable, PLARGE_INTEGER Interval) (99)
-uint32_t yield();
+uint32_t yield(bool any_priority = false);
 void ke_delay_execution_thread(rt::Context& c) {
     const auto until = timeout_at(c, arg(c, 2));
     const bool alertable = arg(c, 0) == 1 && (arg(c, 1) & 0xFF);
@@ -1331,26 +1334,32 @@ void nt_queue_apc_thread(rt::Context& c) {
     ret(c, kStatusSuccess, 20);
 }
 
-// Another ready thread of the caller's priority or above goes first.
-uint32_t yield() {
+// Another ready thread of the caller's priority or above goes first
+// (KeDelayExecutionThread's zero wait). NtYieldExecution's gives way to
+// any ready thread (NT's KiFindReadyThread from priority 1): a thread
+// spinning on SwitchToThread for a lower one's work had NO_YIELD each time,
+// and the work never ran. The caller, still ready, has the processor back
+// at the next point the lower one can be preempted.
+uint32_t yield(bool any_priority) {
     Thread* me = t_self;
     std::unique_lock lk(s().mu);
     Thread* r = best_ready();
-    if (!me || !r || r->priority < me->priority) return kStatusNoYield;
+    if (!me || !r || r->priority < (any_priority ? 1 : me->priority)) return kStatusNoYield;
     me->running = false;
     s().current = nullptr;
     s().ready[me->priority].push_back(me);
     me->ready = true;
     me->exception_list = ld(mc(), kpcr());
     me->irql = irql();
-    dispatch();
+    if (r->priority < me->priority && !s().dpc_running) run(r);  // (dispatch would pick the caller again)
+    else dispatch();
     s().clock_cv.notify_one();
     me->cv.wait(lk, [&] { return me->running; });
     set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
     return kStatusSuccess;
 }
 // NTSTATUS NtYieldExecution(VOID) (238)
-void nt_yield_execution(rt::Context& c) { ret(c, yield(), 0); }
+void nt_yield_execution(rt::Context& c) { ret(c, yield(true), 0); }
 
 // LONG KeSetBasePriorityThread(PKTHREAD, LONG Increment) (143): the old increment.
 void ke_set_base_priority_thread(rt::Context& c) {

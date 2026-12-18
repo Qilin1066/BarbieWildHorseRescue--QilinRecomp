@@ -184,7 +184,7 @@ Code that compiles lifted C++ must link the `qilin_runtime` target (or pass `-ff
 
 ### Analysing your copy
 
-On Windows, with Visual Studio 2022 17.10 or later ("Desktop development with C++") and Git, double-click **`Analyse game.bat`**. It builds `qilin`, asks for your disc image or `default.xbe`, and writes the file list, executable summary and SHA-256, kernel imports, functions and byte accounting to `analysis-out\`, which is never committed.
+On Windows, with Visual Studio 2022 17.10 or later, or 2026 ("Desktop development with C++"), double-click **`Analyse game.bat`** (Git is needed only for `-Pull`). It builds `qilin`, asks for your disc image or `default.xbe`, and writes the file list, executable summary and SHA-256, kernel imports, functions and byte accounting to `analysis-out\`, which is never committed. Another release than the supported one is analysed with `tools\analyse-game.ps1 -AnyBuild`.
 
 ## Layout
 
