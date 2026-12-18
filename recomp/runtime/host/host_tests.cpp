@@ -1520,9 +1520,11 @@ int main() {
             CHECK(host::sched::handle_object(last_event) == event_object);
             CHECK(g.call("NtClose", {re_event}) == 0);
             CHECK(g.call("NtClose", {last_event}) == 0);
+            CHECK(host::sched::handle_object(re_event) == 0 && host::sched::handle_object(last_event) == 0);
             CHECK(g.call("NtCreateEvent", {out, event_name, 1, 1}) == 0);
             const uint32_t new_event = g.u32(out);
-            CHECK(host::sched::handle_object(new_event) != event_object);
+            // The pool can reuse the address of the event whose last handle was closed.
+            CHECK(host::sched::handle_object(new_event) != 0);
             CHECK(g.call("NtQueryEvent", {new_event, snapshot}) == 0 && g.u32(snapshot) == 1 && g.u32(snapshot + 4) == 1);
             CHECK(g.call("NtClose", {new_event}) == 0);
 
