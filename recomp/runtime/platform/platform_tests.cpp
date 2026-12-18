@@ -109,6 +109,20 @@ int main() {
         CHECK(read_file(backup, kept) && kept.contains("vsync = of"));
         CHECK(no_temporaries(edited));
     }
+    // Temporaries a crash left mid-write are removed at the next start; other
+    // files, and temporaries in subfolders, are left alone.
+    {
+        const fs::path crashed = root / "crashed";
+        fs::create_directories(crashed / "partition1");
+        std::ofstream(crashed / ".qilin.tmp.write.123.0", std::ios::binary) << "half";
+        std::ofstream(crashed / ".qilin.tmp.write.123.1", std::ios::binary) << "half";
+        std::ofstream(crashed / "keep.bin", std::ios::binary) << "keep";
+        std::ofstream(crashed / "partition1" / ".qilin.tmp.write.9.0", std::ios::binary) << "x";
+        CHECK(remove_stale_temporaries(crashed) == 2);
+        CHECK(fs::exists(crashed / "keep.bin") && fs::exists(crashed / "partition1" / ".qilin.tmp.write.9.0"));
+        CHECK(!fs::exists(crashed / ".qilin.tmp.write.123.0") && remove_stale_temporaries(crashed) == 0);
+        CHECK(remove_stale_temporaries(root / "no-such-folder") == 0);
+    }
 
     // file_store: a destination that can't be replaced isn't, and leaves no temporary.
     const fs::path blocked = root / "blocked";
@@ -218,10 +232,24 @@ int main() {
         CHECK(motors.left == 12345 && motors.right == 23456);
         input.set_rumble(false);
         CHECK(!motors.left && !motors.right);
-        input.set_rumble(true);
+        input.set_rumble(true);  // on again: what the game asked still holds
+        CHECK(motors.left == 12345 && motors.right == 23456);
         input.rumble(0, 23456, 12345);
         input.stop_rumble();  // the settings menu opening, a run ending
         CHECK(!motors.left && !motors.right);
+        input.set_rumble_strength(80);  // changed in the menu: still off while it's open
+        CHECK(!motors.left && !motors.right);
+        input.resume_rumble();  // the menu closed: the game's motors as it left them
+        CHECK(motors.left == 18764 && motors.right == 9876);
+        input.set_rumble_strength(100);
+        // Another window in front stops them; back in front, they run again.
+        SDL_Event focus{};
+        focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+        input.on_event(focus);
+        CHECK(!motors.left && !motors.right);
+        focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        input.on_event(focus);
+        CHECK(motors.left == 23456 && motors.right == 12345);
         input.rumble(0, 12345, 23456);
     }
     CHECK(!motors.left && !motors.right);  // the controllers closed

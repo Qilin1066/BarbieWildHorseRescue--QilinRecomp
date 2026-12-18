@@ -76,7 +76,12 @@ public:
     void set_rumble_strength(uint32_t percent);
     void set_stick_deadzone(uint32_t percent);
     bool focused() const { return focused_; }  // the window has the keyboard focus (always, with no window)
+    // The motors stopped while the game stands still (the settings menu, the
+    // app in the background, a run ending); resume_rumble starts again what
+    // the game last asked for, as its XInputSetState still holds it. Focus
+    // lost and regained, and rumble turned off and on, do the same by themselves.
     void stop_rumble();
+    void resume_rumble();
     // The keyboard's keys for each control (SDL's key names).
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);
     // Which of a controller's controls presses each (Settings::pad).
@@ -86,11 +91,13 @@ private:
     struct Port {
         uint32_t id = 0;  // SDL_JoystickID, 0 for none
         ::SDL_Gamepad* pad = nullptr;
-        uint16_t left = 0, right = 0;  // rumble asked for
+        uint16_t left = 0, right = 0;  // rumble asked for (the game's last, held while the motors are off)
     };
+    void apply_rumble(uint32_t port);  // the motors as asked, scaled, or off (settings, focus, paused)
     std::array<Port, kPorts> ports_{};
     bool started_ = false;
     bool rumble_on_ = true;
+    bool rumble_paused_ = false;  // stop_rumble until resume_rumble or the game's next request
     bool focused_ = true;  // the window has the keyboard focus (true with no window)
     uint32_t rumble_strength_ = 100, stick_deadzone_ = 0;
     std::array<std::vector<int>, kControlCount> keys_;  // SDL scancodes

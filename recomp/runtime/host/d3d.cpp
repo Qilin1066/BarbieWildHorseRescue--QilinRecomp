@@ -1786,6 +1786,7 @@ void park_in_background(Device& d) {
     }
     host::game_clock_pause(false);
     pause_audio(false);
+    if (d.config.input) d.config.input->resume_rumble();  // what the game had the motors doing
     d.epoch += host::clock::now() - paused;
     d.last_shown = {};
     d.frame_began = {};
@@ -1930,6 +1931,7 @@ void swap(rt::Context& c) {
         }
         host::game_clock_pause(false);
         pause_audio(false);
+        if (d.config.input) d.config.input->resume_rumble();  // the game's motors as it left them (XInputSetState holds)
         d.epoch += host::clock::now() - paused;  // (in virtual time, the pauses' time)
         d.last_shown = {};
         d.menu->restart_frame_times();
@@ -2989,13 +2991,22 @@ std::pair<uint32_t, uint32_t> surface_size(const rt::Context& c, uint32_t surf);
 // into the image, and a changed front buffer is shown again. A frame buffer
 // is watched until the Swap after its lock.
 uint32_t surface_pitch(const rt::Context& c, uint32_t surf) { return ((ld(c, surf + 16) >> 24) + 1) * 64; }
-uint64_t cpu_frame_hash(const rt::Context& c, const Device& d, uint32_t index) {
+// A frame buffer the CPU reads or writes: its memory and pitch, checked as
+// the other surface paths check theirs (a pitch narrower than a row or rows
+// past the end of guest memory stop, named, instead of reaching host memory).
+std::pair<uint32_t, uint32_t> cpu_frame_memory(const rt::Context& c, const Device& d, uint32_t index, uint32_t width, uint32_t height) {
     const uint32_t surf = d.frame_buffers[index], data = ld(c, surf + 4), pitch = surface_pitch(c, surf);
+    if (pitch < uint64_t(width) * 4 || uint64_t(data) + uint64_t(pitch) * height > c.mem_size)
+        unmodelled("the frame buffer", strf("%ux%u at %08X, pitch %u, outside guest memory", width, height, data, pitch));
+    return {data, pitch};
+}
+uint64_t cpu_frame_hash(const rt::Context& c, const Device& d, uint32_t index) {
+    const auto [data, pitch] = cpu_frame_memory(c, d, index, d.width, d.height);
     return hash_bytes(c.mem + data, size_t(pitch) * d.height);
 }
 void cpu_frame_to_guest(rt::Context& c, Device& d, uint32_t index) {
     const gfx::Image im = d.renderer->read_frame_buffer(index);
-    const uint32_t surf = d.frame_buffers[index], data = ld(c, surf + 4), pitch = surface_pitch(c, surf);
+    const auto [data, pitch] = cpu_frame_memory(c, d, index, im.width, im.height);
     for (uint32_t y = 0; y < im.height; ++y)
         for (uint32_t x = 0; x < im.width; ++x) {
             const uint8_t* p = &im.rgba[(size_t(y) * im.width + x) * 4];
@@ -3013,7 +3024,7 @@ void flush_cpu_frames(rt::Context& c, Device& d) {
         const uint64_t h = cpu_frame_hash(c, d, f.index);
         if (h == f.hash) continue;
         f.hash = h;
-        const uint32_t surf = d.frame_buffers[f.index], data = ld(c, surf + 4), pitch = surface_pitch(c, surf);
+        const auto [data, pitch] = cpu_frame_memory(c, d, f.index, d.width, d.height);
         gfx::Image im{d.width, d.height, std::vector<uint8_t>(size_t(d.width) * d.height * 4)};
         for (uint32_t y = 0; y < d.height; ++y)
             for (uint32_t x = 0; x < d.width; ++x) {
@@ -5749,7 +5760,10 @@ void load_vertex_shader_impl(rt::Context& c, const char* fn, uint32_t handle, ui
     const uint32_t obj = handle - 1;
     if (!(rt::ld8(mem(c), g_device_storage + 8, 0) & 0x10)) host::call_guest(c, 0x16A5A0, {obj, address});
     const uint32_t dwords = ld(c, obj + 0xC);
-    uint32_t program_slot = address, constant = 0;
+    // Address is a program slot (16 bytes, four words), as SelectVertexShader's
+    // start is and as draws read d.vs_program; the loads below run in words.
+    uint64_t program_word = uint64_t(address) * 4;
+    uint32_t constant = 0;
     for (uint32_t at = obj + 0x114, end = at + 4 * dwords; at < end;) {
         const uint32_t header = ld(c, at);
         const uint32_t count = header >> 18, method = header & 0xFFFFu;
@@ -5758,16 +5772,16 @@ void load_vertex_shader_impl(rt::Context& c, const char* fn, uint32_t handle, ui
             // Counted only when a word changes: a load of the same program
             // again leaves issue_draw's hash of it as it is. (Compared and
             // copied whole: the GPU's slots are one run of words.)
-            if (count && program_slot + count > 136 * 4) unmodelled(fn, "a program past the GPU's 136 slots");
+            if (count && program_word + count > 136 * 4) unmodelled(fn, strf("a program past the GPU's 136 slots (from slot %u)", address));
             static_assert(sizeof d.vs_program == 136 * 4 * 4);
             rt::check(mem(c), at, uint64_t(count) * 4, 0);
-            uint32_t* words = &d.vs_program[0][0] + program_slot;
+            uint32_t* words = &d.vs_program[0][0] + program_word;
             const uint8_t* from = mem(c).base + at;
             if (std::memcmp(words, from, size_t(count) * 4) != 0) {
                 std::memcpy(words, from, size_t(count) * 4);
                 ++d.vs_program_writes;
             }
-            program_slot += count;
+            program_word += count;
         } else if (method == 0x1EA4 && count == 1) {
             constant = ld(c, at) * 4;
         } else if (method == 0x0B80) {

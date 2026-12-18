@@ -236,10 +236,12 @@ void Input::detach(uint32_t id) {
 
 void Input::on_event(const SDL_Event& e) {
     // The keyboard still follows focus if gamepad initialization failed.
-    if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) focused_ = true;
-    else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
-        stop_rumble();
-        focused_ = false;
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        // The motors off while another window is in front, and on again as
+        // the game left them when this one is back.
+        focused_ = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+        for (uint32_t n = 0; n < kPorts; ++n)
+            if (ports_[n].left || ports_[n].right) apply_rumble(n);
     }
     if (!started_) return;
     if (e.type == SDL_EVENT_GAMEPAD_ADDED) attach(uint32_t(e.gdevice.which));
@@ -362,13 +364,19 @@ void Input::set_keys(const std::vector<std::string> (&names)[kControlCount]) {
 }
 
 void Input::stop_rumble() {
+    rumble_paused_ = true;
 #ifdef _WIN32
     xinput().stop_rumble();
 #endif
-    for (Port& port : ports_) {
-        port.left = port.right = 0;
+    for (Port& port : ports_)
         if (port.pad) SDL_RumbleGamepad(port.pad, 0, 0, 0);
-    }
+}
+
+void Input::resume_rumble() {
+    if (!rumble_paused_) return;
+    rumble_paused_ = false;
+    for (uint32_t n = 0; n < kPorts; ++n)
+        if (ports_[n].left || ports_[n].right) apply_rumble(n);
 }
 
 void Input::set_rumble_strength(uint32_t percent) {
@@ -377,7 +385,7 @@ void Input::set_rumble_strength(uint32_t percent) {
     rumble_strength_ = strength;
     for (uint32_t index = 0; index < kPorts; ++index) {
         const Port& port = ports_[index];
-        if (port.left || port.right) rumble(index, port.left, port.right);
+        if (port.left || port.right) apply_rumble(index);
     }
 }
 void Input::set_stick_deadzone(uint32_t percent) { stick_deadzone_ = std::min(percent, 50u); }
@@ -395,20 +403,28 @@ void stick_dead_zone(int16_t* x, int16_t* y, uint32_t percent) {
 }
 
 void Input::set_rumble(bool on) {
+    if (rumble_on_ == on) return;
     rumble_on_ = on;
-    if (!on) stop_rumble();
+    for (uint32_t n = 0; n < kPorts; ++n)
+        if (ports_[n].left || ports_[n].right) apply_rumble(n);
 }
 
 void Input::rumble(uint32_t port, uint16_t left, uint16_t right) {
     if (port >= kPorts) return;
     Port& slot = ports_[port];
-    if (!rumble_on_ || !focused_) left = right = 0;
-    const auto scale = [&](uint16_t speed) { return uint16_t(uint32_t(speed) * rumble_strength_ / 100); };
+    rumble_paused_ = false;  // the game is running again: it asks
+    slot.left = left;
+    slot.right = right;
+    apply_rumble(port);
+}
+
+void Input::apply_rumble(uint32_t port) {
+    Port& slot = ports_[port];
+    const bool on = rumble_on_ && focused_ && !rumble_paused_;
+    const auto scale = [&](uint16_t speed) { return on ? uint16_t(uint32_t(speed) * rumble_strength_ / 100) : uint16_t(0); };
 #ifdef _WIN32
     if (!any_sdl_pad()) {
-        if (!xinput().vibrate(port, scale(left), scale(right))) left = right = 0;
-        slot.left = left;
-        slot.right = right;
+        xinput().vibrate(port, scale(slot.left), scale(slot.right));
         return;
     }
 #endif
@@ -418,12 +434,7 @@ void Input::rumble(uint32_t port, uint16_t left, uint16_t right) {
     // allows (its longest, about 65 s) rather than ending after a moment:
     // a game that starts the motors and stops them later felt only a tap.
     constexpr uint32_t kUntilChanged = 0xFFFF;
-    if (SDL_RumbleGamepad(slot.pad, scale(left), scale(right), kUntilChanged)) {
-        slot.left = left;
-        slot.right = right;
-    } else {
-        slot.left = slot.right = 0;
-    }
+    SDL_RumbleGamepad(slot.pad, scale(slot.left), scale(slot.right), kUntilChanged);
 }
 
 PadState map_pad(const std::array<int32_t, kControlCount>& raw, const PadMap& pad) {
