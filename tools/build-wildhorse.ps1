@@ -106,13 +106,24 @@ function Add-Tool([string]$name, [string[]]$folders) {
 if ($onWindows) {
     $vs = ""
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) { $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
+    $vsAny = ""
+    $vsLine = ""
+    if (Test-Path -LiteralPath $vswhere) {
+        # One with the C++ compiler ('Desktop development with C++'), as
+        # analyse-game.ps1 finds it: an install without it found first only
+        # failed later, in CMake.
+        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+        $vsLine = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property catalog_productLineVersion | Select-Object -First 1
+        if (-not $vs) { $vsAny = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
+    }
     $ide = if ($vs) { Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft" } else { "" }
     $haveCmake = Add-Tool "cmake" @($(if ($ide) { Join-Path $ide "CMake\CMake\bin" }), (Join-Path $env:ProgramFiles "CMake\bin"))
     $haveGit = Add-Tool "git" @((Join-Path $env:ProgramFiles "Git\cmd"), $(if ($ide) { Join-Path $ide "TeamFoundation\Team Explorer\Git\cmd" }))
+    if (-not $vs -and $vsAny) { throw "Visual Studio ($vsAny) has no C++ compiler. In the Visual Studio Installer, add 'Desktop development with C++'." }
     if (-not $vs) { throw "Visual Studio 2022 wasn't found. Install it (the free Community edition) with 'Desktop development with C++'." }
     if (-not $haveCmake) { throw "CMake wasn't found. In the Visual Studio Installer, add 'C++ CMake tools for Windows'." }
-    if (-not $haveGit) { throw "Git wasn't found. Install Git for Windows (git-scm.com), or add 'Git for Windows' in the Visual Studio Installer." }
+    # Only -Pull uses Git: the build doesn't, so a player without it can still build and play.
+    if ($Pull -and -not $haveGit) { throw "Git wasn't found (-Pull uses it). Install Git for Windows (git-scm.com), or add 'Git for Windows' in the Visual Studio Installer." }
 } elseif (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
     throw "CMake isn't installed."
 }
@@ -153,7 +164,12 @@ Set-Content -LiteralPath $discFile -Value $Disc -Encoding UTF8
 
 # The recompiler first, then the lift, then the game from the lifted code.
 $configure = @("-S", $root, "-B", $build, "-DQILIN_GEN_DIR=$gen")
-if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
+if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) {
+    # The generator of the Visual Studio found (2026's is 18): naming 2022's
+    # with only 2026 installed failed to configure.
+    $generator = if ($vsLine -eq "2026") { "Visual Studio 18 2026" } else { "Visual Studio 17 2022" }
+    $configure += @("-G", $generator, "-A", "x64")
+}
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 [System.IO.Directory]::CreateDirectory($gen) | Out-Null
 Invoke-Step "Configuring" "cmake" $configure

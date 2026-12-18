@@ -91,7 +91,10 @@ if ($Pull) {
 
 # Your copy of the game: the one used last, else ask. (Paths taken as they
 # are: a project or game folder with [ or ] in its name isn't a wildcard.)
-if (-not $Game -and -not $ChooseGame -and (Test-Path -LiteralPath $gameFile)) { $Game = (Get-Content -LiteralPath $gameFile -Raw).Trim() }
+if (-not $Game -and -not $ChooseGame -and (Test-Path -LiteralPath $gameFile)) {
+    # [string]: an empty file reads as $null, and .Trim() on it stopped every run before the file dialog.
+    $Game = ([string](Get-Content -LiteralPath $gameFile -Raw)).Trim()
+}
 if (-not $Game -or -not (Test-Path -LiteralPath $Game)) {
     if ($Game) { Write-Host "$Game isn't there any more: choose your copy again." -ForegroundColor Yellow }
     if (-not $onWindows) { throw "give your copy of the game with -Game <path>" }
@@ -105,6 +108,9 @@ if (-not $Game -or -not (Test-Path -LiteralPath $Game)) {
     }
     $Game = $dialog.FileName
 }
+# Remembered as a full path: a relative one given with -Game was later read
+# against the project folder (the .bat runs from there), not where it was typed.
+$Game = (Resolve-Path -LiteralPath $Game).ProviderPath
 
 $configure = @("-S", $root, "-B", $build)
 if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) {

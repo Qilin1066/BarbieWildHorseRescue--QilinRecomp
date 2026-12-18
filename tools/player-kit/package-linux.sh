@@ -85,7 +85,10 @@ done
 # What the launcher needs to know about the game (games.sh), and the
 # compiler: the bundled zig, run as `zig c++`.
 write_game_txt "$pkg/kit/game.txt" "$exe" "toolchain/zig/zig" "c++"
-fill "$here/README-linux.txt.in" | sed "s|@EXE_LINUX@|$exe|g" > "$pkg/README.txt"
+# Not piped: sh has no pipefail, and a failed fill (a missing template) left an empty README.
+fill "$here/README-linux.txt.in" > "$pkg/README.txt.in"
+sed "s|@EXE_LINUX@|$exe|g" "$pkg/README.txt.in" > "$pkg/README.txt"
+rm "$pkg/README.txt.in"
 printf '%s\n' "$version" > "$pkg/kit/VERSION"
 python3 "$here/launcher/make_icon.py" --png "$pkg/kit/icon.png"   # the menu entry's
 

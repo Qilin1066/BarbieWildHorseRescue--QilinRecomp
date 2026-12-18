@@ -175,6 +175,10 @@ def main():
         check(p, reach, dis, hard, benign, stats)
     for k, v in stats.items():
         print(f"{k}: {v} instructions checked")
+    for p, reach in files:
+        if not stats["reachable" if reach else "linear"]:
+            # An empty listing (qilin insns failed after making its -o file) checked nothing.
+            sys.exit(f"FAIL: no instructions in {p}")
     if benign:
         print(f"linear sweep: {sum(len(v) for v in benign.values())} known-benign disagreements "
               "(bytes that are data, not reachable code):")

@@ -1201,6 +1201,8 @@ def main():
     if args.test:
         want = {int(x, 16) for x in args.test.split(",")}
         funcs = [f for f in funcs if f in want]
+        if not funcs:
+            sys.exit(f"--test: none of {args.test} is a lifted function's address (functions: 0 would pass)")
     if args.limit:
         funcs = funcs[:args.limit]
     # Chunks of functions, each in a fresh process: the emulators' translation

@@ -46,7 +46,10 @@ cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
 # What the launcher needs to know about the game (games.sh), and the
 # compiler: the bundled llvm-mingw.
 GAME_TXT_CRLF=1 GAME_TXT_XBOX_IMAGES=1 write_game_txt "$pkg/kit/game.txt" "$EXE" "toolchain/bin/x86_64-w64-mingw32-clang++.exe"
-fill "$here/README.txt.in" | sed 's/$/\r/' > "$pkg/README.txt"
+# Not piped: sh has no pipefail, and a failed fill (a missing template) left an empty README.
+fill "$here/README.txt.in" > "$pkg/README.txt.lf"
+sed 's/$/\r/' "$pkg/README.txt.lf" > "$pkg/README.txt"
+rm "$pkg/README.txt.lf"
 printf '%s\n' "$version" > "$pkg/kit/VERSION"
 
 # Every licence of what's included, by component.

@@ -242,9 +242,15 @@ include(tools/player-kit/launcher/launcher.cmake)
 set(QILIN_TEST_XBE ${CMAKE_BINARY_DIR}/synthetic.xbe)
 add_test(NAME qilin_tool_write_xbe COMMAND qilin_tests --write-xbe ${QILIN_TEST_XBE})
 set_tests_properties(qilin_tool_write_xbe PROPERTIES FIXTURES_SETUP qilin_xbe_file)
+# Each must exit with its status (0, or qilin_tool_failure's) and print what's expected:
+# PASS_REGULAR_EXPRESSION alone ignores the exit code.
+function(qilin_tool_failure name status expect)
+    add_test(NAME qilin_tool_${name} COMMAND ${CMAKE_COMMAND} "-DEXPECT=${expect}" "-DSTATUS=${status}"
+             -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/expect_output.cmake -- $<TARGET_FILE:qilin> ${ARGN})
+    set_tests_properties(qilin_tool_${name} PROPERTIES FIXTURES_REQUIRED qilin_xbe_file)
+endfunction()
 function(qilin_tool_test name expect)
-    add_test(NAME qilin_tool_${name} COMMAND qilin ${ARGN})
-    set_tests_properties(qilin_tool_${name} PROPERTIES FIXTURES_REQUIRED qilin_xbe_file PASS_REGULAR_EXPRESSION "${expect}")
+    qilin_tool_failure(${name} 0 "${expect}" ${ARGN})
 endfunction()
 qilin_tool_test(info "sha256: [0-9a-f]+" info ${QILIN_TEST_XBE} --any-build)
 qilin_tool_test(imports "AvGetSavedDataAddress" imports ${QILIN_TEST_XBE} --any-build)
@@ -252,11 +258,11 @@ qilin_tool_test(cfg "functions" cfg ${QILIN_TEST_XBE} --any-build)
 qilin_tool_test(align "\\.text" align ${QILIN_TEST_XBE} --any-build)
 qilin_tool_test(lift "lifted [0-9]+ of [0-9]+ functions" lift ${QILIN_TEST_XBE} --out ${CMAKE_BINARY_DIR}/synthetic-gen --any-build)
 # Unknown bytes in a lifted region are an error: the synthetic XBE has seven.
-qilin_tool_test(coverage "unknown bytes in lifted regions: [1-9]" coverage ${QILIN_TEST_XBE} --list --any-build)
+qilin_tool_failure(coverage 3 "unknown bytes in lifted regions: [1-9]" coverage ${QILIN_TEST_XBE} --list --any-build)
 # An executable that is not the supported build is refused unless --any-build is given.
-qilin_tool_test(other_build "this is not the supported build" info ${QILIN_TEST_XBE})
+qilin_tool_failure(other_build 4 "this is not the supported build" info ${QILIN_TEST_XBE})
 # Not an XBE and not a disc image: refused, with the reason.
-qilin_tool_test(not_a_game "not an Xbox disc image" info ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE)
+qilin_tool_failure(not_a_game 1 "not an Xbox disc image" info ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE)
 
 # x87 transcendentals: fast paths against slow paths on each CI platform's compiler and CPU.
 add_executable(qilin_x87_consistency tools/check/x87/consistency.cpp)
@@ -419,7 +425,8 @@ target_link_libraries(qilin_settings_tests PRIVATE qilin_platform qilin_warnings
 add_test(NAME qilin_settings_tests COMMAND qilin_settings_tests)
 # The scripts a player double-clicks through the .bat files, parsed on every
 # machine with PowerShell: a syntax error there is found here, not by a player.
-find_program(QILIN_POWERSHELL NAMES pwsh powershell)
+# Windows PowerShell 5.1 first, as players run them (pwsh 7 takes syntax 5.1 doesn't, ?? and &&).
+find_program(QILIN_POWERSHELL NAMES powershell pwsh NAMES_PER_DIR)
 if(QILIN_POWERSHELL)
     add_test(NAME qilin_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
              -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
