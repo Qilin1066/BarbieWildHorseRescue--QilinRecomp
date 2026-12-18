@@ -18,6 +18,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
 
 // Import the player's extracted Xbox disc and build the game on the device.
 public final class LauncherActivity extends Activity {
@@ -74,9 +76,12 @@ public final class LauncherActivity extends Activity {
             "Import the extracted files from your own USA Xbox disc. Connect a game controller to play."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
-            if (!logFile().isFile()) { message("No log yet", "Start the game first."); return; }
+            boolean any = false;
+            for (File file : logFiles()) any |= file.isFile();
+            if (!any) { message("No log yet", "Start the game first."); return; }
             startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
-                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile().getName()), EXPORT_LOG);
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .putExtra(Intent.EXTRA_TITLE, getString(R.string.qilin_game) + "-troubleshooting.log"), EXPORT_LOG);
         });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
@@ -103,11 +108,12 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> { building = false; update(); status.setText(shown); });
         }, "self-test").start();
     }
-    private File logFile() {
-        File buildLog = DeviceBuild.log(this);
-        if (buildLog.isFile()) return buildLog;
+    // What a report needs, in one file: the game's log, the run before's, and the build's. (Only
+    // the build's was saved once there was one, so never the game's after a build.)
+    private File[] logFiles() {
         String game = getString(R.string.qilin_game);
-        return new File(getFilesDir(), "qilin/" + game + "/" + game + ".log");
+        File data = new File(getFilesDir(), "qilin/" + game);
+        return new File[] { new File(data, game + ".log"), new File(data, game + ".old.log"), DeviceBuild.log(this) };
     }
     private void update() {
         choose.setEnabled(!copying && !building);
@@ -147,6 +153,30 @@ public final class LauncherActivity extends Activity {
         return DocumentTree.copy(getContentResolver(), tree, id, into, copied, true, 64L << 20,
             total -> runOnUiThread(() -> status.setText("Preparing your game… " + (total >> 20) + " MB copied")));
     }
+    // The disc is checked from its default.xbe before the whole of it (hundreds of MB) is copied:
+    // another folder, or another game's disc, is said at once. The check reads default.xbe and
+    // that the disc's folders are there, so it is given those (empty) beside a copy of it.
+    private void checkBeforeCopying(Uri tree, String root) throws IOException, InterruptedException {
+        DocumentTree.Entry xbe = null;
+        List<String> folders = new ArrayList<>();
+        for (DocumentTree.Entry entry : DocumentTree.children(getContentResolver(), tree, root, true)) {
+            if (entry.folder) folders.add(entry.name);
+            else if (entry.name.equalsIgnoreCase("default.xbe")) xbe = entry;
+        }
+        if (xbe == null) throw new IOException("Choose the extracted Xbox disc folder containing default.xbe.");
+        File check = new File(getCacheDir(), "disc-check");
+        DeviceBuild.clearTree(check.toPath());
+        try {
+            if (!check.mkdirs()) throw new IOException("Cannot make " + check + ".");
+            for (String name : folders)
+                if (!new File(check, name).mkdir()) throw new IOException("Cannot make " + name + " in " + check + ".");
+            DocumentTree.copyFile(getContentResolver(), tree, xbe, new File(check, "default.xbe"), 0, Long.MAX_VALUE,
+                copied -> {}, new byte[1 << 20]);
+            DeviceBuild.checkDisc(this, check);
+        } finally {
+            DeviceBuild.clearTree(check.toPath());
+        }
+    }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
@@ -157,18 +187,27 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {
             try {
                 if (request == IMPORT) {
+                    String root = DocumentsContract.getTreeDocumentId(uri);
+                    checkBeforeCopying(uri, root);
                     DeviceBuild.importImage(this, importDestination(this), "disc.importing", temporary -> {
-                        copyTree(uri, DocumentsContract.getTreeDocumentId(uri), temporary, 0);
+                        copyTree(uri, root, temporary, 0);
                         if (!complete(temporary))
                             throw new IOException("Choose the extracted Xbox disc folder containing default.xbe.");
                         DeviceBuild.checkDisc(this, temporary);
                     });
                 } else if (request == EXPORT_LOG) {
-                    try (InputStream in = new FileInputStream(logFile());
-                         OutputStream out = getContentResolver().openOutputStream(uri)) {
+                    try (OutputStream out = getContentResolver().openOutputStream(uri)) {
                         if (out == null) throw new IOException("Cannot write the log.");
-                        byte[] buffer = new byte[65536]; int n;
-                        while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                        byte[] buffer = new byte[65536];
+                        for (File file : logFiles()) {
+                            if (!file.isFile()) continue;
+                            out.write(("==== " + file.getName() + " (" + new java.util.Date(file.lastModified()) + ") ====\n")
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            try (InputStream in = new FileInputStream(file)) {
+                                for (int n; (n = in.read(buffer)) != -1;) out.write(buffer, 0, n);
+                            }
+                            out.write('\n');
+                        }
                     }
                 }
                 runOnUiThread(() -> { copying = false; update(); });

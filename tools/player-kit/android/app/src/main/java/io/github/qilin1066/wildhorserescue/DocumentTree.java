@@ -68,22 +68,29 @@ final class DocumentTree {
                     copied = copy(resolver, tree, entry.id, output, copied, ignoreHidden, interval, progress, ancestors, buffer);
                     continue;
                 }
-                Uri document = DocumentsContract.buildDocumentUriUsingTree(tree, entry.id);
-                try (InputStream input = resolver.openInputStream(document)) {
-                    if (input == null) throw new IOException("Cannot open " + entry.name + ".");
-                    try (OutputStream stream = Files.newOutputStream(output.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                        for (int size; (size = input.read(buffer)) != -1;) {
-                            stream.write(buffer, 0, size);
-                            long before = copied / interval;
-                            copied += size;
-                            if (copied / interval != before) progress.accept(copied);
-                        }
-                    }
-                }
+                copied = copyFile(resolver, tree, entry, output, copied, interval, progress, buffer);
             }
             return copied;
         } finally {
             ancestors.remove(parent);
         }
+    }
+
+    // One file of the tree to `output` (which mustn't exist yet).
+    static long copyFile(ContentResolver resolver, Uri tree, Entry entry, File output, long copied, long interval,
+                         LongConsumer progress, byte[] buffer) throws IOException {
+        Uri document = DocumentsContract.buildDocumentUriUsingTree(tree, entry.id);
+        try (InputStream input = resolver.openInputStream(document)) {
+            if (input == null) throw new IOException("Cannot open " + entry.name + ".");
+            try (OutputStream stream = Files.newOutputStream(output.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                for (int size; (size = input.read(buffer)) != -1;) {
+                    stream.write(buffer, 0, size);
+                    long before = copied / interval;
+                    copied += size;
+                    if (copied / interval != before) progress.accept(copied);
+                }
+            }
+        }
+        return copied;
     }
 }

@@ -29,10 +29,16 @@ import java.util.zip.ZipInputStream;
 
 final class DeviceBuild {
     // The CPU the app's libraries were installed for: ARM64 on a phone, x86_64 in CI's emulator
-    // (the self-test APK). Everything the build compiles and links is for that CPU.
-    private static final boolean X86_64 = System.getProperty("os.arch", "").contains("x86_64");
-    private static final String TRIPLE = X86_64 ? "x86_64-linux-android" : "aarch64-linux-android";
-    private static final String PLATFORM = TRIPLE + "33";
+    // (the self-test APK). Everything the build compiles and links is for that CPU. Read from where
+    // the system put the libraries (lib/arm64 or lib/x86_64), not from os.arch, which is the
+    // device's own: an x86_64 device running the ARM64 app translated (a Chromebook, an emulator
+    // with ARM translation) built for x86_64 with ARM64 tools and a kit for ARM64.
+    private static boolean x86_64(Context context) {
+        return new File(context.getApplicationInfo().nativeLibraryDir).getName().equals("x86_64");
+    }
+    private static String triple(Context context) {
+        return x86_64(context) ? "x86_64-linux-android" : "aarch64-linux-android";
+    }
 
     private DeviceBuild() {}
 
@@ -82,9 +88,9 @@ final class DeviceBuild {
         }
     }
 
-    private static boolean kitComplete(Path kit) {
+    private static boolean kitComplete(Context context, Path kit) {
         return presentFile(kit.resolve("runtime.a")) && presentFile(kit.resolve("builtins.a")) &&
-               presentFile(kit.resolve("sysroot/usr/lib").resolve(TRIPLE).resolve("33/crtbegin_so.o")) &&
+               presentFile(kit.resolve("sysroot/usr/lib").resolve(triple(context)).resolve("33/crtbegin_so.o")) &&
                Files.isDirectory(kit.resolve("sysroot/usr/include/c++/v1")) &&
                Files.isDirectory(kit.resolve("clang/include")) && Files.isDirectory(kit.resolve("include"));
     }
@@ -97,7 +103,7 @@ final class DeviceBuild {
     private static void unpack(Context context, Path kit) throws IOException {
         Path marker = kit.resolve("apk-version");
         String version = kitId(context);
-        if (presentFile(marker) && readText(marker).equals(version) && kitComplete(kit)) return;
+        if (presentFile(marker) && readText(marker).equals(version) && kitComplete(context, kit)) return;
         // An interrupted extraction or an APK update can leave files the new kit no longer supplies.
         clearTree(kit);
         try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(
@@ -113,7 +119,7 @@ final class DeviceBuild {
                 }
             }
         }
-        if (!kitComplete(kit)) throw new IOException("The compiler kit is incomplete. Reinstall the app.");
+        if (!kitComplete(context, kit)) throw new IOException("The compiler kit is incomplete. Reinstall the app.");
         writeText(marker, version);
     }
 
@@ -263,7 +269,7 @@ final class DeviceBuild {
         });
     }
 
-    private static void clearTree(Path root) throws IOException {
+    static void clearTree(Path root) throws IOException {
         if (Files.notExists(root, LinkOption.NOFOLLOW_LINKS)) return;
         Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
@@ -297,17 +303,19 @@ final class DeviceBuild {
     private static Path compileAndLink(Context context, Path kit, Path stage, Path generated, List<Path> sources,
             Consumer<String> progress) throws IOException, InterruptedException {
         String clang = tool(context, "qilin_clang").getPath();
+        final String abi = triple(context), platform = abi + "33";
+        final boolean x86 = x86_64(context);
         Path include = kit.resolve("sysroot/usr/include");
         List<String> objects = new ArrayList<>();
         for (int i = 0; i < sources.size(); ++i) {
             Path source = sources.get(i);
             String object = stage.resolve("chunk-" + i + ".o").toString();
             progress.accept("Compiling " + (i + 1) + " of " + sources.size() + " files…");
-            List<String> compile = new ArrayList<>(List.of(clang, "clang", "--target=" + PLATFORM,
+            List<String> compile = new ArrayList<>(List.of(clang, "clang", "--target=" + platform,
                 "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc",
                 "-isystem", include.resolve("c++/v1").toString(),
                 "-isystem", kit.resolve("clang/include").toString(),
-                "-isystem", include.resolve(TRIPLE).toString(), "-isystem", include.toString(),
+                "-isystem", include.resolve(abi).toString(), "-isystem", include.toString(),
                 "-I", kit.resolve("include").toString(), "-I", generated.toString()));
             compile.addAll(DeviceRecipe.compilerFlags());
             compile.addAll(List.of("-c", source.toString(), "-o", object));
@@ -315,12 +323,12 @@ final class DeviceBuild {
             objects.add(object);
         }
         progress.accept("Linking the game runtime…");
-        Path abiLib = kit.resolve("sysroot/usr/lib").resolve(TRIPLE);
+        Path abiLib = kit.resolve("sysroot/usr/lib").resolve(abi);
         Path apiLib = abiLib.resolve("33");
         Path output = stage.resolve("libmain.so");
-        List<String> link = new ArrayList<>(List.of(clang, "ld.lld", "-m", X86_64 ? "elf_x86_64" : "aarch64linux",
+        List<String> link = new ArrayList<>(List.of(clang, "ld.lld", "-m", x86 ? "elf_x86_64" : "aarch64linux",
             "-shared", "--no-undefined", "--eh-frame-hdr"));
-        if (!X86_64) link.add("--fix-cortex-a53-843419");
+        if (!x86) link.add("--fix-cortex-a53-843419");
         link.addAll(List.of("-z", "now", "-z", "relro", "-z", "max-page-size=16384", "-soname", "libmain.so",
             "-o", output.toString(), apiLib.resolve("crtbegin_so.o").toString()));
         link.addAll(objects);
