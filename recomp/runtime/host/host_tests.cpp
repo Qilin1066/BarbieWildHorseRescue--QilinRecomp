@@ -1213,7 +1213,7 @@ int main() {
         host::set_memory_map(map);
         host::vm().init(g.ram.get(), 0x10000, 0x80000);
         host::init_main_thread(g.c, map.kpcr(), map.kthread(), map.stack_top(), 0x10000, 0);
-        constexpr uint32_t return_thread = 0x12340000, exit_thread = 0x12340004, abandon_mutants = 0x12340008;
+        constexpr uint32_t return_thread = 0x12340000, exit_thread = 0x12340004, abandon_mutants = 0x12340008, wait_event = 0x12340010;
         host::sched::init_main(g.c, map.kthread(),
             [](rt::Context& thread_context, uint32_t fn, std::initializer_list<uint32_t> args) {
                 if (fn == return_thread) return;
@@ -1230,6 +1230,11 @@ int main() {
                     rt::call_unlifted(thread_context, host::kernel_addr(api->ordinal));
                     return thread_context.eax;
                 };
+                if (fn == wait_event) {
+                    CHECK(call_kernel("NtWaitForSingleObject", {*args.begin(), 0, 0}) == 0);
+                    g_io_completion = {fn};
+                    return;
+                }
                 if (fn == abandon_mutants) {
                     const uint32_t handles = *args.begin();
                     const uint32_t existing = rt::ld32(mem, handles + 4, 0);
@@ -1516,6 +1521,25 @@ int main() {
             CHECK(g.call("NtWaitForSingleObject", {worker, 0, 0}) == 0 && g.call("NtClose", {worker}) == 0);
             CHECK(g.call("NtYieldExecution", {}) == 0x40000024);  // nothing ready: STATUS_NO_YIELD_PERFORMED
             g_io_completion.clear();
+        }
+        {
+            // A suspended waiter takes nothing: the sync event set meanwhile
+            // stays set, and goes to it when it's resumed.
+            const uint32_t snapshot = g.alloc(8);
+            CHECK(g.call("NtCreateEvent", {out, 0, 1, 0}) == 0);
+            const uint32_t sync_event = g.u32(out);
+            CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, wait_event, sync_event, 0, 0, 0}) == 0);
+            const uint32_t waiter = g.u32(out);
+            CHECK(g.call("KeDelayExecutionThread", {0, 0, immediate}) == 0);  // it runs, and waits
+            CHECK(g.call("NtSuspendThread", {waiter, previous}) == 0 && g.u32(previous) == 0);
+            CHECK(g.call("NtSetEvent", {sync_event, previous}) == 0);
+            CHECK(g.call("NtQueryEvent", {sync_event, snapshot}) == 0 && g.u32(snapshot + 4) == 1 && g_io_completion.empty());
+            CHECK(g.call("NtResumeThread", {waiter, previous}) == 0 && g.u32(previous) == 1);
+            CHECK(g.call("NtQueryEvent", {sync_event, snapshot}) == 0 && g.u32(snapshot + 4) == 0);
+            CHECK(g.call("NtWaitForSingleObject", {waiter, 0, 0}) == 0);
+            CHECK(g_io_completion == std::vector<uint32_t>({wait_event}));
+            g_io_completion.clear();
+            CHECK(g.call("NtClose", {waiter}) == 0 && g.call("NtClose", {sync_event}) == 0);
         }
         const uint32_t mutant_handles = g.alloc(8);
         CHECK(g.call("NtCreateMutant", {mutant_handles + 4, 0, 0}) == 0);

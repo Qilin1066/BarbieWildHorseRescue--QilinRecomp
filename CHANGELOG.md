@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Kernel: a thread suspended while waiting takes nothing it waits on (a sync event set meanwhile went to it and was lost to the other waiters); it gets it when resumed
 - Android build: `build-android-apk.sh` takes SDL from a local checkout when CMake was given one (`FETCHCONTENT_SOURCE_DIR_SDL3`), as the licence step already did; `tools/fsr3_sdk.py` downloads DXC again when its extraction was cut short instead of using it broken
 - Kernel: NtYieldExecution (SwitchToThread) gives way to a ready thread of lower priority too, as the console's does: a thread spinning on it for such a thread's work was told "no yield" each time and the work never ran
 - Kernel: an alertable wait on an object that is already signalled returns it, with a queued APC left for the next alertable wait, as NT's waits do (it returned WAIT_IO_COMPLETION)

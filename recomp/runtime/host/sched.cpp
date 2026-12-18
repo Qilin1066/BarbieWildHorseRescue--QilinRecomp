@@ -371,6 +371,10 @@ void signalled_changed(int increment = 0) {
         again = false;
         for (auto it = s().waiting.begin(); it != s().waiting.end(); ++it) {
             Thread* t = *it;
+            // A suspended waiter takes nothing (NT breaks its wait for the
+            // suspension): a sync event set while it's suspended goes to
+            // another waiter, or stays set, and it waits again on resume.
+            if (t->suspend) continue;
             if (auto r = try_satisfy(t)) {
                 t->result = *r;
                 t->waiting = false;
@@ -1416,7 +1420,10 @@ void nt_resume_thread(rt::Context& c) {
     Thread* t = thread_of(o);
     if (!t) return ret(c, kStatusTypeMismatch, 8);
     if (pp) st(c, pp, uint32_t(t->suspend));
-    if (t->suspend && --t->suspend == 0 && !t->waiting && !t->terminated && !t->running) make_ready(t);
+    if (t->suspend && --t->suspend == 0) {
+        if (t->waiting) signalled_changed();  // what was signalled while it was suspended
+        else if (!t->terminated && !t->running) make_ready(t);
+    }
     ret(c, kStatusSuccess, 8);
 }
 
