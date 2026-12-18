@@ -11,13 +11,56 @@
 #include <utility>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <sstream>
+#include <vector>
 
 #include "file_store.hpp"
 #include "path.hpp"
 
 namespace qilin::platform {
 namespace {
+
+// Text with a UTF-16 byte-order mark (FF FE little-endian, FE FF big),
+// as UTF-8; anything else as it is.
+std::string from_utf16(const std::string& text) {
+    if (text.size() < 2) return text;
+    const auto byte = [&](size_t i) { return static_cast<unsigned char>(text[i]); };
+    const bool little = byte(0) == 0xFF && byte(1) == 0xFE, big = byte(0) == 0xFE && byte(1) == 0xFF;
+    if (!little && !big) return text;
+    std::string out;
+    const auto unit = [&](size_t i) -> uint32_t { return little ? byte(i) | byte(i + 1) << 8 : byte(i) << 8 | byte(i + 1); };
+    for (size_t i = 2; i + 1 < text.size(); i += 2) {
+        uint32_t c = unit(i);
+        if (c >= 0xD800 && c <= 0xDBFF && i + 3 < text.size() && unit(i + 2) >= 0xDC00 && unit(i + 2) <= 0xDFFF) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (unit(i + 2) - 0xDC00);
+            i += 2;
+        } else if (c >= 0xD800 && c <= 0xDFFF) {
+            c = 0xFFFD;
+        }
+        if (c < 0x80) {
+            out += char(c);
+        } else if (c < 0x800) {
+            out += char(0xC0 | c >> 6), out += char(0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+            out += char(0xE0 | c >> 12), out += char(0x80 | (c >> 6 & 0x3F)), out += char(0x80 | (c & 0x3F));
+        } else {
+            out += char(0xF0 | c >> 18), out += char(0x80 | (c >> 12 & 0x3F)), out += char(0x80 | (c >> 6 & 0x3F)),
+                out += char(0x80 | (c & 0x3F));
+        }
+    }
+    return out;
+}
+
+// Settings files that exist but couldn't be read (another user's, a lock,
+// a cloud placeholder not yet downloaded): never replaced by this run's
+// defaults, which would lose every setting in them.
+std::mutex g_unreadable_mutex;
+std::vector<std::filesystem::path> g_unreadable;
+bool unreadable(const std::filesystem::path& path) {
+    std::lock_guard lock(g_unreadable_mutex);
+    return std::ranges::find(g_unreadable, path) != g_unreadable.end();
+}
 
 struct ControlInfo {
     const char* name;
@@ -359,7 +402,12 @@ std::string settings_text(const Settings& s) {
 
 Settings parse_settings(const std::string& text, std::vector<std::string>& warnings) {
     Settings s = default_settings();
-    std::istringstream in(text.starts_with("\xef\xbb\xbf") ? text.substr(3) : text);  // a byte-order mark from an editor
+    // A file an editor saved as UTF-16 (Notepad's "Unicode"), read as the
+    // UTF-8 it says; and old Mac line ends (CR alone) as lines.
+    std::string utf8 = text.starts_with("\xef\xbb\xbf") ? text.substr(3) : from_utf16(text);  // a byte-order mark from an editor
+    for (size_t at = 0; (at = utf8.find('\r', at)) != std::string::npos; ++at)
+        if (at + 1 >= utf8.size() || utf8[at + 1] != '\n') utf8[at] = '\n';
+    std::istringstream in(utf8);
     std::string line, section;
     bool fsr3_on = false;  // antialiasing = fsr3, in fsr3_mode
     Settings::Fsr3 fsr3_mode = Settings::Fsr3::Native;
@@ -545,18 +593,32 @@ Settings load_settings(const std::filesystem::path& folder) {
         }
         // Another process may have published its settings while this one started.
         if (!read_file(path, text)) {
-            std::printf("qilin_run: can't read or initialize the settings at %s; using defaults\n",
-                        qilin::utf8_path(path).c_str());
+            const bool there = std::filesystem::symlink_status(path, ec).type() != std::filesystem::file_type::not_found;
+            if (there) {
+                std::lock_guard lock(g_unreadable_mutex);
+                g_unreadable.push_back(path);
+            }
+            std::printf("qilin_run: can't read or initialize the settings at %s; using defaults%s\n", qilin::utf8_path(path).c_str(),
+                        there ? " (the file is left as it is: changes made in the menu last until the game closes)" : "");
             return defaults;
         }
     }
     std::vector<std::string> warnings;
     Settings s = parse_settings(text, warnings);
     for (const std::string& w : warnings) std::printf("qilin_run: %s, %s\n", qilin::utf8_path(path).c_str(), w.c_str());
+    // The lines that couldn't be read go when the menu next writes the file:
+    // the file as it was is kept beside it, so a hand edit isn't lost.
+    if (!warnings.empty()) {
+        std::filesystem::path backup = path;
+        backup += ".bak";
+        if (atomic_write(backup, text))
+            std::printf("qilin_run: the settings file as it was is kept in %s\n", qilin::utf8_path(backup).c_str());
+    }
     return s;
 }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
+    if (unreadable(settings_file(folder))) return false;  // said on screen as not saved (the menu)
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     if (ec) return false;

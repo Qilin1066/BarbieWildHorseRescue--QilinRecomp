@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- A settings file that is there but can't be read (another user's, held by another program, a cloud copy not yet downloaded) is no longer replaced with the defaults when the menu closes: the menu says the changes weren't saved, and the file keeps every setting it had
+- A settings file with a line that can't be read (a hand edit such as `vsync = of`) is kept as `wildhorserescue.ini.bak` before the menu writes it again without that line
+- A settings file saved as UTF-16 (Notepad's "Unicode") or with old Mac line ends is read, instead of every line being ignored
+- `qilin identify --allow-disc-image` on a folder holding the right disc image says to choose that image (the Windows launcher takes it), instead of sending the player off to extract it with another tool
+- `qilin identify` and `qilin info --json` always write valid JSON: a name that isn't UTF-8 (a Linux file name in another encoding, a damaged XBE header's) has U+FFFD in its place, so the launcher can read the answer
+- `qilin lift --out` to a place that can't be a folder says so (it said "internal error"), and a generated file or `insns -o` listing cut short by a full disk is an error instead of a later compiler failure
+- `qilin identify` reports the first wrong argument (a mistyped option was reported as the folder after it), and `qilin --help` lists the exit codes
 - "Play Wild Horse Rescue.bat" starts the game when the project's folder has [ or ] in its path (Windows PowerShell took the game's log files and folder for wildcards: the build finished and the game never started)
 - Building from a clone on Windows checks that the chosen folder holds the whole disc (default.xbe, Packages and Video) before the long build, stops if any of the game's functions didn't recompile (as the Linux and macOS script does) instead of building a game that stops when one is reached, and remembers the disc folder as soon as it's chosen, so a failed build doesn't ask for it again
 - tools/build-wildhorse.sh finds default.xbe, Packages and Video whatever their case (an extraction may write DEFAULT.XBE), and when qilin can't read default.xbe it shows why instead of calling it another release

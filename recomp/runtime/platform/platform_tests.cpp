@@ -94,6 +94,20 @@ int main() {
         fs::create_directories(settings_file(locked));
         CHECK(load_settings(locked).volume == default_settings().volume);
         CHECK(fs::is_directory(settings_file(locked)));
+        CHECK(!save_settings(locked, s));  // the menu says so; the file there is kept
+    }
+    // A hand edit with a line that can't be read: the file as it was is kept
+    // as wildhorserescue.ini.bak, since the menu's next save drops that line.
+    {
+        const fs::path edited = root / "edited";
+        fs::create_directories(edited);
+        std::ofstream(settings_file(edited), std::ios::binary) << "[sound]\nvolume = 33\n[display]\nvsync = of\n";
+        CHECK(load_settings(edited).volume == 33);
+        fs::path backup = settings_file(edited);
+        backup += ".bak";
+        std::string kept;
+        CHECK(read_file(backup, kept) && kept.contains("vsync = of"));
+        CHECK(no_temporaries(edited));
     }
 
     // file_store: a destination that can't be replaced isn't, and leaves no temporary.

@@ -193,6 +193,18 @@ int main() {
         CHECK(s.sharpness == 50);
         for (const std::string& w : warnings) CHECK(w.starts_with("line "));
     }
+    // Saved by an editor as UTF-16 (little- or big-endian, with its mark), or
+    // with old Mac line ends (CR alone): read as the settings they are.
+    {
+        std::vector<std::string> warnings;
+        const std::string ascii = "[sound]\r\nvolume = 41\r\n[console]\r\nlanguage = 4\r\n";
+        std::string le = "\xFF\xFE", be = "\xFE\xFF";
+        for (const char c : ascii) le += c, le += '\0', be += '\0', be += c;
+        const Settings a = parse_settings(le, warnings), b = parse_settings(be, warnings);
+        CHECK(a.volume == 41 && a.language == 4 && b.volume == 41 && b.language == 4 && warnings.empty());
+        const Settings c = parse_settings("[sound]\rvolume = 42\r[console]\rlanguage = 5\r", warnings);
+        CHECK(c.volume == 42 && c.language == 5 && warnings.empty());
+    }
     // The HUD's placement: a value out of range is named and left at its default.
     {
         std::vector<std::string> warnings;
