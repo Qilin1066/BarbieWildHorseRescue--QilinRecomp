@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- **The launcher no longer rebuilds the game at every start** (Windows and Linux downloads): `game.txt`'s list of old files to tidy away named `work/built-with.txt`, the launcher's own record of the build, so it was deleted before being checked
+- Sound: play-cursor notifications follow Stop, Play and SetCurrentPosition made between mix blocks: a Stop signalled every position past the cursor (not just the stop's), a jump every position between, and the first block after a Play none at all
+- Sound: the 60 ms cushion ahead of the sound device is put back when the game's sound starts and after the settings menu closes, so the first sounds after it don't crackle
+- Sound: SetNotificationPositions on a playing buffer gets the original's DSERR_INVALIDCALL instead of stopping the game; GetVoiceProperties reads a pitch past the mixer's range at its end, not wrapped
 - Two sound devices with the same name (two of the same headset) are listed apart in the settings menu ("Name", "Name (2)") and either can be chosen; only the first could be
 - `qilin_menu_preview --data-dir` takes a folder named outside the Windows code page
 - `qilin_run` refuses options that would be ignored or replaced without a word: `--press ""` (an empty script), an option given twice, two scripts for one controller port, `--frames 0` and `--dump-every` without `--dump-frames`

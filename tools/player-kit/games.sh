@@ -85,7 +85,7 @@ write_game_txt() {
         # Launcher 16's crash report, with the newest F9 capture from the game's
         # data folder (as The Simpsons: Road Rage has it).
         printf 'crash_report=1\ncrash_captures=captures\n'
-        printf 'old_files=Play Wild Horse Rescue.bat; WildHorseRescue.exe; WildHorseRescue.exe.previous; WildHorseRescue.exe.new; run.log; run-errors.log; kit/play.ps1; kit/ninja.exe; kit/kit.ninja; work/build.ninja; work/.ninja_log; work/.ninja_deps; work/built-with.txt\n'
+        printf 'old_files=Play Wild Horse Rescue.bat; WildHorseRescue.exe; WildHorseRescue.exe.previous; WildHorseRescue.exe.new; run.log; run-errors.log; kit/play.ps1; kit/ninja.exe; kit/kit.ninja; work/build.ninja; work/.ninja_log; work/.ninja_deps\n'
         printf 'old_input_file=work/disc-folder.txt\n'
         printf 'compiler=%s\n' "$3"
         if [ -n "${4:-}" ]; then printf 'compiler_args=%s\n' "$4"; fi

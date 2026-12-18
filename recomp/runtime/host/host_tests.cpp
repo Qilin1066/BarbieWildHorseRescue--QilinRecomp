@@ -1002,6 +1002,22 @@ int main() {
                     CHECK(guest.call_xdk("IDirectSoundBuffer_Release", {handle}) == 0);
                 }
             }
+            {
+                // A playing buffer's notifications aren't changed: the
+                // original's DSERR_INVALIDCALL, not a stop. A pitch past the
+                // mixer's range reads back at its end, not wrapped.
+                guest.put32(desc + 8, 4096);
+                CHECK(guest.call_xdk("IDirectSound_CreateSoundBuffer", {device, desc, result, 0}) == 0);
+                const uint32_t handle = guest.u32(result), props = guest.alloc(0x5C);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Play", {handle, 0, 0, 1}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetNotificationPositions", {handle, 0, 0}) == 0x88780032);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Stop", {handle}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetNotificationPositions", {handle, 0, 0}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetPitch", {handle, 40000}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_GetVoiceProperties", {handle, props}) == 0);
+                CHECK(guest.u32(props + 0x44) == 32767);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Release", {handle}) == 0);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
             host::pump_audio(guest.c);
         }
