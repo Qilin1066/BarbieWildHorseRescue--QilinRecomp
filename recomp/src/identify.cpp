@@ -97,14 +97,19 @@ std::string lower(std::string s) {
     return s;
 }
 
-// The entry of `dir` named `name`, whatever its case (an extraction may
-// change the disc's capitals, and Linux and macOS tell them apart).
-std::optional<fs::directory_entry> find_entry(const fs::path& dir, std::string_view name) {
+// Whether `dir` has a folder named `name`, whatever its case (an extraction
+// may change the disc's capitals, and Linux and macOS tell them apart).
+// Every entry of that name is looked at: where case counts, a file
+// `packages` beside the folder `Packages` was found first and the folder
+// reported missing.
+bool has_folder(const fs::path& dir, std::string_view name) {
     const std::string want = lower(std::string(name));
     std::error_code ec;
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
-        if (lower(utf8_path(it->path().filename())) == want) return *it;
-    return std::nullopt;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code type_error;
+        if (lower(utf8_path(it->path().filename())) == want && it->is_directory(type_error)) return true;
+    }
+    return false;
 }
 
 // "This is" or "This <kind> is": what the player chose, where it's known.
@@ -345,8 +350,7 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
     if (!bytes) return answer(2, "Can't read this folder's default.xbe: " + bytes.error());
     std::string_view missing;
     for (const std::string_view needed : kDiscFolders) {
-        const auto entry = find_entry(folder, needed);
-        if (!entry || !entry->is_directory(ec)) {
+        if (!has_folder(folder, needed)) {
             missing = needed;
             break;
         }

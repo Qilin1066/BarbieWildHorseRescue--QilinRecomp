@@ -509,6 +509,17 @@ void test_identify() {
     CHECK(i.code == 2 && i.message.contains("no Video folder"));
     fs::create_directories(dir / "VIDEO");
     CHECK(id(dir).code == 0);
+    {
+        // Where case counts (Linux, macOS's case-sensitive volumes), a file
+        // `video` beside the folder `VIDEO` doesn't hide the folder.
+        const std::array<uint8_t, 1> one{0};
+        put(dir / "video", one);
+        std::error_code type_error;
+        if (fs::is_regular_file(dir / "video", type_error) && fs::is_directory(dir / "VIDEO", type_error)) {
+            CHECK(id(dir).code == 0);
+            fs::remove(dir / "video", type_error);
+        }
+    }
     CHECK(id(dir, "Barbie Horse Adventures: Wild Horse Rescue (USA)").code == 0);
     CHECK(id(dir, "Barbie Horse Adventures: Wild Horse Rescue (Europe)").code == 2);
     CHECK(id(dir / "missing").code == 2);
@@ -834,6 +845,11 @@ int main(int argc, char** argv) {
         CHECK(p && p->bytes.size() == 3 && !p->fixed[0]);
         const auto led = BytePattern::parse("90|C3");  // the address after the bytes leading up to it
         CHECK(led && led->offset == 1 && led->bytes.size() == 2 && !BytePattern::parse("9|0C3").has_value());
+        // Written back as read, a "|" after every byte included.
+        for (const char* text : {"90|C3", "8B??|C3", "90C3|", "??90"}) {
+            const auto read = BytePattern::parse(text);
+            CHECK(read && pattern_text(*read) == text);
+        }
         const std::vector<uint32_t> found = find_pattern(x, *BytePattern::parse(std::format("{:02X}", x.u8(0x11000))), 1);
         CHECK(found.size() == 1 && found[0] >= 0x11000 && found[0] < 0x11400);
         const std::vector<uint32_t> none = find_pattern(x, *BytePattern::parse("0102030405060708090A0B0C0D0E0F"));
@@ -861,6 +877,13 @@ int main(int argc, char** argv) {
         auto truncated = make_xbe();
         truncated.resize(0x200);
         CHECK(!Xbe::parse(truncated).has_value());
+        // A kernel thunk table with no terminating zero before its section's
+        // file bytes end is refused here, before XbSymbolDatabase (which
+        // reads it up to a zero, unbounded) is given the file.
+        auto unterminated = make_xbe();
+        for (size_t at = 0x1400; at < 0x1600; at += 4) put32(unterminated, at, 0x80000001);
+        const auto thunks = Xbe::parse(unterminated);
+        CHECK(!thunks && thunks.error().contains("kernel thunk table"));
     }
 
     {
