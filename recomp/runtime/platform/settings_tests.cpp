@@ -192,6 +192,11 @@ int main() {
         CHECK(s.vsync == d.vsync && s.anisotropy == d.anisotropy && s.volume == d.volume && s.channels == d.channels && s.language == d.language);
         CHECK(s.sharpness == 50);
         for (const std::string& w : warnings) CHECK(w.starts_with("line "));
+        // Anisotropy is a power of two, as the menu offers.
+        warnings.clear();
+        CHECK(parse_settings("[display]\nanisotropy = 3\n", warnings).anisotropy == d.anisotropy && warnings.size() == 1);
+        warnings.clear();
+        CHECK(parse_settings("[display]\nanisotropy = 8\n", warnings).anisotropy == 8 && warnings.empty());
     }
     // Saved by an editor as UTF-16 (little- or big-endian, with its mark), or
     // with old Mac line ends (CR alone): read as the settings they are.
@@ -342,7 +347,9 @@ int main() {
         const Settings back = parse_settings(settings_text(t), notes);
         CHECK(notes.empty() && back.pad == t.pad);
         const Settings bad = parse_settings("[Controller]\nA = B\nb = nothing\nnothing = a\n", notes);
-        CHECK(notes.size() == 2 && bad.pad[kCtlA] == kCtlB && bad.pad[kCtlB] == kCtlB);
+        // "a = b" alone: B's control takes A's button, as the menu would, so
+        // no button is left unbound and none presses two controls.
+        CHECK(notes.size() == 2 && bad.pad[kCtlA] == kCtlB && bad.pad[kCtlB] == kCtlA);
     }
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

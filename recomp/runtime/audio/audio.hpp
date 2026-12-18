@@ -135,6 +135,12 @@ public:
     void set_play_region(uint32_t start_bytes, uint32_t length_bytes);  // length 0: to the end
     void set_loop_region(uint32_t start_bytes, uint32_t length_bytes);  // length 0: the whole play region
     void set_position(uint32_t bytes);                                  // from the buffer's start
+    uint32_t play_start_bytes() const;                                  // where the play region starts
+    // Where a looping voice's cursor wraps: from the end back to the start, in bytes.
+    struct Span {
+        uint32_t start, end;
+    };
+    Span loop_bytes() const;
     uint32_t position_bytes() const;
     uint32_t data_address() const { return data_; }
     uint32_t data_bytes() const { return bytes_; }

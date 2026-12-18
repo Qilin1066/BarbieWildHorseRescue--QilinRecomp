@@ -469,7 +469,12 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 else ok = false;
             } else if (key == "low_latency") ok = read_bool(lv, &s.low_latency);
             else if (key == "performance_overlay") ok = read_bool(lv, &s.performance_overlay);
-            else if (key == "anisotropy") ok = read_uint(v, 1, 16, &s.anisotropy);
+            else if (key == "anisotropy") {
+                // 1, 2, 4, 8 or 16, as the menu offers (3 showed as "3x" with none chosen).
+                uint32_t asked = 0;
+                ok = read_uint(v, 1, 16, &asked) && (asked & (asked - 1)) == 0;
+                if (ok) s.anisotropy = asked;
+            }
             else if (key == "texture_packs") ok = read_bool(lv, &s.texture_packs);
             else if (key == "dump_textures") ok = read_bool(lv, &s.dump_textures);
             else if (key == "aspect") ok = read_aspect(lv, &s.aspect_w, &s.aspect_h);
@@ -521,7 +526,10 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             while (c < kControlCount && key != control_name(Control(c))) ++c;
             while (from < kControlCount && lv != control_name(Control(from))) ++from;
             ok = c < kControlCount && from < kControlCount;
-            if (ok) s.pad[c] = Control(from);
+            // As the menu binds: the control that had it takes this one's
+            // old button, so every button stays bound once ("a = b" alone
+            // left the A button pressing nothing and B pressing two).
+            if (ok) bind_pad(s, Control(c), Control(from));
         } else if (section == "sound") {
             if (key == "volume") ok = read_uint(v, 0, 100, &s.volume);
             else if (key == "mute_unfocused") ok = read_bool(lv, &s.mute_unfocused);

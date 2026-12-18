@@ -45,6 +45,7 @@
 
 #if defined(__ANDROID__)
 #include <SDL3/SDL_main.h>
+#include <unistd.h>
 #endif
 
 #if defined(QILIN_IOS)
@@ -87,6 +88,26 @@ uint32_t tls_size(const rt::Mem& m, uint32_t dir) {
 int qilin_run_main(int argc, char** argv) {
 #else
 int main(int argc, char** argv) {
+#endif
+#if defined(__ANDROID__)
+    // An app's output goes nowhere on Android: it goes to the data folder's
+    // wildhorserescue.log (the run before's kept as wildhorserescue.old.log),
+    // which the launcher's "Save troubleshooting log" saves. There was no
+    // such file, so a report had only the build's log.
+    {
+        const std::filesystem::path data = platform::default_data_folder();
+        std::error_code ec;
+        std::filesystem::create_directories(data, ec);
+        std::filesystem::rename(data / "wildhorserescue.log", data / "wildhorserescue.old.log", ec);
+        if (std::FILE* f = std::fopen((data / "wildhorserescue.log").c_str(), "w")) {
+            std::fflush(nullptr);
+            dup2(fileno(f), 1);
+            dup2(fileno(f), 2);
+            std::fclose(f);
+            std::setvbuf(stdout, nullptr, _IOLBF, 0);
+            std::setvbuf(stderr, nullptr, _IONBF, 0);
+        }
+    }
 #endif
     host::announce_build(std::string(game::kTitle).c_str());  // the log's first line (iPadOS: made already)
 #if !defined(QILIN_IOS)

@@ -57,7 +57,8 @@ constexpr uint32_t kSuccess = 0, kNoMoreFiles = 0x80000006, kBufferOverflow = 0x
                    kNoSuchFile = 0xC000000F, kInvalidDeviceRequest = 0xC0000010, kBufferTooSmall = 0xC0000023, kEndOfFile = 0xC0000011,
                    kAccessDenied = 0xC0000022, kObjectTypeMismatch = 0xC0000024, kDiskFull = 0xC000007F, kObjectNameInvalid = 0xC0000033, kNameNotFound = 0xC0000034,
                    kNameCollision = 0xC0000035, kPathNotFound = 0xC000003A, kDeletePending = 0xC0000056, kWriteProtected = 0xC00000A2,
-                   kFileIsADirectory = 0xC00000BA, kDirectoryNotEmpty = 0xC0000101, kNotADirectory = 0xC0000103;
+                   kFileIsADirectory = 0xC00000BA, kNotSameDevice = 0xC00000D4, kDirectoryNotEmpty = 0xC0000101,
+                   kNotADirectory = 0xC0000103;
 
 uint32_t filesystem_status(const std::error_code& ec, uint32_t missing = kPathNotFound) {
     if (ec == std::errc::no_such_file_or_directory) return missing;
@@ -522,24 +523,29 @@ bool preserve_save(Handle& h) {
     return true;
 }
 
+// The object name a RootDirectory handle stands for, that a relative name
+// is under ("" for none).
+std::optional<std::string> root_object(uint32_t root, uint32_t* status) {
+    if (root == 0xFFFFFFFDu) return "\\??";  // ObDosDevicesDirectory(): "D:\\…" names under \\??
+    if (!root) return std::string();
+    const Handle* h = find(root);
+    if (!h) {
+        *status = kInvalidHandle;
+        return std::nullopt;
+    }
+    if (h->kind != Handle::Kind::Directory && h->kind != Handle::Kind::Device) {
+        *status = kNotADirectory;
+        return std::nullopt;
+    }
+    return h->object;
+}
+
 // OBJECT_ATTRIBUTES: RootDirectory, ObjectName, Attributes.
 std::optional<Resolved> resolve_attributes(const rt::Context& c, uint32_t oa, uint32_t* status) {
-    const uint32_t root = ld(c, oa), name = ld(c, oa + 4);
-    std::string base;
-    if (root == 0xFFFFFFFDu) {  // ObDosDevicesDirectory(): "D:\\…" names under \\??
-        base = "\\??";
-    } else if (root) {
-        const Handle* h = find(root);
-        if (!h) {
-            *status = kInvalidHandle;
-            return std::nullopt;
-        }
-        if (h->kind != Handle::Kind::Directory && h->kind != Handle::Kind::Device) {
-            *status = kNotADirectory;
-            return std::nullopt;
-        }
-        base = h->object;
-    }
+    const uint32_t name = ld(c, oa + 4);
+    const auto root = root_object(ld(c, oa), status);
+    if (!root) return std::nullopt;
+    const std::string& base = *root;
     const std::string object = ansi(c, name);
     auto r = resolve(object, base, status);
     // With QILIN_TRACE_HLE set, the trace shows each name and where it went.
@@ -1107,6 +1113,74 @@ void nt_query_information_file(rt::Context& c) {
     ret(c, kSuccess, 20);
 }
 
+// FILE_RENAME_INFORMATION (MoveFile): BOOLEAN ReplaceIfExists, HANDLE
+// RootDirectory, the new name's OBJECT_STRING. XAPI's MoveFileA opens the
+// file for DELETE and gives ObDosDevicesDirectory and "Z:\\..."; this game
+// moves each file it has copied to the cache partition into place so
+// (z:\\tempcopy.___ to its name). The handles to the file keep it, under
+// its new name. NT's refusals: another device (STATUS_NOT_SAME_DEVICE), a
+// name taken without ReplaceIfExists (STATUS_OBJECT_NAME_COLLISION), a
+// folder or a file open elsewhere in the way, or a folder with something
+// open inside it (STATUS_ACCESS_DENIED). A save replaced keeps its copy in
+// the save history first.
+uint32_t rename_file(const rt::Context& c, Handle& h, uint32_t in) {
+    if (!h.device->writable) return kWriteProtected;
+    if (!(h.granted_access & kDelete)) return kAccessDenied;
+    if (h.host.empty() || h.host == h.device->root) return kAccessDenied;
+    const bool replace = rt::ld8(mem(c), in, 0) != 0;
+    uint32_t status = kSuccess;
+    const auto base = root_object(ld(c, in + 4), &status);
+    if (!base) return status;
+    const auto r = resolve(ansi(c, in + 8), *base, &status);
+    if (!r) return status;
+    if (r->device != h.device) return kNotSameDevice;
+    if (r->host.empty() || r->host == r->device->root) return kObjectNameInvalid;
+    std::error_code ec;
+    const auto parent = fs::status(r->host.parent_path(), ec);
+    if (ec || !fs::exists(parent)) return ec && ec != std::errc::no_such_file_or_directory ? filesystem_status(ec) : kPathNotFound;
+    if (!fs::is_directory(parent)) return kNotADirectory;
+    const bool itself = same_host_path(r->host, h.host);  // a change of case
+    const auto under = [](const fs::path& p, const fs::path& folder) {
+        const fs::path rel = p.lexically_relative(folder);
+        return !rel.empty() && *rel.begin() != ".." && rel != ".";
+    };
+    if (h.kind == Handle::Kind::Directory && under(r->host, h.host)) return kInvalidParameter;  // into itself
+    const auto target = fs::symlink_status(r->host, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) return filesystem_status(ec);
+    const bool replacing = fs::exists(target) && !itself;
+    if (replacing) {
+        if (!replace) return kNameCollision;
+        if (fs::is_directory(target) || h.kind == Handle::Kind::Directory || delete_pending(r->host)) return kAccessDenied;
+    }
+    std::vector<Handle*> same;  // the handles to it, this one among them
+    for (auto& [value, other] : handles()) {
+        if (other.host.empty()) continue;
+        if (replacing && same_host_path(other.host, r->host)) return kAccessDenied;  // the file in the way is open
+        if (same_host_path(other.host, h.host)) same.push_back(&other);
+        else if (h.kind == Handle::Kind::Directory && under(other.host, h.host)) return kAccessDenied;
+    }
+    // The open streams' bytes to the system now: a failure leaves the file where it was.
+    for (Handle* o : same)
+        if (o->file && o->writable && (o->write_failed || !file_io::flush(*o->file))) return o->write_failed = true, kAccessDenied;
+    if (replacing && !preserve_save(*r->device, r->host)) return kAccessDenied;
+    closer().wait_closed(h.host);
+    closer().wait_closed(r->host);
+    // Closed for the host's rename (Windows doesn't rename a file open
+    // without delete sharing, as a stream is), then opened again.
+    for (Handle* o : same)
+        if (o->file) o->file->close();
+    fs::rename(h.host, r->host, ec);
+    const fs::path now = ec ? h.host : r->host;
+    for (Handle* o : same) {
+        if (!ec) o->host = now, o->object = r->object;
+        if (!o->file) continue;
+        o->file = std::make_unique<std::fstream>(now, file_io::open_mode(file_io::write_access(o->granted_access)));
+        o->disc_stream_position = std::numeric_limits<uint64_t>::max();
+        if (!*o->file) o->write_failed = true;  // (its reads and writes fail from here, the close too)
+    }
+    return ec ? filesystem_status(ec, kNameNotFound) : kSuccess;
+}
+
 // NTSTATUS NtSetInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG Length,
 //     FILE_INFORMATION_CLASS) (226)
 void nt_set_information_file(rt::Context& c) {
@@ -1121,7 +1195,7 @@ void nt_set_information_file(rt::Context& c) {
     // The structure must be all there, and a position or size one the host's
     // streams can reach (not negative).
     const uint32_t length = arg(c, 3);
-    const uint32_t needed = cls == 4 ? 40 : cls == 13 ? 1 : (cls == 14 || cls == 19 || cls == 20) ? 8 : 0;
+    const uint32_t needed = cls == 4 ? 40 : cls == 10 ? 16 : cls == 13 ? 1 : (cls == 14 || cls == 19 || cls == 20) ? 8 : 0;
     if (length < needed) {
         io_status(c, iosb, kInfoLengthMismatch, 0);
         ret(c, kInfoLengthMismatch, 20);
@@ -1152,6 +1226,9 @@ void nt_set_information_file(rt::Context& c) {
             }
             break;
         }
+        case 10:  // FileRenameInformation: MoveFile
+            status = rename_file(c, *h, in);
+            break;
         case 13:  // FileDispositionInformation: DeleteFile
             if (!h->device->writable) { status = kWriteProtected; break; }
             if (!(h->granted_access & kDelete)) { status = kAccessDenied; break; }
@@ -1532,15 +1609,18 @@ void nt_open_symbolic_link_object(rt::Context& c) {
 void nt_query_symbolic_link_object(rt::Context& c) {
     Handle* h = find(arg(c, 0));
     const uint32_t target = arg(c, 1), plen = arg(c, 2);
+    // Another kind of object's handle: NT's STATUS_OBJECT_TYPE_MISMATCH,
+    // and a target that doesn't fit STATUS_BUFFER_TOO_SMALL (an error, not
+    // the warning STATUS_BUFFER_OVERFLOW: nothing is copied).
     if (!h || h->kind != Handle::Kind::Link) {
-        ret(c, kInvalidHandle, 12);
+        ret(c, h ? 0xC0000024 : kInvalidHandle, 12);
         return;
     }
     const uint32_t max = rt::ld16(mem(c), target + 2, 0), buf = ld(c, target + 4);
     const uint32_t n = uint32_t(h->object.size());
     if (plen) st(c, plen, n);
     if (n > max) {
-        ret(c, kBufferOverflow, 12);
+        ret(c, 0xC0000023, 12);
         return;
     }
     for (uint32_t k = 0; k < n; ++k) rt::st8(mem(c), buf + k, uint8_t(h->object[k]), 0);

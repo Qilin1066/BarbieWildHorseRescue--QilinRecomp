@@ -186,6 +186,13 @@ int main() {
         state = map_pad(raw, pad);
         CHECK(state.analog[kPadA] == 0 && state.analog[kPadB] == 255);
         CHECK(state.thumbs[0] == -32767 && (state.buttons & kPadStart) && (state.buttons & kPadUp));
+        // Pressed from halfway, let go below three eighths: a stick resting
+        // between the two keeps what it was, so it doesn't chatter.
+        raw[kCtlLeftStickDown] = 14000;
+        CHECK(!(map_pad(raw, pad).buttons & kPadStart));
+        CHECK(map_pad(raw, pad, kPadStart).buttons & kPadStart);
+        raw[kCtlLeftStickDown] = 12000;
+        CHECK(!(map_pad(raw, pad, kPadStart).buttons & kPadStart));
         Control c{};
         CHECK(pad_control_for_button(SDL_GAMEPAD_BUTTON_SOUTH, &c) && c == kCtlA);
         CHECK(pad_control_for_button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, &c) && c == kCtlBlack);

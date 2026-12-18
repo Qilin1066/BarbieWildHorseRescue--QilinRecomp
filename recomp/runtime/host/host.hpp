@@ -201,6 +201,10 @@ void register_dsound(const std::string& dump_wav, platform::AudioOut* out);
 // Brings the mix up to now (DirectSound calls do this too); Swap calls it, so
 // sound keeps playing while the game doesn't reach DirectSound.
 void pump_audio(rt::Context& c);
+// Whether a buffer's cursor, moving from prev to pos over a mix block (round
+// its loop, loop_start to loop_end, where pos < prev), went over a
+// notification offset: never one past where it stopped, or outside the loop.
+bool notification_passed(uint32_t offset, uint32_t prev, uint32_t pos, uint32_t loop_start, uint32_t loop_end);
 // The host's housekeeping while the game waits without swapping (its busy
 // loops read QueryPerformanceCounter), at most every 16 ms: what each
 // library added (D3D the window's events, DirectSound the mix).

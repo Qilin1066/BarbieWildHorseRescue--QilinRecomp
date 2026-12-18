@@ -330,9 +330,10 @@ PadState Input::state(uint32_t port) const {
     }
 #endif
     if (s.connected) {
-        s = map_pad(raw, pad_);
+        s = map_pad(raw, pad_, pad_held_[port].load(std::memory_order_relaxed));
         s.connected = true;
     }
+    pad_held_[port].store(s.buttons, std::memory_order_relaxed);
     if (stick_deadzone_) {  // the controller's sticks (not the keyboard's, added below)
         stick_dead_zone(&s.thumbs[0], &s.thumbs[1], stick_deadzone_);
         stick_dead_zone(&s.thumbs[2], &s.thumbs[3], stick_deadzone_);
@@ -437,14 +438,17 @@ void Input::apply_rumble(uint32_t port) {
     SDL_RumbleGamepad(slot.pad, scale(slot.left), scale(slot.right), kUntilChanged);
 }
 
-PadState map_pad(const std::array<int32_t, kControlCount>& raw, const PadMap& pad) {
+PadState map_pad(const std::array<int32_t, kControlCount>& raw, const PadMap& pad, uint16_t held) {
     PadState s;
     const auto value = [&](Control c) { return pad[c] < kControlCount ? std::clamp(raw[pad[c]], 0, 32768) : 0; };
     static constexpr std::pair<Control, uint16_t> kButtons[] = {
         {kCtlUp, kPadUp}, {kCtlDown, kPadDown}, {kCtlLeft, kPadLeft}, {kCtlRight, kPadRight}, {kCtlStart, kPadStart},
         {kCtlBack, kPadBack}, {kCtlLeftThumb, kPadLeftThumb}, {kCtlRightThumb, kPadRightThumb}};
+    // Pressed from halfway, let go below three eighths (a stick or trigger
+    // given a button): at one line, one resting near it pressed and let go
+    // from frame to frame and skipped a menu's cursor along.
     for (const auto& [c, bit] : kButtons)
-        if (value(c) >= 16384) s.buttons |= bit;
+        if (value(c) >= ((held & bit) ? 12288 : 16384)) s.buttons |= bit;
     static constexpr std::pair<Control, PadAnalog> kAnalog[] = {
         {kCtlA, kPadA}, {kCtlB, kPadB}, {kCtlX, kPadX}, {kCtlY, kPadY}, {kCtlWhite, kPadWhite}, {kCtlBlack, kPadBlack},
         {kCtlLeftTrigger, kPadLeftTrigger}, {kCtlRightTrigger, kPadRightTrigger}};

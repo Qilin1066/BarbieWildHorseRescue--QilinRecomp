@@ -20,6 +20,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -102,6 +103,7 @@ private:
     uint32_t rumble_strength_ = 100, stick_deadzone_ = 0;
     std::array<std::vector<int>, kControlCount> keys_;  // SDL scancodes
     PadMap pad_ = default_pad_map();
+    mutable std::array<std::atomic<uint16_t>, kPorts> pad_held_{};  // the controller's digital buttons last read (map_pad's held)
     void attach(uint32_t id);
     void detach(uint32_t id);
     bool any_sdl_pad() const;  // a gamepad is open through SDL (Windows' XInput is read directly only when none is)
@@ -110,9 +112,11 @@ private:
 // A controller's state from how far each of its own controls is pressed
 // (`raw`, 0 to 32768: a button 0 or 32767, a trigger or one direction of a
 // stick its travel), each control taking the one `pad` gives it. A button
-// is down from halfway; the face buttons and triggers read 0-255; each
-// stick axis is its positive direction less its negative one.
-PadState map_pad(const std::array<int32_t, kControlCount>& raw, const PadMap& pad);
+// is down from halfway, and let go below three eighths so one resting near
+// halfway doesn't chatter (`held`: the buttons pressed before); the face
+// buttons and triggers read 0-255; each stick axis is its positive
+// direction less its negative one.
+PadState map_pad(const std::array<int32_t, kControlCount>& raw, const PadMap& pad, uint16_t held = 0);
 // The controller's control an SDL gamepad button is (SDL_GamepadButton), or
 // false for one the Xbox controller doesn't have.
 bool pad_control_for_button(int sdl_button, Control* out);

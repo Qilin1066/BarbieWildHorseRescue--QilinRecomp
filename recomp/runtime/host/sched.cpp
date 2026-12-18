@@ -121,6 +121,9 @@ struct Thread {
     int priority = 8, increment = 0;  // the current priority; the base's increment over 8
     // The quantum whose end last lowered a boosted priority (each ends one step).
     Clock::time_point decayed_at{};
+    // What was left of its quantum when another took the processor before
+    // it ended (zero: a whole one next time).
+    Clock::duration quantum_left{};
     bool running = false, terminated = false, ready = false;
     bool yielding = false;  // in yield_until: its wait ends when the processor would go idle
     bool pacing = false;    // in pace_until: its wait's end takes the processor from its own priority
@@ -239,7 +242,8 @@ void run(Thread* t) {
     st(c, kpcr() + 0x08, t->stack_limit);
     st(c, kpcr() + 0x28, t->kthread);
     rt::st8(mem(c), kpcr() + 0x24, t->irql, 0);
-    s().quantum_end = clock::now() + kQuantum;
+    s().quantum_end = clock::now() + (t->quantum_left > Clock::duration::zero() ? t->quantum_left : kQuantum);
+    t->quantum_left = {};
     note_due(s().quantum_end);
     t->cv.notify_one();
 }
@@ -1205,7 +1209,7 @@ void nt_query_semaphore(rt::Context& c) {
 // (I/O completes at once), so an alertable wait is an ordinary one.
 void ke_wait_for_single_object(rt::Context& c) {
     const uint32_t o = arg(c, 0), timeout = arg(c, 4);
-    const bool alertable = arg(c, 2) == 1 && (arg(c, 3) & 0xFF);
+    const bool alertable = (arg(c, 2) & 0xFF) == 1 && (arg(c, 3) & 0xFF);  // KPROCESSOR_MODE is a CCHAR
     const uint32_t r = deliver_apcs(c, wait_single(o, timeout_at(c, timeout), alertable));
     ret(c, r, 20);
 }
@@ -1271,7 +1275,7 @@ void nt_signal_and_wait_for_single_object_ex(rt::Context& c) {
 void nt_wait_for_single_object_ex(rt::Context& c) {
     const uint32_t o = object_of(arg(c, 0));
     if (!o) return ret(c, kStatusInvalidHandle, 16);
-    const bool alertable = arg(c, 1) == 1 && (arg(c, 2) & 0xFF);
+    const bool alertable = (arg(c, 1) & 0xFF) == 1 && (arg(c, 2) & 0xFF);  // KPROCESSOR_MODE is a CCHAR
     const uint32_t r = deliver_apcs(c, wait_single(o, timeout_at(c, arg(c, 3)), alertable));
     ret(c, r, 16);
 }
@@ -1305,7 +1309,7 @@ void nt_wait_for_multiple_objects_ex(rt::Context& c) {
 uint32_t yield(bool any_priority = false);
 void ke_delay_execution_thread(rt::Context& c) {
     const auto until = timeout_at(c, arg(c, 2));
-    const bool alertable = arg(c, 0) == 1 && (arg(c, 1) & 0xFF);
+    const bool alertable = (arg(c, 0) & 0xFF) == 1 && (arg(c, 1) & 0xFF);  // KPROCESSOR_MODE is a CCHAR
     uint32_t r = kStatusSuccess;
     const bool elapsed = !until || *until <= clock::now();
     if (alertable) {
@@ -1802,12 +1806,28 @@ void preempt() {
     if (S.current == me && host::clock::now() >= S.quantum_end) decay(me);
     Thread* r = best_ready();
     if (!r || S.current != me) return;
+    const auto now = host::clock::now();
+    const bool over = now >= S.quantum_end;
     const bool higher = r->priority > me->priority;
-    const bool turn = r->priority >= me->priority && (host::clock::now() >= S.quantum_end || r == S.prompt);
+    const bool turn = r->priority >= me->priority && (over || r == S.prompt);
     if (!higher && !turn) return;
     me->running = false;
     S.current = nullptr;
-    S.ready[me->priority].push_back(me);
+    // Its quantum over, it goes after the others of its priority. Taken
+    // from it before then (a higher priority readied, a frame's wait just
+    // over), it goes first of its priority again with what was left of its
+    // quantum, as NT's dispatcher does: at the back with a whole new one,
+    // each preemption by a higher priority (the file and sound threads,
+    // woken many times a frame) gave its turn to the others of its own.
+    auto& own = S.ready[me->priority];
+    if (over) {
+        own.push_back(me);
+    } else {
+        me->quantum_left = S.quantum_end - now;
+        // (A frame's wait of its own priority is first: it goes next after it.)
+        if (!higher && !own.empty() && own.front() == r) own.insert(own.begin() + 1, me);
+        else own.push_front(me);
+    }
     me->ready = true;
     me->exception_list = ld(mc(), kpcr());
     me->irql = irql();

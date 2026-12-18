@@ -441,13 +441,31 @@ int main() {
         CHECK(guest.u32(base) == 0x91000 && guest.u32(size) == 0x1000);
         guest.put32(base, 0x91000);
         guest.put32(size, 0);
-        CHECK(guest.call("NtFreeVirtualMemory", {base, size, 0x4000}) == 0xC00000A0);  // size 0 away from the base
+        CHECK(guest.call("NtFreeVirtualMemory", {base, size, 0x4000}) == 0xC000009F);  // size 0 away from the base
+        CHECK(guest.call("NtFreeVirtualMemory", {base, size, 0x8000}) == 0xC000009F);  // released away from it too
         CHECK(guest.u32(base) == 0x91000 && guest.u32(size) == 0);
+        guest.put32(base, 0xA0000);
+        CHECK(guest.call("NtFreeVirtualMemory", {base, size, 0x8000}) == 0xC00000A0);  // nothing there
+        guest.put32(base, 0x91000);
         guest.put32(base, 0x90000);
         CHECK(guest.call("NtFreeVirtualMemory", {base, size, 0x4000}) == 0);
         CHECK(guest.u32(base) == 0x90000 && guest.u32(size) == 0x3000);
         guest.put32(size, 0);
         CHECK(guest.call("NtFreeVirtualMemory", {base, size, 0x8000}) == 0);  // MEM_RELEASE
+        // Released with the size first asked for (rounded to pages, as NT does).
+        guest.put32(base, 0);
+        guest.put32(size, 0x1800);
+        CHECK(guest.call("NtAllocateVirtualMemory", {base, 0, size, 0x3000, 4}) == 0 && guest.u32(size) == 0x2000);
+        const uint32_t odd = guest.u32(base);
+        guest.put32(size, 0x1800);
+        CHECK(guest.call("NtFreeVirtualMemory", {base, size, 0x8000}) == 0 && guest.u32(size) == 0x2000);
+        CHECK(!host::virtual_memory().query(odd) || host::virtual_memory().query(odd)->state == host::VirtualMemory::kMemFree);
+        // The null page, below the image: free, not part of it.
+        {
+            const uint32_t info = guest.alloc(28);
+            CHECK(guest.call("NtQueryVirtualMemory", {0x1000, info}) == 0);
+            CHECK(guest.u32(info) == 0x1000 && guest.u32(info + 4) == 0 && guest.u32(info + 16) == 0x10000);
+        }
         guest.put32(base, 0xFFFFF000u);
         guest.put32(size, 0x2000);
         CHECK(guest.call("NtAllocateVirtualMemory", {base, 0, size, 0x1000, 4}) == 0xC000000D);  // past 4 GB
@@ -485,6 +503,10 @@ int main() {
         CHECK(guest.call("MmQueryAllocationSize", {stack_limit}) == 0x3000);
         guest.call("MmDeleteKernelStack", {stack_top, stack_limit});
         CHECK(guest.call("MmQueryAllocationSize", {stack_limit}) == 0);
+        // A size that isn't whole pages: the top is the pages' top, aligned.
+        const uint32_t odd_top = guest.call("MmCreateKernelStack", {0x3001, 0});
+        CHECK(odd_top && odd_top % 0x1000 == 0 && guest.call("MmQueryAllocationSize", {odd_top - 0x4000}) == 0x4000);
+        guest.call("MmDeleteKernelStack", {odd_top, odd_top - 0x4000});
         host::vm().init(nullptr, 0, 0);
         host::virtual_memory().init(nullptr, 0, 0);
     }
@@ -509,6 +531,19 @@ int main() {
         CHECK(g.call("NtOpenSymbolicLinkObject", {handle, g.attributes("\\??\\D:", 0)}) == 0 && g.u32(handle));
         CHECK(g.call("NtOpenSymbolicLinkObject", {handle, g.attributes("D:", kDos)}) == 0 && g.u32(handle));
         CHECK(g.call("NtOpenSymbolicLinkObject", {handle, g.attributes("Q:", kDos)}) == 0xC0000034);
+        {
+            // Its target, and a buffer too short for it: STATUS_BUFFER_TOO_SMALL
+            // (an error) with the length needed.
+            CHECK(g.call("NtOpenSymbolicLinkObject", {handle, g.attributes("D:", kDos)}) == 0);
+            const uint32_t d_link = g.u32(handle), target = g.alloc(8), text = g.alloc(64), needed = g.alloc(4);
+            g.put32(target, 64u << 16);
+            g.put32(target + 4, text);
+            CHECK(g.call("NtQuerySymbolicLinkObject", {d_link, target, needed}) == 0 && g.u32(needed) == 14);
+            CHECK(std::memcmp(g.ram.get() + text, "\\Device\\CdRom0", 14) == 0 && g.u32(target) == ((64u << 16) | 14));
+            g.put32(target, 4u << 16);
+            CHECK(g.call("NtQuerySymbolicLinkObject", {d_link, target, needed}) == 0xC0000023 && g.u32(needed) == 14);
+            CHECK(g.call("NtClose", {d_link}) == 0);
+        }
 
         // A disc file through the drive letter, matched case-insensitively;
         // reads at an offset and then from the file position, to the end.
@@ -753,6 +788,47 @@ int main() {
         CHECK(g.call("NtSetInformationFile", {kept_file, iosb, yes, 1, 13}) == 0xC0000022);
         CHECK(g.call("NtClose", {kept_file}) == 0);
         CHECK(fs::exists(root / "hdd" / "partition1" / "save.dat"));
+        {
+            // MoveFile (FileRenameInformation), as the game moves a file it
+            // has copied to the cache partition into place: the handle keeps
+            // the file under its new name; a name taken is refused without
+            // ReplaceIfExists and replaced with it; another device, no
+            // DELETE access and a short structure are refused.
+            const fs::path cache = root / "hdd" / "partition3";
+            const auto rename_info = [&](const std::string& to, bool replace_existing) {
+                const uint32_t info = g.alloc(16), name = g.object_string(to);
+                g.ram[info] = replace_existing ? 1 : 0;
+                g.put32(info + 4, 0);
+                std::memcpy(g.ram.get() + info + 8, g.ram.get() + name, 8);
+                return info;
+            };
+            const uint32_t temp_name = g.attributes("\\Device\\Harddisk0\\Partition3\\tempcopy.___");
+            CHECK(g.call("NtCreateFile", {handle, 0xC0110000, temp_name, iosb, 0, 0x80, 0, 5, 0x60}) == 0);
+            const uint32_t moving = g.u32(handle);
+            CHECK(g.call("NtWriteFile", {moving, 0, 0, 0, iosb, text, 3, 0}) == 0);
+            CHECK(g.call("NtSetInformationFile", {moving, iosb, rename_info("\\Device\\Harddisk0\\Partition3\\moved.bin", false), 15, 10}) ==
+                  0xC0000004);
+            CHECK(g.call("NtSetInformationFile", {moving, iosb, rename_info("\\Device\\Harddisk0\\Partition1\\moved.bin", false), 16, 10}) ==
+                  0xC00000D4);
+            CHECK(g.call("NtSetInformationFile", {moving, iosb, rename_info("\\Device\\Harddisk0\\Partition3\\moved.bin", false), 16, 10}) == 0);
+            CHECK(g.u32(iosb) == 0 && !fs::exists(cache / "tempcopy.___") && fs::file_size(cache / "moved.bin") == 3);
+            CHECK(g.call("NtWriteFile", {moving, 0, 0, 0, iosb, text, 3, 0}) == 0);  // on, at its position
+            CHECK(g.call("NtClose", {moving}) == 0);
+            host::finish_file_work();
+            CHECK(fs::file_size(cache / "moved.bin") == 6);
+            CHECK(g.call("NtCreateFile", {handle, 0xC0110000, temp_name, iosb, 0, 0x80, 0, 5, 0x60}) == 0);
+            const uint32_t second = g.u32(handle);
+            CHECK(g.call("NtSetInformationFile", {second, iosb, rename_info("\\Device\\Harddisk0\\Partition3\\MOVED.BIN", false), 16, 10}) ==
+                  0xC0000035);
+            CHECK(g.call("NtSetInformationFile", {second, iosb, rename_info("\\Device\\Harddisk0\\Partition3\\moved.bin", true), 16, 10}) == 0);
+            CHECK(g.call("NtClose", {second}) == 0);
+            CHECK(fs::file_size(cache / "moved.bin") == 0 && !fs::exists(cache / "tempcopy.___"));
+            CHECK(g.call("NtOpenFile", {handle, 0xC0100000, g.attributes("\\Device\\Harddisk0\\Partition3\\moved.bin"), iosb, 0, 0x60}) == 0);
+            const uint32_t no_delete = g.u32(handle);
+            CHECK(g.call("NtSetInformationFile", {no_delete, iosb, rename_info("\\Device\\Harddisk0\\Partition3\\kept.bin", false), 16, 10}) ==
+                  0xC0000022);
+            CHECK(g.call("NtClose", {no_delete}) == 0 && fs::exists(cache / "moved.bin"));
+        }
 #if !defined(_WIN32)
         // A real write failure is never success, and stays one through the
         // flush, another write and the close.
@@ -903,6 +979,46 @@ int main() {
         }
     }
 
+    // The save signatures' hashes (XcSHAInit/Update/Final, XcHMAC), read in
+    // place from guest memory: FIPS 180's "abc" and a two-block message fed
+    // in uneven pieces, RFC 2202's HMAC-SHA1 case 2 with its data split in
+    // XcHMAC's two parts. And RtlCompareMemoryUlong's whole-ULONG count.
+    {
+        host::register_kernel();
+        Guest g;
+        auto hex = [&](uint32_t at, uint32_t n) {
+            std::string out;
+            for (uint32_t k = 0; k < n; ++k) out += strf("%02x", unsigned(g.ram[at + k]));
+            return out;
+        };
+        const uint32_t ctx = g.alloc(116), digest = g.alloc(20);
+        const std::string abc = "abc";
+        const uint32_t abc_at = g.bytes(abc.data(), uint32_t(abc.size()));
+        g.call("XcSHAInit", {ctx});
+        g.call("XcSHAUpdate", {ctx, abc_at, 3});
+        g.call("XcSHAUpdate", {ctx, 0, 0});  // nothing, at no address: no change
+        g.call("XcSHAFinal", {ctx, digest});
+        CHECK(hex(digest, 20) == "a9993e364706816aba3e25717850c26c9cd0d89d");
+        const std::string two = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        const uint32_t two_at = g.bytes(two.data(), uint32_t(two.size()));
+        g.call("XcSHAInit", {ctx});
+        g.call("XcSHAUpdate", {ctx, two_at, 5});
+        g.call("XcSHAUpdate", {ctx, two_at + 5, 50});
+        g.call("XcSHAUpdate", {ctx, two_at + 55, uint32_t(two.size()) - 55});
+        g.call("XcSHAFinal", {ctx, digest});
+        CHECK(hex(digest, 20) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+        const std::string key = "Jefe", data = "what do ya want for nothing?";
+        const uint32_t key_at = g.bytes(key.data(), 4), data_at = g.bytes(data.data(), uint32_t(data.size()));
+        g.call("XcHMAC", {key_at, 4, data_at, 10, data_at + 10, uint32_t(data.size()) - 10, digest});
+        CHECK(hex(digest, 20) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
+        const uint32_t words = g.alloc(16);
+        for (uint32_t k = 0; k < 3; ++k) g.put32(words + 4 * k, 0xA5A5A5A5u);
+        g.put32(words + 12, 0);
+        CHECK(g.call("RtlCompareMemoryUlong", {words, 16, 0xA5A5A5A5u}) == 12);
+        CHECK(g.call("RtlCompareMemoryUlong", {words, 11, 0xA5A5A5A5u}) == 8);  // whole ULONGs only
+        CHECK(g.call("RtlCompareMemoryUlong", {words, 16, 0}) == 0);
+    }
+
     // Times and their fields (RtlTimeToTimeFields, RtlTimeFieldsToTime).
     {
         host::register_kernel();
@@ -1025,7 +1141,54 @@ int main() {
                 CHECK(guest.call_xdk("IDirectSoundBuffer_SetPitch", {handle, 40000}) == 0);
                 CHECK(guest.call_xdk("IDirectSoundBuffer_GetVoiceProperties", {handle, props}) == 0);
                 CHECK(guest.u32(props + 0x44) == 32767);
+                // On the default bins (none given), SetMixBinVolumes turns the front left and right down.
+                const uint32_t volumes = guest.alloc(8), pairs = guest.alloc(16);
+                guest.put32(volumes, 2);
+                guest.put32(volumes + 4, pairs);
+                guest.put32(pairs, 0); guest.put32(pairs + 4, uint32_t(-600));
+                guest.put32(pairs + 8, 1); guest.put32(pairs + 12, uint32_t(-1200));
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetMixBinVolumes_8", {handle, volumes}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_GetVoiceProperties", {handle, props}) == 0);
+                CHECK(guest.u32(props) == 2 && guest.u32(props + 4) == 0 && int32_t(guest.u32(props + 8)) < -500 &&
+                      guest.u32(props + 12) == 1 && int32_t(guest.u32(props + 16)) < -1100);
+                // DSBPLAY_FROMSTART on a playing buffer goes back to its play
+                // region's start, not to the buffer's first byte.
+                const uint32_t cursors = guest.alloc(8);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetPlayRegion", {handle, 2048, 0}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Play", {handle, 0, 0, 1}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Play", {handle, 0, 0, 3}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_GetCurrentPosition", {handle, cursors, cursors + 4}) == 0);
+                CHECK(guest.u32(cursors) >= 2048 && guest.u32(cursors) < 4096);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Stop", {handle}) == 0);
                 CHECK(guest.call_xdk("IDirectSoundBuffer_Release", {handle}) == 0);
+            }
+            {
+                // SetBufferData inside the buffer's own block (a Lock
+                // pointer) keeps the block: the next buffer of that size
+                // gets other memory, and the first's samples stay.
+                guest.put32(desc + 8, 8192);
+                CHECK(guest.call_xdk("IDirectSound_CreateSoundBuffer", {device, desc, result, 0}) == 0);
+                const uint32_t first = guest.u32(result), locked = guest.alloc(16);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Lock", {first, 0, 0, locked, locked + 4, locked + 8, locked + 12, 2}) == 0);
+                const uint32_t own = guest.u32(locked);
+                CHECK(own != 0);
+                std::memset(guest.ram.get() + own, 0x5A, 8192);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetBufferData", {first, own + 4096, 4096}) == 0);
+                CHECK(guest.call_xdk("IDirectSound_CreateSoundBuffer", {device, desc, result, 0}) == 0);
+                const uint32_t second = guest.u32(result);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Lock", {second, 0, 0, locked, locked + 4, locked + 8, locked + 12, 2}) == 0);
+                CHECK(guest.u32(locked) != own && guest.ram[own + 4096] == 0x5A);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Release", {second}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Release", {first}) == 0);
+            }
+            {
+                // Notifications fire only where the cursor went: stopped at a
+                // play region's end (1000), not past it (3000); round a loop
+                // of 1000..2000, not outside it (500, 3500).
+                CHECK(host::notification_passed(900, 800, 1000, 0, 4000) && !host::notification_passed(3000, 800, 1000, 0, 4000));
+                CHECK(host::notification_passed(1950, 1900, 1100, 1000, 2000) && host::notification_passed(1050, 1900, 1100, 1000, 2000));
+                CHECK(!host::notification_passed(500, 1900, 1100, 1000, 2000) && !host::notification_passed(3500, 1900, 1100, 1000, 2000));
+                CHECK(host::notification_passed(3900, 3800, 100, 0, 4000) && host::notification_passed(50, 3800, 100, 0, 4000));
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
             host::pump_audio(guest.c);
@@ -1372,6 +1535,16 @@ int main() {
             g.call("RtlFreeUnicodeString", {source});
             CHECK(g.u32(source) == 0 && g.u32(source + 4) == 0 && g.call("ExQueryPoolBlockSize", {allocated_wide}) == 0);
             CHECK(g.u32(destination) == 0 && g.u32(destination + 4) == 0 && g.call("ExQueryPoolBlockSize", {ansi}) == 0);
+            {
+                // Too short a destination: STATUS_BUFFER_OVERFLOW, and the length it needs set, as NT does.
+                const uint32_t four = g.alloc(8), narrow = g.alloc(8), wide_out = g.alloc(8);
+                std::memcpy(g.ram.get() + four, "abcd", 5);
+                g.put32(narrow, 0x00050004);
+                g.put32(narrow + 4, four);
+                g.put32(wide_out, 0x0004BEEF);
+                g.put32(wide_out + 4, g.alloc(4));
+                CHECK(g.call("RtlAnsiStringToUnicodeString", {wide_out, narrow, 0}) == 0x80000005 && g.u32(wide_out) == 0x00040008);
+            }
 
             {
                 const uint32_t lhs = g.object_string("ab"), rhs = g.object_string("aB");
@@ -1520,6 +1693,27 @@ int main() {
             g.call("KeSetBasePriorityThread", {map.kthread(), 0});
             CHECK(g.call("NtWaitForSingleObject", {worker, 0, 0}) == 0 && g.call("NtClose", {worker}) == 0);
             CHECK(g.call("NtYieldExecution", {}) == 0x40000024);  // nothing ready: STATUS_NO_YIELD_PERFORMED
+            g_io_completion.clear();
+        }
+        {
+            // A thread a higher priority takes the processor from, its
+            // quantum not over, goes first of its own priority again (NT's
+            // dispatcher): the one of its priority already waiting runs
+            // after it, not in its place.
+            constexpr uint32_t same_work = 0x12340014, high_work = 0x12340018;
+            g_io_completion.clear();
+            CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, same_work, 0, 0, 0, 0}) == 0);
+            const uint32_t same = g.u32(out);
+            CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, high_work, 0, 1, 0, 0}) == 0);
+            const uint32_t high = g.u32(out);
+            g.call("KeSetBasePriorityThread", {host::sched::handle_object(high), 4});
+            CHECK(g.call("NtResumeThread", {high, previous}) == 0 && g_io_completion.empty());
+            rt::preempt();  // the higher one runs, then this thread again
+            CHECK(!g_io_completion.empty() && g_io_completion.front() == high_work);
+            CHECK(g.call("NtWaitForSingleObject", {same, 0, 0}) == 0);
+            CHECK(!g_io_completion.empty() && g_io_completion.front() == same_work);
+            CHECK(g.call("NtWaitForSingleObject", {high, 0, 0}) == 0);
+            CHECK(g.call("NtClose", {same}) == 0 && g.call("NtClose", {high}) == 0);
             g_io_completion.clear();
         }
         {
@@ -1672,7 +1866,8 @@ int main() {
         CHECK(g.u32(iosb + 4) == 32);
         CHECK(g.call("NtWaitForSingleObject", {completion_event, 0, immediate}) == 0);
         CHECK(g.call("NtWaitForSingleObject", {completion_event, 1, immediate}) == 0 && g_io_completion.empty());  // the set event first
-        CHECK(g.call("KeDelayExecutionThread", {1, 1, immediate}) == 0xC0);
+        // The processor mode is a CCHAR: UserMode (1) pushed with other bytes above it is still alertable.
+        CHECK(g.call("KeDelayExecutionThread", {0xFFFFFF01u, 1, immediate}) == 0xC0);
         CHECK(g_io_completion == std::vector<uint32_t>({0x12345, 0x54321, iosb, 0}));
         CHECK(g.call("NtClearEvent", {completion_event}) == 0);
         CHECK(g.call("NtFsControlFile", {device, completion_event, 0, 0, iosb, 0x90020, 0, 0, 0, 0}) == 0);

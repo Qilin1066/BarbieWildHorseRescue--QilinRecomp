@@ -171,6 +171,7 @@ struct DirectSound {
     float peak = 0;                                      // the mix's loudest sample since the sound log last looked
     bool paused = false;                                 // the settings menu is up: nothing mixed, the clock stopped
     std::chrono::steady_clock::time_point paused_at;
+    uint64_t clock_floor = 0;                            // the audio clock's last reading (it never goes back)
     std::condition_variable wake;
     void stop() {
         if (mixer.joinable()) {
@@ -292,18 +293,43 @@ Buffer& buffer(rt::Context& c, uint32_t a, const char* fn) {
     return *it->second;
 }
 
-// The audio clock: 48 kHz frames since DirectSoundCreate, on the host's clock.
+// The most the mix is brought up to the clock in one go: a second.
+constexpr uint64_t kMaxCatchUp = audio::kOutputRate;
+
+// The audio clock: 48 kHz frames since DirectSoundCreate, on the host's
+// clock (the lock held). Where the mix has fallen more than kMaxCatchUp
+// behind it, the process stood still (a sleep, a debugger, the machine
+// suspended): the clock lets that time go, as the settings menu's pause
+// does, rather than mix all of it at once while holding the lock (a sleep
+// of an hour was 170 million frames, with the game frozen until they were
+// done, and all but the last 60 ms thrown away). Everything that reads it
+// (the mixer, the notifications, the APU counter XACT times itself by)
+// sees one clock, and it never goes back.
 uint64_t audio_now() {
-    const DirectSound& d = ds();
+    DirectSound& d = ds();
     if (!d.object) return 0;
-    if (d.paused) return uint64_t(std::chrono::duration<double>(d.paused_at - d.epoch).count() * audio::kOutputRate);
-    return uint64_t(std::chrono::duration<double>(host::clock::now() - d.epoch).count() * audio::kOutputRate);
+    const auto at = d.paused ? d.paused_at : host::clock::now();
+    uint64_t now = uint64_t(std::chrono::duration<double>(at - d.epoch).count() * audio::kOutputRate);
+    if (!d.paused && !host::clock::is_virtual() && now > d.mixed + kMaxCatchUp) {
+        const uint64_t lost = now - d.mixed - kMaxCatchUp;
+        d.epoch += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(double(lost) / audio::kOutputRate));
+        std::printf("qilin_run: sound: the program stood still for %.1f s (a sleep or a debugger); the sound takes up where it was\n",
+                    double(lost + kMaxCatchUp) / audio::kOutputRate);
+        now = d.mixed + kMaxCatchUp;
+    }
+    d.clock_floor = std::max(d.clock_floor, now);
+    return d.clock_floor;
 }
 
 // The APU's global sample counter (NV_PAPU_XGSCNT): 48 kHz frames since the
 // APU started, which XACT reads directly as its clock. Here it's the mixer's
-// clock, so XACT's timing and the sound it hears stay in step.
-uint32_t apu_global_sample_count() { return uint32_t(audio_now()); }
+// clock, so XACT's timing and the sound it hears stay in step. (Read under
+// the lock: the clock's start moves at a pause and after a stall.)
+uint32_t apu_global_sample_count() {
+    Lock lock_(ds().m);
+    return uint32_t(audio_now());
+}
 
 // One block of the mix: every voice into the bins (submixes' sources
 // first, into their inputs too), the reverb on its bin, the crosstalk canceller's
@@ -394,17 +420,16 @@ void catch_up_locked() {
         for (auto& [addr, b] : d.buffers) {
             if (!b->notifies.empty()) {
                 // The cursor's travel over this block: from notify_pos to
-                // where it is now, around the buffer's end if it wrapped,
-                // or to the end if the voice stopped.
+                // where it is now (where it stopped, if it did), around the
+                // loop if it wrapped: from there to the loop's end and from
+                // the loop's start on. Offsets outside what it went over
+                // (past a play region's end, outside the loop) don't pass.
                 const bool on = b->voice.playing();
                 const uint32_t prev = b->notify_pos, pos = b->voice.position_bytes();
                 if (b->notify_playing) {
+                    const audio::Voice::Span loop = b->voice.loop_bytes();
                     for (const Buffer::Notify& note : b->notifies) {
-                        bool passed;
-                        if (note.offset == kNotifyStop) passed = !on;
-                        else if (!on) passed = note.offset >= prev;
-                        else if (pos >= prev) passed = note.offset >= prev && note.offset < pos;
-                        else passed = note.offset >= prev || note.offset < pos;
+                        const bool passed = note.offset == kNotifyStop ? !on : notification_passed(note.offset, prev, pos, loop.start, loop.end);
                         if (passed) d.notify_events.push_back(note.event);
                     }
                 }
@@ -570,7 +595,10 @@ void direct_sound_create(rt::Context& c) {
             }
         }
         std::printf("qilin_run: DirectSound: %u Hz software mix %s, to %s%s%s\n", audio::kOutputRate,
-                    host::clock::is_virtual() ? "on guest threads" : "on its own thread", d.out && d.out->channels() == 6 ? "5.1" : "stereo", d.wav ? ", written to " : "", d.wav ? d.dump_path.c_str() : "");
+                    host::clock::is_virtual() ? "on guest threads" : "on its own thread",
+                    // (No device, muted or headless: "to stereo" read as if it played.)
+                    !d.out ? "no sound device (muted)" : d.out->channels() == 6 ? "5.1" : "stereo",
+                    d.wav ? ", written to " : "", d.wav ? (d.dump_path + " (stereo)").c_str() : "");
     }
     ++d.refs;
     st(c, arg(c, 1), d.object);
@@ -681,7 +709,11 @@ void set_buffer_data(rt::Context& c) {
     b.synchronized_loop.reset();
     uint32_t data = arg(c, 1);
     const uint32_t bytes = arg(c, 2);
-    if (b.own && (data != b.own || bytes > b.own_bytes)) {
+    // The buffer's own block goes back to the cache only when the new data
+    // is elsewhere: data inside it (a Lock pointer, or its start with more
+    // bytes) still reads it, and the cache would hand it out, zeroed, to the
+    // next buffer.
+    if (b.own && (data < b.own || data - b.own >= b.own_bytes)) {
         ds().spare_memory.emplace(b.own_bytes, b.own);
         b.own = b.own_bytes = 0;
     }
@@ -749,8 +781,15 @@ BUFFER_SETTER(set_mix_bins, 8, {
     b.voice.mix_bins = read_mix_bins(c, bins);
     b.voice.mix_bins_explicit = bins != 0;
 })
-// SetMixBinVolumes changes the volumes of bins the voice already feeds.
+// SetMixBinVolumes changes the volumes of bins the voice already feeds. A
+// voice on the default bins (none given) feeds the front left and right:
+// those are made its list first, or their volumes were dropped and the
+// sound played on at full level.
 BUFFER_SETTER(set_mix_bin_volumes, 8, {
+    if (b.voice.mix_bins.empty() && !b.voice.mix_bins_explicit) {
+        b.voice.mix_bins = {{audio::kFrontLeft, 0}, {audio::kFrontRight, 0}};
+        b.voice.mix_bins_explicit = true;
+    }
     for (const audio::MixBinVolume& v : read_mix_bins(c, arg(c, 1)))
         for (audio::MixBinVolume& m : b.voice.mix_bins)
             if (m.bin == v.bin) m.volume = v.volume;
@@ -1049,7 +1088,10 @@ void play(rt::Context& c) {
                 if (other->synchronized_loop || other->synch_paused) pending += slots(*other);
             if (pending > 29) return ret(c, kDsFxUnavailable, 16);
         }
-        if (flags & 2) b.voice.set_position(0);
+        // DSBPLAY_FROMSTART: the start of the play region (SetPlayRegion),
+        // where the voice's own start is. Offset 0 put a playing voice
+        // before its region, playing bytes the game had excluded.
+        if (flags & 2) b.voice.set_position(b.voice.play_start_bytes());
         if (arm || b.synchronized_loop) b.synchronized_loop = (flags & 1) != 0;
         else b.voice.play((flags & 1) != 0);
         notify_moved(b);
@@ -1476,7 +1518,7 @@ void voice_properties(rt::Context& c) {
     const uint32_t out = arg(c, 1);
     const audio::Voice& v = b.voice;
     std::vector<audio::MixBinVolume> bins = v.mix_bins;
-    if (bins.empty()) bins = {{audio::kFrontLeft, 0}, {audio::kFrontRight, 0}};
+    if (bins.empty() && !v.mix_bins_explicit) bins = {{audio::kFrontLeft, 0}, {audio::kFrontRight, 0}};  // an explicit empty list: none
     if (bins.size() > 8) unmodelled(fn, strf("%zu mix bins", bins.size()));
     st(c, out, uint32_t(bins.size()));
     for (uint32_t i = 0; i < 8; ++i) {
@@ -1698,6 +1740,11 @@ constexpr DsFn kDs[] = {
 };
 
 }  // namespace
+
+bool notification_passed(uint32_t offset, uint32_t prev, uint32_t pos, uint32_t loop_start, uint32_t loop_end) {
+    if (pos >= prev) return offset >= prev && offset < pos;
+    return (offset >= prev && offset < std::max(loop_end, prev)) || (offset >= loop_start && offset < pos);
+}
 
 void set_output_volume(float volume) {
     Lock lock_(ds().m);

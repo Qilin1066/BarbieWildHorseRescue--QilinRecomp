@@ -5,6 +5,8 @@
 // locks, XAPI's thread data) sees what it would on the Xbox.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <ctime>
 #include <map>
 #include <cstdio>
 #include <cstdlib>
@@ -110,7 +112,8 @@ void rtl_try_enter_critical_section(rt::Context& c) {
 
 // ---------------------------------------------------------------- memory
 constexpr uint32_t kStatusSuccess = 0, kStatusInvalidParameter = 0xC000000D, kStatusNoMemory = 0xC0000017,
-                   kStatusConflictingAddresses = 0xC0000018, kStatusMemoryNotAllocated = 0xC00000A0;
+                   kStatusConflictingAddresses = 0xC0000018, kStatusMemoryNotAllocated = 0xC00000A0,
+                   kStatusFreeVmNotAtBase = 0xC000009F;
 constexpr uint32_t kMemCommit = 0x1000, kMemReserve = 0x2000, kMemDecommit = 0x4000, kMemRelease = 0x8000,
                    kMemTopDown = 0x100000;
 
@@ -180,15 +183,27 @@ void nt_free_virtual_memory(rt::Context& c) {
     const uint32_t base = ld(c, pbase), size = ld(c, psize);
     VirtualMemory& v = space_of(base);
     uint32_t status = kStatusSuccess;
+    // Inside a reservation but not at its base, where the whole of it is
+    // meant (MEM_RELEASE, or size 0): NT's STATUS_FREE_VM_NOT_AT_BASE, not
+    // "not allocated" (the memory is).
+    const auto at = v.query(base);
+    const bool away_from_base = at && at->state != VirtualMemory::kMemFree && at->allocation_base != base;
     if (type == kMemRelease) {
         const uint32_t bytes = v.region_size(base);
-        if (!bytes || (size != 0 && size != bytes)) status = kStatusMemoryNotAllocated;
+        if (away_from_base && size == 0) status = kStatusFreeVmNotAtBase;
+        // A size is rounded out to whole pages first, as NT does: the size
+        // the caller asked for (0x1800 of a 0x2000 region) releases it.
+        else if (!bytes || (size != 0 && ((uint64_t(base & (VirtualMemory::kPage - 1)) + size + VirtualMemory::kPage - 1) &
+                                          ~uint64_t(VirtualMemory::kPage - 1)) != bytes))
+            status = kStatusMemoryNotAllocated;
         else {
             v.release(base);
             st(c, psize, bytes);
         }
     } else if (type == kMemDecommit) {
-        if (!v.decommit(base, size)) {
+        if (away_from_base && size == 0) {
+            status = kStatusFreeVmNotAtBase;
+        } else if (!v.decommit(base, size)) {
             status = kStatusMemoryNotAllocated;
         } else {  // the range decommitted, in whole pages, back to the caller
             const uint32_t first = base & ~(VirtualMemory::kPage - 1);
@@ -215,6 +230,8 @@ void nt_query_virtual_memory(rt::Context& c) {
         i = *q;
     } else if (auto vq = virtual_memory().query(addr)) {
         i = *vq;
+    } else if (addr < 0x10000) {  // below the image (the null page): nothing is mapped there
+        i = {page, 0, 0, 0x10000 - page, VirtualMemory::kMemFree, 1, 0};
     } else if (addr < v.lo()) {  // the image: committed, MEM_IMAGE
         i = {page, 0x10000, 0x40, v.lo() - page, VirtualMemory::kMemCommit, 0x40, 0x1000000};
     } else if (addr < memory_map().ram_size) {  // the main stack and the kernel's area: committed
@@ -380,9 +397,31 @@ Setting kSettings[] = {
     {0x012, 1, "DVD region 1"},          {0x103, 0x00400100, "AV region: NTSC-M"},
     {0x104, 1, "game region: North America"},
 };
+// The time zone's bias, in minutes (UTC is local time plus the bias), as
+// the host's is now: XAPI turns the system time (UTC) into local time with
+// it, as the dates the game shows its saves with. It was always 0, so they
+// read in UTC. Daylight saving is today's, kept for the run (no change
+// dates given: XAPI then applies none). With virtual time 0, as the clock's
+// start is fixed.
+int32_t time_zone_bias() {
+    if (clock::is_virtual()) return 0;
+    const std::time_t now = std::time(nullptr);
+    std::tm local{}, utc{};
+#ifdef _WIN32
+    if (localtime_s(&local, &now) || gmtime_s(&utc, &now)) return 0;
+#else
+    if (!localtime_r(&now, &local) || !gmtime_r(&now, &utc)) return 0;
+#endif
+    utc.tm_isdst = local.tm_isdst;  // both read back as local time: their difference is the offset
+    const std::time_t local_back = std::mktime(&local), utc_back = std::mktime(&utc);
+    if (local_back == std::time_t(-1) || utc_back == std::time_t(-1)) return 0;
+    return -int32_t(std::lround(std::difftime(local_back, utc_back) / 60.0));
+}
+
 void ex_query_non_volatile_setting(rt::Context& c) {
     const uint32_t index = arg(c, 0), ptype = arg(c, 1), value = arg(c, 2), len = arg(c, 3), plen = arg(c, 4);
     const auto it = std::ranges::find(kSettings, index, &Setting::index);
+    if (index == 0x002 && it != std::end(kSettings)) it->value = uint32_t(time_zone_bias());
     if (index == 0x009 && it != std::end(kSettings)) it->value = g_audio_flags;
     if (index == 0x007 && it != std::end(kSettings)) it->value = g_language;
     if (index == 0x008 && it != std::end(kSettings)) it->value = g_widescreen ? 0x00410000u : 0x00400000u;
@@ -392,8 +431,9 @@ void ex_query_non_volatile_setting(rt::Context& c) {
         // it): checksum, time zone bias, standard and daylight names, their
         // change dates and biases, language, video and audio flags, parental
         // controls, and the network settings, 0x60 bytes. Built from the same
-        // values the single settings return; the time zone is UTC with no
-        // daylight saving, and what has no single setting is zero.
+        // values the single settings return; the time zone is the host's
+        // bias with no daylight saving dates, and what has no single
+        // setting is zero.
         constexpr uint32_t kUserSection = 0x60;
         if (len < kUserSection) {
             ret(c, 0xC0000023, 20);  // STATUS_BUFFER_TOO_SMALL
@@ -404,6 +444,7 @@ void ex_query_non_volatile_setting(rt::Context& c) {
             return s != std::end(kSettings) ? s->value : 0u;
         };
         for (uint32_t k = 0; k < kUserSection; k += 4) st(c, value + k, 0);
+        st(c, value + 0x04, uint32_t(time_zone_bias()));
         st(c, value + 0x30, g_language);
         st(c, value + 0x34, g_widescreen ? 0x00410000u : 0x00400000u);
         st(c, value + 0x38, g_audio_flags);
@@ -458,6 +499,7 @@ constexpr StatusMap kDosErrors[] = {
     // its last error like any other.
     {0xC0000004, 24},  {0xC0000024, 6},   {0xC0000046, 288}, {0xC0000047, 298}, {0xC000004A, 156},
     {0xC000004B, 5},   {0xC0000056, 5},  // (a file marked for deletion: ERROR_ACCESS_DENIED)
+    {0xC000009F, 487}, {0xC00000D4, 17},  // memory freed away from its base; MoveFile to another drive
 };
 uint32_t dos_error(uint32_t status) {
     if (status & 0x20000000u) return status;  // customer-defined codes
@@ -1029,7 +1071,9 @@ void mm_create_kernel_stack(rt::Context& c) {
         out_of_memory("MmCreateKernelStack", bytes);
         return ret(c, 0, 8);
     }
-    const uint32_t top = limit + bytes;
+    // The top of the whole pages, as the kernel rounds the size: not
+    // part-way into the last committed page.
+    const uint32_t top = limit + uint32_t(committed);
     g_kernel_stacks.emplace(limit, top);
     ret(c, top, 8);
 }
@@ -1064,6 +1108,8 @@ void rtl_ansi_string_to_unicode_string(rt::Context& c) {
         rt::st16(mem(c), d + 2, uint16_t(bytes), 0);
         st(c, d + 4, buf);
     } else {
+        // The length is stored before the check, as NT does: a caller sizes its buffer from it.
+        rt::st16(mem(c), d, uint16_t(2 * n), 0);
         if (bytes > rt::ld16(mem(c), d + 2, 0)) return ret(c, 0x80000005, 12);  // STATUS_BUFFER_OVERFLOW
         buf = ld(c, d + 4);
     }

@@ -181,6 +181,15 @@ void Voice::set_loop_region(uint32_t start, uint32_t length) {
 
 void Voice::set_position(uint32_t bytes) { pos_ = double(format_.bytes_to_frames(bytes)); }
 
+uint32_t Voice::play_start_bytes() const { return uint32_t(format_.frames_to_bytes(play_start_)); }
+
+Voice::Span Voice::loop_bytes() const {
+    const uint64_t end = region_end();
+    const uint64_t loop_start = std::max(loop_start_, play_start_);
+    const uint64_t loop_end = loop_len_ ? std::min(end, loop_start + *loop_len_) : end;
+    return {uint32_t(format_.frames_to_bytes(loop_start)), uint32_t(format_.frames_to_bytes(std::max(loop_start, loop_end)))};
+}
+
 uint32_t Voice::position_bytes() const { return uint32_t(format_.frames_to_bytes(uint64_t(pos_))); }
 
 void Voice::play(bool looping) {
