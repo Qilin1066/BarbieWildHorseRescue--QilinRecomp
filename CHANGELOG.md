@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-18
+
 - Sound: after the program stands still (a sleep, a debugger, a long hitch) the mixer takes up where it was, with at most a second caught up, instead of mixing the whole time away in one burst and pushing the game's sound clock ahead; the APU's sample counter is read under the mixer's lock
 - Sound: Play with DSBPLAY_FROMSTART goes back to the start of the buffer's play region, not its first byte; SetMixBinVolumes on a buffer on the default speakers (front left and right) changes their volumes (they were dropped and the sound played on at full level), and GetVoiceProperties reports an explicitly empty mix bin list as empty
 - Sound: play-cursor notifications fire only at positions the cursor went over: not those past a play region's end when the voice stops there, nor those outside a loop region at every loop
