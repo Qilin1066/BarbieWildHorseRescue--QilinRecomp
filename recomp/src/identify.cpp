@@ -12,6 +12,7 @@
 
 #include "game.hpp"
 #include "game_file.hpp"
+#include "json.hpp"
 #include "path.hpp"
 #include "sha256.hpp"
 #include "xbe.hpp"
@@ -61,9 +62,19 @@ std::string region_text(uint32_t region) {
 
 std::string json_string(std::string_view s) {
     std::string out = "\"";
-    for (const char c : s) {
+    for (size_t at = 0; at < s.size(); ++at) {
+        const char c = s[at];
         const auto u = static_cast<unsigned char>(c);
-        if (c == '"' || c == '\\') {
+        if (u >= 0x80) {
+            // Well-formed UTF-8 as it is; anything else (a Linux file name
+            // in another encoding) as U+FFFD, so the launcher can read it.
+            if (const size_t n = utf8_sequence(s, at)) {
+                out.append(s.substr(at, n));
+                at += n - 1;
+            } else {
+                out += "\\ufffd";
+            }
+        } else if (c == '"' || c == '\\') {
             out += '\\';
             out += c;
         } else if (c == '\n') {
@@ -75,7 +86,7 @@ std::string json_string(std::string_view s) {
         } else if (u < 0x20) {
             out += std::format("\\u{:04x}", unsigned(u));
         } else {
-            out += c;  // UTF-8 as it is
+            out += c;
         }
     }
     return out + "\"";
@@ -112,7 +123,8 @@ std::optional<Identity> identify_image(const fs::path& image, const SupportedBui
 // Why a folder with no default.xbe can't be used, as helpfully as it can
 // say: a disc image in it (not yet extracted; another game's or release's
 // named), or the extracted disc one folder further down.
-Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<const game::BuildDescription> releases) {
+Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<const game::BuildDescription> releases,
+               bool allow_disc_image) {
     std::error_code ec;
     std::optional<std::string> image, inner;
     fs::path image_path;
@@ -142,7 +154,11 @@ Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<c
             }
             found->code = 2;
             found->ok = false;
-            found->message = std::format("{} It is {}, the right disc. {}", holds, build.title, kExtract);
+            // Where the image itself can be chosen (the Windows launcher
+            // extracts it), that's what to do: no other tool needed.
+            found->message = allow_disc_image
+                                 ? std::format("{} It is {}, the right disc: choose the disc image {} itself.", holds, build.title, *image)
+                                 : std::format("{} It is {}, the right disc. {}", holds, build.title, kExtract);
             return *found;
         }
         return answer(2, std::format("{} {}", holds, kExtract));
@@ -277,7 +293,7 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
         folder = input;
         const auto executable = find_extracted_xbe(folder);
         if (!executable) return answer(2, executable.error());
-        if (executable->empty()) return no_xbe(folder, build, releases);
+        if (executable->empty()) return no_xbe(folder, build, releases, allow_disc_image);
         xbe_path = *executable;
     } else {
         // A file: default.xbe itself (its folder is the disc's), else the

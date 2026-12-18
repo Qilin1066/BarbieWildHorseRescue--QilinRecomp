@@ -549,6 +549,11 @@ void test_identify() {
     CHECK(i.code == 2 && i.id == "VU-042" && i.message.starts_with("This is the disc image of Barbie Horse Adventures: Wild Horse Rescue (USA), the right disc"));
     i = id(mine);
     CHECK(i.code == 2 && i.message.contains("It is Barbie Horse Adventures: Wild Horse Rescue (USA), the right disc.") && i.message.contains("extract-xiso"));
+    // Where the image itself may be chosen (the Windows launcher), the folder
+    // holding it says to choose it, not to extract it with another tool.
+    i = id(mine, {}, true);
+    CHECK(i.code == 2 && i.message.ends_with("the right disc: choose the disc image Wild Horse Rescue.iso itself.") &&
+          !i.message.contains("extract-xiso"));
     i = id(mine / "Wild Horse Rescue.iso", "Barbie Horse Adventures: Wild Horse Rescue (USA)", true);
     CHECK(i.code == 0 && i.ok && i.message.ends_with(": the right disc."));
     put(mine / "Part.iso", make_disc_with(right, {"Packages"}));
@@ -618,6 +623,9 @@ void test_identify() {
     }
 #endif
 
+    Identity latin1;  // a Linux file name in another encoding: still JSON the launcher can read
+    latin1.message = "Can't find /home/m\xE9lanie/disc";
+    CHECK(to_json(latin1).contains("Can't find /home/m\\ufffdlanie/disc"));
     Identity quoted;
     quoted.message = "a \"b\"\n";
     CHECK(to_json(quoted) ==
@@ -1889,6 +1897,15 @@ int main(int argc, char** argv) {
         // (kept out of CHECK: MSVC's preprocessor mangles raw strings when stringizing)
         const std::string expected = R"({"a":7,"b":true,"s":"x\"y","n":null})";
         CHECK(j.str() == expected);
+    }
+    {
+        // Well-formed UTF-8 kept; a Latin-1 byte, a stray continuation byte, a
+        // cut-off sequence, an overlong form and a surrogate become U+FFFD.
+        JsonWriter j;
+        j.begin_array().value(std::string_view("\xC3\xA9\xF0\x9F\x98\x80|\xE9|\x80|\xE2\x82|\xC0\xAF|\xED\xA0\x80")).end_array();
+        const std::string expected = "[\"\xC3\xA9\xF0\x9F\x98\x80|\\ufffd|\\ufffd|\\ufffd\\ufffd|\\ufffd\\ufffd|\\ufffd\\ufffd\\ufffd\"]";
+        CHECK(j.str() == expected);
+        CHECK(utf8_sequence("\xF4\x90\x80\x80", 0) == 0 && utf8_sequence("\xF4\x8F\xBF\xBF", 0) == 4);  // past U+10FFFF; the last
     }
 
     // ---------------------------------------------------------------- game.hpp

@@ -134,7 +134,8 @@ int usage() {
                "  qilin anchors  <game>\n"
                "  qilin identify <disc folder> --json [--build <title>] [--allow-disc-image]\n"
                "  qilin --version | --help\n"
-               "  --any-build: read an executable that is not the supported build\n");
+               "  --any-build: read an executable that is not the supported build\n"
+               "exit status: 0 done, 1 an error, 2 a usage error, 3 a check failed, 4 not the supported build\n");
     return 2;
 }
 
@@ -222,6 +223,10 @@ void write_file(const std::filesystem::path& path, std::string_view s) {
     }
     std::ofstream f(path, std::ios::binary);
     if (!f || !f.write(s.data(), std::streamsize(s.size()))) throw Failure{"cannot write " + utf8_path(path)};
+    // The last bytes reach the file at the close: a full disk shows there,
+    // and a cut-off generated file would otherwise fail later, in the compiler.
+    f.close();
+    if (!f) throw Failure{"cannot finish writing " + utf8_path(path) + " (is the disk full?)"};
 }
 
 using File = std::unique_ptr<FILE, int (*)(FILE*)>;
@@ -443,7 +448,12 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
     const Conventions conv = g_supported ? game::conventions() : Conventions{};
     Lifter lifter(dec, &conv);
     const std::filesystem::path dir = native_path(*outdir);
-    std::filesystem::create_directories(dir);
+    // A path that can't be a folder (a file there, a read-only place, no such
+    // drive) is the user's to fix, not an "internal error".
+    if (std::error_code made; !std::filesystem::create_directories(dir, made) && made)
+        throw Failure{std::format("cannot create the output folder {}: {}", utf8_path(dir), made.message())};
+    if (std::error_code is_dir; !std::filesystem::is_directory(dir, is_dir))
+        throw Failure{std::format("the output folder {} isn't a folder", utf8_path(dir))};
 
     std::vector<uint32_t> done;
     std::set<uint32_t> called;  // direct call and tail-call targets of lifted code
@@ -736,10 +746,12 @@ int cmd_identify(int argc, char** argv) {
         else if (a == "--allow-disc-image") allow_disc_image = true;
         else if (a == "--build" && i + 1 < argc) build = argv[++i];
         else if (!a.starts_with("-") && !path) path = std::string(a);
-        else problem = std::format("identify: unexpected argument {}", a);
+        else if (problem.empty()) problem = std::format("identify: unexpected argument {}", a);
     }
-    if (!path) problem = allow_disc_image ? "identify takes one disc image or folder" : "identify takes one folder";
-    if (!json) problem = "identify needs --json";
+    // The first problem, which is the one to fix: a mistyped option isn't
+    // reported as the folder after it.
+    if (problem.empty() && !path) problem = allow_disc_image ? "identify takes one disc image or folder" : "identify takes one folder";
+    if (problem.empty() && !json) problem = "identify needs --json";
     Identity id;
     if (!problem.empty()) {
         id.message = problem;
@@ -912,6 +924,9 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
             cfg.run();
             for (uint32_t a : cfg.all_instructions()) emit(out.get(), dec, *dec.decode(a));
         }
+        // A listing cut short by a full disk would check as fewer instructions.
+        if (std::fflush(out.get()) != 0 || std::ferror(out.get()))
+            throw Failure{std::format("cannot write {}", opt(args, "-o").value_or("the listing"))};
         return 0;
     }
     if (cmd == "coverage") {
