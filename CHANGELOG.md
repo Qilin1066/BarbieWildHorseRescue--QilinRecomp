@@ -4,6 +4,17 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- F11 and Alt+Enter switch full screen with the settings menu open, as its Full screen entry says (the menu took the keys and nothing happened)
+- The menu's Full screen box saves full screen only when the switch worked; a refused switch is said in the log instead of being kept for the next start
+- Rumble comes back after the game's window is in front again, after the settings menu closes and after it's turned on again in the menu, as the game left it (the motors stayed off until the game happened to change them)
+- Temporary files left in the data folder by a crash or a power cut in the middle of writing the settings or the pipeline cache are removed at the next start
+- The Controls page shows keys as the keyboard's layout names them (on an AZERTY keyboard the key labelled Z shows as Z, not W); the settings file keeps the same names as before
+- A shader setup the renderer can't build (combiner output mappings 5 and 7, an alpha test function outside D3D's) stops with a message naming it instead of an unexplained exception
+- FSR 3: a start of its upscaler that failed for lack of memory is taken up again next time without writing through an unmapped buffer (a crash) or leaking a sampler each try
+- LoadVertexShader loads a program at the slot it's given (it took the slot number for a word offset), and a slot near the 32-bit limit can no longer wrap past the bounds check
+- The CPU's copies of the frame buffer check the buffer lies inside the game's memory, as the other surface copies do
+- NtOpenSymbolicLinkObject finds a drive letter named under ObDosDevicesDirectory() ("D:" with its root), as NtOpenFile does
+- A request for 0 bytes of contiguous memory no longer logs an out-of-memory line
 - A settings file that is there but can't be read (another user's, held by another program, a cloud copy not yet downloaded) is no longer replaced with the defaults when the menu closes: the menu says the changes weren't saved, and the file keeps every setting it had
 - A settings file with a line that can't be read (a hand edit such as `vsync = of`) is kept as `wildhorserescue.ini.bak` before the menu writes it again without that line
 - A settings file saved as UTF-16 (Notepad's "Unicode") or with old Mac line ends is read, instead of every line being ignored
@@ -21,6 +32,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A save that can't be written because the disk is full is reported to the game as a full disk, not as "access denied"
 - File reads and writes given a semaphore, mutant or thread handle for their event are refused as the Xbox kernel refuses them (STATUS_OBJECT_TYPE_MISMATCH), instead of resetting and signalling that object as if it were an event
 - XcSHAUpdate and XcHMAC (the game's save signatures) hash the game's memory where it is, and a length past the end of the address space stops with a message naming it instead of an out-of-memory exception
+- Docs: README says the game plays on Android too, counts four test programs (and docs/runtime.md lists `x87`), and gives qilin's exit codes; docs/platforms.md's table of `qilin identify` answers matches the code (the release picked by its SHA-256, a changed `default.xbe`, the European release, an unknown `--build`) and names the runner release tags use
 
 ## [0.20.0] - 2026-12-17
 

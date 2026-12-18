@@ -1,6 +1,6 @@
 # BarbieWildHorseRescue--QilinRecomp
 
-**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
+**Plays on Windows, macOS, Linux, Android and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
 
 A static recompilation of **Barbie Horse Adventures: Wild Horse Rescue** (Blitz Games / Vivendi Universal Games, original Xbox, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (the download needs macOS 14.5 or later, for the Apple compiler that builds the game).
 
@@ -169,7 +169,7 @@ build/qilin lift     <game> --out gen/          # lift to C++ (gen/ is gitignore
 build/qilin_run      <extracted disc> [--data-dir DIR] [--ram-mb N]   # run it (built with -DQILIN_GEN_DIR=gen)
 ```
 
-Another build is refused unless `--any-build` is given. `qilin_run` with no arguments lists its other options, including `--headless`, `--press`, `--dump-frames` and `--virtual-time`, which makes a scripted run repeatable frame for frame ([`docs/runtime.md`](docs/runtime.md)).
+Another build is refused unless `--any-build` is given. `qilin` exits 0 when it's done, 1 on an error, 2 on a usage error, 3 when a check fails (`coverage`, a `lift` that can't be completed) and 4 for an executable that isn't the supported build. `qilin_run` with no arguments lists its other options, including `--headless`, `--press`, `--dump-frames` and `--virtual-time`, which makes a scripted run repeatable frame for frame ([`docs/runtime.md`](docs/runtime.md)).
 
 `build/qilin_menu_preview` shows the settings menu (F1 or Esc) over a test card, with no game needed.
 
@@ -177,7 +177,7 @@ Code that compiles lifted C++ must link the `qilin_runtime` target (or pass `-ff
 
 ### Checks
 
-- **`ctest`**: unit tests on a synthetic XBE and disc image, and three hand-assembled programs lifted, built and run. No game files needed.
+- **`ctest`**: unit tests on a synthetic XBE and disc image, and four hand-assembled programs lifted, built and run. No game files needed.
 - **Decoder check** (`tools/check/verify_decoder.py`): Zydis against LLVM on the game's `qilin insns` listings; every reachable instruction agrees.
 - **x87 checks** (`tools/check/x87/`): x87 arithmetic against exact results and mpmath. No game needed.
 - **Differential test** (`tools/difftest/`): every lifted function against the original x86 under Unicorn on random states, registers and written memory compared bit for bit ([`docs/recompiler-core.md`](docs/recompiler-core.md)).

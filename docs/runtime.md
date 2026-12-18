@@ -55,6 +55,7 @@ The XBE's preloaded sections that are neither writable nor code (`.rdata`, after
 | Program | What it does | Passes when |
 |---|---|---|
 | `hello` | calls the kernel through its thunk table, loops, writes its BSS | the entry point returns 42 |
+| `x87` | keeps values on the x87 stack across calls (1 + 2.25 and 2.25, stored as integers) | the entry point returns 87 |
 | `files` | opens `\Device\CdRom0\HELLO.TXT`, reads it, closes it | it returns the sum of the file's bytes |
 | `missing` | calls a kernel function the runtime lacks | the runtime stops naming `DbgPrint`, its ordinal and the caller |
 
