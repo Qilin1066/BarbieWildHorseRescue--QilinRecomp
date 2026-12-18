@@ -13,12 +13,15 @@ trap 'rm -rf "$tmp"' EXIT
     for pass in 1 2 3; do
         for stage in vert frag; do
             if [ "$stage" = vert ]; then kind=-DVERTEX; else kind=-DFRAGMENT; fi
-            glslangValidator -V --target-env vulkan1.3 -DPASS=$pass $kind -S "$stage" -o "$tmp/s.spv" "$src" >/dev/null
+            glslangValidator -V --target-env vulkan1.3 -DPASS=$pass $kind -S "$stage" -o "$tmp/s.spv" "$src" >"$tmp/glslang.log" || { cat "$tmp/glslang.log" >&2; exit 1; }
             spirv-val --target-env vulkan1.3 "$tmp/s.spv"
             echo "inline constexpr uint32_t kSmaa${pass}_${stage}[] = {"
             od -An -v -tx4 "$tmp/s.spv" | awk '{ line = "   "; for (i = 1; i <= NF; i++) line = line " 0x" $i ","; print line }'
             echo "};"
         done
     done
-} > "$out"
+} > "$tmp/out.inc"
+# Only a complete file replaces the committed one: a shader that fails to
+# compile leaves it as it was.
+mv "$tmp/out.inc" "$out"
 echo "wrote $out"

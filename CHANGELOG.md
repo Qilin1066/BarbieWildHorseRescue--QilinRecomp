@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- "Play Wild Horse Rescue.bat" starts the game when the project's folder has [ or ] in its path (Windows PowerShell took the game's log files and folder for wildcards: the build finished and the game never started)
+- Building from a clone on Windows checks that the chosen folder holds the whole disc (default.xbe, Packages and Video) before the long build, stops if any of the game's functions didn't recompile (as the Linux and macOS script does) instead of building a game that stops when one is reached, and remembers the disc folder as soon as it's chosen, so a failed build doesn't ask for it again
+- tools/build-wildhorse.sh finds default.xbe, Packages and Video whatever their case (an extraction may write DEFAULT.XBE), and when qilin can't read default.xbe it shows why instead of calling it another release
+- The macOS app asks for macOS 14.5 or later, which it needs for Apple's compiler (it opened on 13.3 and failed at the build)
 - macOS, Linux and Android: the game's threads get a 16 MB stack, as on Windows (they had the system's default: 512 KB on macOS, about 1 MB on Android, which the game's deepest calls can outgrow and crash on)
 - Linux and macOS: a crash from a stack overflow is now said in run-errors.log (the crash handler runs on a stack of its own), as on Windows
 - A stop the port reports (a part of the game it doesn't do yet) first finishes writing the files the game wrote and the save history's copies, so a save the game had just begun rewriting isn't lost with its backup

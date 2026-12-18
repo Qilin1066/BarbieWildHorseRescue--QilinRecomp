@@ -54,9 +54,17 @@ function Quote-GamePath([string]$path) {
 
 function Start-Game([string]$game, [string]$disc) {
     if ($onWindows) {
-        Start-Process -FilePath $game -ArgumentList (Quote-GamePath $disc) `
-            -WorkingDirectory (Split-Path -Parent $game) -WindowStyle Hidden `
-            -RedirectStandardOutput $log -RedirectStandardError (Join-Path $build "run-errors.log")
+        # Through cmd's redirection, not Start-Process's: Windows PowerShell
+        # reads -WorkingDirectory and -RedirectStandard* as wildcards, so a
+        # project folder with [ or ] in its path never started the game.
+        $errors = Join-Path $build "run-errors.log"
+        $start = New-Object System.Diagnostics.ProcessStartInfo
+        $start.FileName = $env:ComSpec
+        $start.Arguments = '/d /s /c ""' + $game + '" ' + (Quote-GamePath $disc) + ' >"' + $log + '" 2>"' + $errors + '""'
+        $start.WorkingDirectory = Split-Path -Parent $game
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        [System.Diagnostics.Process]::Start($start) | Out-Null
     } else {
         Start-Process -FilePath $game -ArgumentList (Quote-GamePath $disc) -RedirectStandardOutput $log
     }
@@ -117,8 +125,17 @@ if ($Pull) {
 
 # The extracted disc: the one used last, else ask.
 if (-not $Disc -and -not $ChooseDisc) { $Disc = (Read-GameSelection $discFile) }
-while (-not $Disc -or -not (Test-Path -LiteralPath (Join-Path $Disc "default.xbe") -PathType Leaf)) {
-    if ($Disc) { Write-Host "$Disc has no default.xbe: choose the extracted disc's folder (it holds default.xbe, Packages and Video)." -ForegroundColor Yellow }
+# The whole disc, as the game needs it: a folder with only default.xbe
+# would build for many minutes and then stop at the game's first package.
+function Get-MissingDiscPart([string]$folder) {
+    if (-not (Test-Path -LiteralPath (Join-Path $folder "default.xbe") -PathType Leaf)) { return "default.xbe" }
+    foreach ($part in @("Packages", "Video")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $folder $part) -PathType Container)) { return "the $part folder" }
+    }
+    return ""
+}
+while (-not $Disc -or (Get-MissingDiscPart $Disc)) {
+    if ($Disc) { Write-Host "$Disc has no $(Get-MissingDiscPart $Disc): choose the folder you extracted the whole disc into (it holds default.xbe, Packages and Video)." -ForegroundColor Yellow }
     if (-not $onWindows) { throw "give the extracted disc with -Disc <folder>" }
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -129,23 +146,32 @@ while (-not $Disc -or -not (Test-Path -LiteralPath (Join-Path $Disc "default.xbe
 }
 $Disc = (Resolve-Path -LiteralPath $Disc).ProviderPath
 $xbe = Join-Path $Disc "default.xbe"
+# Remembered now, as tools/build-wildhorse.sh does: a build that fails
+# later doesn't ask for the disc again next time.
+[System.IO.Directory]::CreateDirectory($build) | Out-Null
+Set-Content -LiteralPath $discFile -Value $Disc -Encoding UTF8
 
 # The recompiler first, then the lift, then the game from the lifted code.
 $configure = @("-S", $root, "-B", $build, "-DQILIN_GEN_DIR=$gen")
-if ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
+if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
-New-Item -ItemType Directory -Force -Path $gen | Out-Null
+[System.IO.Directory]::CreateDirectory($gen) | Out-Null
 Invoke-Step "Configuring" "cmake" $configure
 Invoke-Step "Building the recompiler" "cmake" @("--build", $build, "--config", "Release", "--target", "qilin", "--parallel")
 $qilin = Find-Built "qilin"
 if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }
 Invoke-Step "Recompiling default.xbe into C++" $qilin @("lift", $xbe, "--out", $gen)
+# As tools/build-wildhorse.sh: a function that didn't lift would stop the
+# game when it's reached, long after the build.
+$failures = Join-Path $gen "failures.txt"
+if ((Test-Path -LiteralPath $failures -PathType Leaf) -and (Get-Item -LiteralPath $failures).Length -gt 0) {
+    throw "qilin couldn't recompile all of default.xbe (see $failures)"
+}
 Invoke-Step "Configuring with the recompiled code" "cmake" @("-S", $root, "-B", $build)
 Invoke-Step "Building Barbie Horse Adventures: Wild Horse Rescue (the first time compiles the whole game: 10 to 40 minutes)" "cmake" @("--build", $build, "--config", "Release", "--target", "qilin_run", "--parallel")
 $game = Find-Built "qilin_run"
 if (-not $game) { throw "built, but qilin_run$exe isn't where it should be" }
 
-Set-Content -LiteralPath $discFile -Value $Disc -Encoding UTF8
 Write-Host "Built: $game" -ForegroundColor Green
 if ($Run) {
     Write-Host "Starting Barbie Horse Adventures: Wild Horse Rescue..."
