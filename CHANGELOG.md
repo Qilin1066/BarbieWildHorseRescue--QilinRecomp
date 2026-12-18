@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Tests: `qilin_menu_preview`'s ctest run draws and presents in a hidden window (`--hidden`), so running the tests never puts a window on the desktop or takes the focus
+- Scripts: `tools/build-wildhorse.sh` and the packaging and check scripts clear `CDPATH`, so with it set a relative `cd` no longer goes to a folder of that name elsewhere or prints the folder into a path (`$(cd ... && pwd)` held it twice); a new test, `qilin_shell_syntax_test`, parses every shell script with sh and bash (bash alone for bash scripts)
 - Kernel: a thread suspended while waiting takes nothing it waits on (a sync event set meanwhile went to it and was lost to the other waiters); it gets it when resumed
 - Android build: `build-android-apk.sh` takes SDL from a local checkout when CMake was given one (`FETCHCONTENT_SOURCE_DIR_SDL3`), as the licence step already did; `tools/fsr3_sdk.py` downloads DXC again when its extraction was cut short instead of using it broken
 - Kernel: NtYieldExecution (SwitchToThread) gives way to a ready thread of lower priority too, as the console's does: a thread spinning on it for such a thread's work was told "no yield" each time and the work never ran

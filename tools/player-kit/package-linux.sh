@@ -24,6 +24,7 @@
 #   BUILD_DIR      where to build (default build-player-kit-linux)
 #   CMAKE_EXTRA    more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_SDL3=...)
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 if [ $# -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
     echo "usage: tools/player-kit/package-linux.sh <version> <out.tar.gz>" >&2
     exit 2

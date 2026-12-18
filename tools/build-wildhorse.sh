@@ -13,6 +13,7 @@
 # computer. Needs CMake 3.25 and GCC 14 or Clang 19 (Xcode 16 on macOS);
 # the README lists the Linux packages SDL needs for a window and sound.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 root=$(cd "$(dirname "$0")/.." && pwd)
 build="$root/build-game"
 disc=""

@@ -12,6 +12,7 @@
 # guest's memory (4 GB reserved, RAM at its three addresses), open its window
 # and draw with MoltenVK.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 kit=$(cd "$1" && pwd)
 sim=
 [ $# -ge 2 ] && sim=$(cd "$2" && pwd)

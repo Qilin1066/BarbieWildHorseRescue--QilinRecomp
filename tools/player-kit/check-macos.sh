@@ -11,6 +11,7 @@
 # stand-in, linked with the kit's library), then runs it; and the
 # recompiler's identify on a stand-in folder.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 dmg=$1
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/games.sh"
