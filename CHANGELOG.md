@@ -4,6 +4,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-12-21
+
+- Expand Xbox disc inputs and graphics settings.
+- Redact local profile paths in crash reports and GPU captures.
+
 ## [0.20.1] - 2026-12-18
 
 - Sound: after the program stands still (a sleep, a debugger, a long hitch) the mixer takes up where it was, with at most a second caught up, instead of mixing the whole time away in one burst and pushing the game's sound clock ahead; the APU's sample counter is read under the mixer's lock
