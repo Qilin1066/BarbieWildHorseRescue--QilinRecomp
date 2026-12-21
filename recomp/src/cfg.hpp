@@ -236,6 +236,7 @@ private:
     void library_table_round();
     std::set<uint32_t> table_labels_;
     bool reexplore_all();
+    std::vector<uint32_t> settle_state() const;  // run()'s settling: has a round changed anything?
     void scan_eh_tables();
     void scan_seh_tables();
     Function make_function(uint32_t f, Origin origin, uint8_t round, struct Explored& r);
@@ -256,9 +257,8 @@ private:
     std::map<uint32_t, Function> funcs_;
     AddrSet owned_;
     std::set<uint32_t> imm_seeds_;
-    std::set<uint32_t> dptr_;
+    std::set<uint32_t> dptr_;          // 16-aligned code pointers found in .rdata/.data
     std::map<uint32_t, std::vector<uint32_t>> dptr_at_;  // each data pointer's addresses in the data
-    std::set<uint32_t> unprovable_;    // table jumps the range analysis can't bound (not retried)          // 16-aligned code pointers found in .rdata/.data
     std::set<uint32_t> evidence_;      // addresses with independent evidence of being a function entry
     std::set<uint32_t> declared_;      // CfgConfig::entries
     size_t absorbed_ = 0;              // fragments merged back into their parent
@@ -272,9 +272,9 @@ private:
     size_t eh_funcinfos_ = 0;
     size_t eh_stubs_ = 0;
     std::vector<SectionGaps> gaps_;
-    std::vector<uint32_t> pruned_;     // entry inside another function's instruction
+    std::vector<uint32_t> pruned_;     // entry inside another function's instruction (each once, sorted)
     std::vector<uint32_t> conflicts_;  // call targets inside another function's instruction
-    std::vector<uint32_t> rejected_;   // dropped by validate()
+    std::vector<uint32_t> rejected_;   // dropped by validate() (each once, sorted)
     std::vector<Suspect> suspects_;    // kept despite problems (call targets)
 };
 

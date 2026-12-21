@@ -13,6 +13,7 @@
 // asks for that isn't modelled yet stops the runtime with its name.
 #include <set>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -54,9 +55,20 @@ std::atomic<std::chrono::steady_clock::rep> g_last_game_read{0};  // when its la
 constexpr uint32_t kSuccess = 0, kNoMoreFiles = 0x80000006, kBufferOverflow = 0x80000005,
                    kInfoLengthMismatch = 0xC0000004, kInvalidHandle = 0xC0000008, kInvalidParameter = 0xC000000D,
                    kNoSuchFile = 0xC000000F, kInvalidDeviceRequest = 0xC0000010, kBufferTooSmall = 0xC0000023, kEndOfFile = 0xC0000011,
-                   kAccessDenied = 0xC0000022, kObjectNameInvalid = 0xC0000033, kNameNotFound = 0xC0000034,
-                   kNameCollision = 0xC0000035, kPathNotFound = 0xC000003A, kWriteProtected = 0xC00000A2,
-                   kFileIsADirectory = 0xC00000BA, kDirectoryNotEmpty = 0xC0000101, kNotADirectory = 0xC0000103;
+                   kAccessDenied = 0xC0000022, kObjectTypeMismatch = 0xC0000024, kDiskFull = 0xC000007F, kObjectNameInvalid = 0xC0000033, kNameNotFound = 0xC0000034,
+                   kNameCollision = 0xC0000035, kPathNotFound = 0xC000003A, kDeletePending = 0xC0000056, kWriteProtected = 0xC00000A2,
+                   kFileIsADirectory = 0xC00000BA, kNotSameDevice = 0xC00000D4, kDirectoryNotEmpty = 0xC0000101,
+                   kNotADirectory = 0xC0000103;
+
+uint32_t filesystem_status(const std::error_code& ec, uint32_t missing = kPathNotFound) {
+    if (ec == std::errc::no_such_file_or_directory) return missing;
+    if (ec == std::errc::not_a_directory) return kNotADirectory;
+    if (ec == std::errc::directory_not_empty) return kDirectoryNotEmpty;
+    // A full disk is the game's "disk full", not "access denied" (XAPI's
+    // ERROR_DISK_FULL), which a save screen tells apart.
+    if (ec == std::errc::no_space_on_device || ec == std::errc::file_too_large) return kDiskFull;
+    return kAccessDenied;
+}
 
 rt::Mem mem(const rt::Context& c) { return rt::Mem{c.mem, c.mem_size}; }
 uint32_t ld(const rt::Context& c, uint32_t a) { return rt::ld32(mem(c), a, 0); }
@@ -82,6 +94,14 @@ std::string lower(std::string_view s) {
     std::string out(s);
     for (char& ch : out) ch = char(std::tolower(static_cast<unsigned char>(ch)));
     return out;
+}
+
+bool same_host_path(const fs::path& a, const fs::path& b) {
+#if defined(_WIN32)
+    return a == b || lower(qilin::utf8_path(a)) == lower(qilin::utf8_path(b));
+#else
+    return a == b;
+#endif
 }
 
 // ---------------------------------------------------------------- namespace
@@ -136,8 +156,8 @@ fs::path child(const fs::path& dir, const std::string& name) {
     return p;
 #endif
     const std::string want = lower(name);
-    for (const auto& e : fs::directory_iterator(dir, ec))
-        if (lower(qilin::utf8_path(e.path().filename())) == want) return e.path();
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        if (lower(qilin::utf8_path(it->path().filename())) == want) return it->path();
     return p;
 }
 
@@ -149,11 +169,14 @@ struct Resolved {
 
 // A file the game looks for on a read-only device (the disc) that isn't in
 // the game folder: said once, since a folder copied without it shows up
-// as the game's disc-error screen.
+// as the game's disc-error screen. The first one says what to do about it.
 void note_missing(const Resolved& r) {
     static std::set<std::string> said;
     if (r.device && !r.device->writable && said.insert(r.object).second)
-        std::printf("qilin_run: %s isn't in the game folder\n", r.object.c_str());
+        std::printf("qilin_run: %s isn't in the game folder%s\n", r.object.c_str(),
+                    said.size() == 1 ? " (if the game shows a disc error, extract the whole disc again: every file and folder, "
+                                       "not only default.xbe)"
+                                     : "");
 }
 
 // Files the disc doesn't have, and the file there that stands in for each
@@ -174,6 +197,7 @@ bool host_unsafe(std::string_view comp) {
     if (comp.find_first_of(std::string_view("/:\0", 3)) != std::string_view::npos) return true;
     if (comp.find_first_not_of('.') == std::string_view::npos) return comp.size() > 1;  // "." is handled by the caller
 #if defined(_WIN32)
+    if (comp.ends_with('.') || comp.ends_with(' ')) return true;  // Win32 trims these suffixes.
     std::string stem = lower(comp.substr(0, comp.find('.')));
     while (!stem.empty() && stem.back() == ' ') stem.pop_back();
     if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$") return true;
@@ -264,6 +288,10 @@ struct Handle {
     std::optional<uint64_t> fixed_size;
     uint64_t disc_stream_position = 0;  // where the stream's last read left it (consecutive reads keep its buffer)
     bool writable = false, write_attributes = false, delete_on_close = false;
+    // delete_requested: the file is delete-pending now (FileDispositionInformation,
+    // or a FILE_DELETE_ON_CLOSE handle to it has closed). FILE_DELETE_ON_CLOSE
+    // alone does not make it pending while that handle stays open.
+    bool delete_requested = false;
     // write_failed: a write or flush failed, and every write, flush and the
     // close after it fail too; history_saved: the file's save history has
     // its copy from before this handle changed it (preserve_save).
@@ -289,6 +317,12 @@ Handle* find(uint32_t h) {
     return it == handles().end() ? nullptr : &it->second;
 }
 
+bool delete_pending(const fs::path& path) {
+    return std::ranges::any_of(handles(), [&](const auto& item) {
+        return item.second.delete_requested && same_host_path(item.second.host, path);
+    });
+}
+
 // Files the game wrote are closed on a thread of their own (from
 // GBTGhoulies' 0.51.0). On Windows the close of a file just written can take
 // a long time: the antivirus scans it then, and the game thread stood still
@@ -299,7 +333,7 @@ Handle* find(uint32_t h) {
 // path to write or truncate, deleting it, formatting the partition. The rest
 // (reading, its size and attributes) works on a file still open here, as a
 // host file opened for sharing. A save's copy in the save history
-// (preserve_save) is written there too.
+// (preserve_save) is published there too.
 class Closer {
 public:
     void close_later(fs::path path, std::unique_ptr<std::fstream> file) {
@@ -322,8 +356,8 @@ public:
         std::unique_lock lock(mutex_);
         done_.wait(lock, [&] {
             if (path.empty()) return queue_.empty() && closing_.empty();
-            if (closing_ == path) return false;
-            return std::none_of(queue_.begin(), queue_.end(), [&](const auto& q) { return q.first == path; });
+            if (!closing_.empty() && same_host_path(closing_, path)) return false;
+            return std::none_of(queue_.begin(), queue_.end(), [&](const auto& q) { return same_host_path(q.first, path); });
         });
     }
     ~Closer() {
@@ -368,17 +402,81 @@ Closer& closer() {
 // data) is first changed through a handle (truncated, written, resized or
 // deleted), the copy there is kept in save-history/partition1/<its path>/
 // beside the partitions, outside the guest's disk: 1.bin the newest, 5.bin
-// the oldest. The save's bytes are read now (before the game writes over
-// them); the older copies move one place down by renaming (each was written
-// and flushed whole when it was made), once the last save's copy is
-// written; the new 1.bin is written through file_store's checked
-// replacement on the closer's thread (GBTGhoulies': five checked copies on
-// the game thread stood it still for 100 to 200 ms at each save). If the
-// save can't be read or a copy can't be moved, the change is refused
-// (STATUS_ACCESS_DENIED) and the save is left as it was. The cache
-// partitions (X:, Y:, Z:) aren't kept. These are copies of single files,
-// not of a whole save at once.
+// the oldest. The cache partitions (X:, Y:, Z:) aren't kept. These are
+// copies of single files, not of a whole save at once.
+//
+// On the game thread the save's bytes are read (before the game writes over
+// them) and the history's folder made; if either fails, the change is
+// refused (STATUS_ACCESS_DENIED) and the save is left as it was. The copy
+// is then published on the closer's thread (GBTGhoulies': writing and
+// syncing it on the game thread stood it still for 100 to 200 ms at each
+// save, longer where the antivirus scans the new file): the new 1.bin is
+// written whole and synced in a staging folder first, and only then do the
+// older copies move one place down, each rename undone if a later one
+// fails, so a failure never loses or reorders the history there was. If
+// that publication fails, the save has already changed without its copy:
+// that is said on stderr, and until a copy is published again each later
+// save's copy is made on the game thread, before its change, which is
+// refused if the copy can't be made.
 constexpr int kSaveHistory = 5;
+std::atomic<bool> g_history_failed{false};  // the closer's last publication failed
+
+// `bytes` as the folder's new 1.bin, the older copies one place down.
+bool publish_history(const fs::path& folder, const std::string& bytes) {
+    std::error_code ec;
+    std::array<fs::path, kSaveHistory + 1> slots;
+    std::array<bool, kSaveHistory + 1> present{}, moved{};
+    for (int n = 1; n <= kSaveHistory; ++n) {
+        slots[n] = folder / (std::to_string(n) + ".bin");
+        const auto entry = fs::symlink_status(slots[n], ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) return false;
+        present[n] = fs::exists(entry);
+        if (present[n] && !fs::is_regular_file(entry)) return false;
+    }
+
+    static std::atomic<uint64_t> sequence{0};
+    const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto stage = folder / (".history-" + std::to_string(ticks) + "-" + std::to_string(sequence++));
+    if (!fs::create_directory(stage, ec)) return false;
+    const auto incoming = stage / "incoming.bin", oldest = stage / "oldest.bin";
+    const auto cleanup = [&] {
+        std::error_code ignored;
+        fs::remove(incoming, ignored);
+        fs::remove(oldest, ignored);
+        fs::remove(stage, ignored);
+    };
+    if (!platform::atomic_write(incoming, bytes)) {
+        cleanup();
+        return false;
+    }
+
+    if (present.back()) fs::rename(slots.back(), oldest, ec);
+    const bool moved_oldest = present.back() && !ec;
+    for (int n = kSaveHistory - 1; n >= 1 && !ec; --n) {
+        if (!present[n]) continue;
+        fs::rename(slots[n], slots[n + 1], ec);
+        moved[n] = !ec;
+    }
+    if (!ec) fs::rename(incoming, slots[1], ec);
+    if (!ec) {
+        cleanup();
+        return true;
+    }
+
+    // Restore the previous numbered history on failure. If the filesystem
+    // prevents restoration, retain the staged copies for recovery.
+    std::error_code restore_error;
+    for (int n = 1; n < kSaveHistory && !restore_error; ++n)
+        if (moved[n]) fs::rename(slots[n + 1], slots[n], restore_error);
+    if (!restore_error && moved_oldest) fs::rename(oldest, slots.back(), restore_error);
+    if (restore_error)
+        std::fprintf(stderr, "qilin: could not restore save history; retained %s for recovery (%s)\n",
+                     qilin::utf8_path(stage).c_str(), restore_error.message().c_str());
+    else
+        cleanup();
+    return false;
+}
+
 bool preserve_save(const Device& device, const fs::path& path) {
     if (device.partition != 1) return true;
     struct HistoryTime {  // the copy's reads and renames count as the game's file time (the long-frame log)
@@ -397,20 +495,24 @@ bool preserve_save(const Device& device, const fs::path& path) {
     if (ec) return false;
     std::string bytes;
     if (!platform::read_file(path, bytes)) return false;
-    const fs::path newest = folder / "1.bin";
-    closer().wait_closed(newest);
-    for (int n = kSaveHistory - 1; n >= 1; --n) {
-        const fs::path older = folder / (std::to_string(n) + ".bin");
-        const bool present = fs::exists(older, ec);
-        if (ec) return false;
-        if (present) {
-            fs::rename(older, folder / (std::to_string(n + 1) + ".bin"), ec);
-            if (ec) return false;
+    if (g_history_failed.load()) {
+        // After a failed publication: this copy before the change, or no change.
+        closer().wait_closed({});  // the closer's publications done (one may have failed meanwhile)
+        if (!publish_history(folder, bytes)) {
+            std::fprintf(stderr, "qilin: the save history's copy of %s couldn't be written; the change to it is refused\n",
+                         qilin::utf8_path(path).c_str());
+            return false;
         }
+        g_history_failed.store(false);
+        return true;
     }
-    closer().later(newest, [newest, bytes = std::move(bytes)] {
-        if (!platform::atomic_write(newest, bytes))
-            std::fprintf(stderr, "qilin: the save history's copy %s couldn't be written\n", qilin::utf8_path(newest).c_str());
+    closer().later(folder, [folder, path, bytes = std::move(bytes)] {
+        if (publish_history(folder, bytes)) return;
+        g_history_failed.store(true);
+        std::fprintf(stderr,
+                     "qilin: the save history's copy of %s couldn't be written; the save changed without it "
+                     "(later saves keep their copy first, or aren't changed)\n",
+                     qilin::utf8_path(path).c_str());
     });
     return true;
 }
@@ -421,20 +523,29 @@ bool preserve_save(Handle& h) {
     return true;
 }
 
+// The object name a RootDirectory handle stands for, that a relative name
+// is under ("" for none).
+std::optional<std::string> root_object(uint32_t root, uint32_t* status) {
+    if (root == 0xFFFFFFFDu) return "\\??";  // ObDosDevicesDirectory(): "D:\\…" names under \\??
+    if (!root) return std::string();
+    const Handle* h = find(root);
+    if (!h) {
+        *status = kInvalidHandle;
+        return std::nullopt;
+    }
+    if (h->kind != Handle::Kind::Directory && h->kind != Handle::Kind::Device) {
+        *status = kNotADirectory;
+        return std::nullopt;
+    }
+    return h->object;
+}
+
 // OBJECT_ATTRIBUTES: RootDirectory, ObjectName, Attributes.
 std::optional<Resolved> resolve_attributes(const rt::Context& c, uint32_t oa, uint32_t* status) {
-    const uint32_t root = ld(c, oa), name = ld(c, oa + 4);
-    std::string base;
-    if (root == 0xFFFFFFFDu) {  // ObDosDevicesDirectory(): "D:\\…" names under \\??
-        base = "\\??";
-    } else if (root) {
-        const Handle* h = find(root);
-        if (!h) {
-            *status = kInvalidHandle;
-            return std::nullopt;
-        }
-        base = h->object;
-    }
+    const uint32_t name = ld(c, oa + 4);
+    const auto root = root_object(ld(c, oa), status);
+    if (!root) return std::nullopt;
+    const std::string& base = *root;
     const std::string object = ansi(c, name);
     auto r = resolve(object, base, status);
     // With QILIN_TRACE_HLE set, the trace shows each name and where it went.
@@ -492,21 +603,16 @@ uint64_t host_size(const fs::path& p) {
     const auto n = fs::file_size(p, ec);
     return ec ? 0 : uint64_t(n);
 }
-// An open file's size, through its own handle: asking by path opens the
-// file again, which on Windows can wait for the antivirus to finish with it
-// (160 ms once in GBTGhoulies' self test, a cache file just written and
-// closed). Its writes are flushed as they're made, so the system's size is
-// current. The stream's read position moves: the next read seeks.
+// Measure the open stream so a host rename cannot substitute the size of
+// another file. A disc stream retains its initial size across later reads.
 uint64_t open_size(Handle& h) {
-    if (h.file && h.kind == Handle::Kind::File) {
-        h.file->clear();
-        h.file->seekg(0, std::ios::end);
-        const auto end = h.file->tellg();
-        h.file->clear();
-        h.disc_stream_position = std::numeric_limits<uint64_t>::max();
-        if (end >= 0) return uint64_t(end);
-    }
-    return host_size(h.host);
+    if (!h.file || h.kind != Handle::Kind::File) return host_size(h.host);
+    if (h.fixed_size) return *h.fixed_size;
+    const auto size = file_io::stream_size(*h.file);
+    h.disc_stream_position = std::numeric_limits<uint64_t>::max();
+    if (!size) return host_size(h.host);
+    if (!h.device->writable) h.fixed_size = *size;
+    return *size;
 }
 // FILE_NETWORK_OPEN_INFORMATION: Creation, LastAccess, LastWrite, Change
 // times, AllocationSize, EndOfFile, FileAttributes (56 bytes).
@@ -526,7 +632,7 @@ void io_status(const rt::Context& c, uint32_t iosb, uint32_t status, uint32_t in
 }
 
 // ---------------------------------------------------------------- NtCreateFile / NtOpenFile
-constexpr uint32_t kGenericWrite = 0x40000000, kGenericAll = 0x10000000, kFileWriteAttributes = 0x100,
+constexpr uint32_t kGenericWrite = 0x40000000, kGenericAll = 0x10000000, kFileReadData = 0x1, kFileWriteAttributes = 0x100,
                    kDelete = 0x10000;
 constexpr uint32_t kSupersede = 0, kOpen = 1, kCreate = 2, kOpenIf = 3, kOverwrite = 4, kOverwriteIf = 5;
 constexpr uint32_t kDirectoryFile = 0x1, kNonDirectoryFile = 0x40, kDeleteOnClose = 0x1000;
@@ -542,6 +648,10 @@ uint32_t file_access(uint32_t access) {
 
 uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, uint32_t oa, uint32_t iosb,
                      uint32_t disposition, uint32_t options) {
+    if (disposition > kOverwriteIf || (options & (kDirectoryFile | kNonDirectoryFile)) == (kDirectoryFile | kNonDirectoryFile))
+        return kInvalidParameter;
+    if ((options & kDirectoryFile) && disposition != kOpen && disposition != kOpenIf && disposition != kCreate)
+        return kInvalidParameter;
     uint32_t status = kSuccess;
     const auto r = resolve_attributes(c, oa, &status);
     if (!r) return status;
@@ -552,7 +662,8 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
     const bool want_write = writable || (granted_access & kDelete) != 0 ||
                             (disposition != kOpen && disposition != kOpenIf);
     const bool write_attributes = (granted_access & kFileWriteAttributes) != 0;
-    if ((options & kDeleteOnClose) && !(granted_access & kDelete)) return kAccessDenied;
+    if ((options & kDeleteOnClose) && (!(granted_access & kDelete) || r->host.empty() || r->host == r->device->root))
+        return kAccessDenied;
     if (r->host.empty()) {  // the device itself (\Device\CdRom0): raw volume access
         if (want_write && !r->device->writable) return kWriteProtected;
         Handle h{Handle::Kind::Device};
@@ -565,13 +676,18 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
         io_status(c, iosb, kSuccess, 1);  // FILE_OPENED
         return kSuccess;
     }
+    if (delete_pending(r->host)) return kDeletePending;
     if (want_write) closer().wait_closed(r->host);  // a close of it still under way (Closer)
     std::error_code ec;
-    const bool exists = fs::exists(r->host, ec), is_dir = exists && fs::is_directory(r->host, ec);
-    if (!fs::exists(r->host.parent_path(), ec)) {
+    const auto parent = fs::status(r->host.parent_path(), ec);
+    if (ec || !fs::exists(parent)) {
         note_missing(*r);
-        return kPathNotFound;
+        return ec ? filesystem_status(ec) : kPathNotFound;
     }
+    if (!fs::is_directory(parent)) return kNotADirectory;
+    const auto object = fs::status(r->host, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) return filesystem_status(ec, kNameNotFound);
+    const bool exists = fs::exists(object), is_dir = fs::is_directory(object);
     if (!r->device->writable && (want_write || (disposition == kOpenIf && !exists))) return kWriteProtected;
     uint32_t info = 1;  // FILE_OPENED
     if (options & kDirectoryFile) {
@@ -620,14 +736,14 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
         case kSupersede: info = exists ? 0 : 2; truncate = true; break;
         default: return kInvalidParameter;
     }
+    auto mode = file_io::open_mode(data_access);
     if (truncate) {
-        if (!preserve_save(*r->device, r->host)) return kAccessDenied;  // the save as it was, kept first
-        std::ofstream make(r->host, std::ios::binary | std::ios::trunc);
-        if (!make) return kAccessDenied;
-        make.close();
-        if (!make) return kAccessDenied;
+        if (!preserve_save(*r->device, r->host)) return kAccessDenied;
+        // Open and truncate together. The guest handle's data rights remain
+        // limited to its requested access even when the host creates the file.
+        mode |= std::ios::out | std::ios::trunc;
     }
-    auto f = std::make_unique<std::fstream>(r->host, file_io::open_mode(data_access));
+    auto f = std::make_unique<std::fstream>(r->host, mode);
     if (!*f) return kAccessDenied;
     Handle h{Handle::Kind::File};
     h.granted_access = granted_access;
@@ -691,13 +807,21 @@ void nt_close(rt::Context& c) {
         h.file.reset();
     }
     if (h.delete_on_close && status == kSuccess) {
-        if (h.kind == Handle::Kind::File && !preserve_save(h)) {
+        // Other guest handles keep the file alive until the last one closes.
+        const auto next = std::ranges::find_if(handles(), [&](const auto& item) {
+            return &item.second != &h && !item.second.host.empty() && same_host_path(item.second.host, h.host);
+        });
+        if (next != handles().end()) {
+            next->second.delete_on_close = true;
+            next->second.delete_requested = true;
+            next->second.history_saved = next->second.history_saved || h.history_saved;
+        } else if (h.kind == Handle::Kind::File && !preserve_save(h)) {
             status = kAccessDenied;
         } else {
             std::error_code ec;
             closer().wait_closed(h.host);  // another handle's close of it
             fs::remove(h.host, ec);
-            if (ec) status = kAccessDenied;
+            if (ec) status = filesystem_status(ec, kNameNotFound);
         }
     }
     handles().erase(it);
@@ -715,7 +839,11 @@ void nt_close(rt::Context& c) {
 void raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn) {
     const uint32_t iosb = arg(c, 4), buf = arg(c, 5), len = arg(c, 6), poff = arg(c, 7);
     const Device& d = *h.device;
-    if (!poff) unmodelled(fn, "raw device access without a byte offset");
+    if (!poff) {
+        io_status(c, iosb, kInvalidParameter, 0);
+        ret(c, kInvalidParameter, 32);
+        return;
+    }
     const uint64_t off = rt::ld64(mem(c), poff, 0);
     if (uint64_t(buf) + len > c.mem_size) {
         io_status(c, iosb, 0xC0000005, 0);
@@ -732,7 +860,7 @@ void raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn) {
         ret(c, kInvalidParameter, 32);
         return;
     }
-    if (write && !h.writable) {
+    if ((write && !h.writable) || (!write && !(h.granted_access & kFileReadData))) {
         io_status(c, iosb, kAccessDenied, 0);
         ret(c, kAccessDenied, 32);
         return;
@@ -795,14 +923,20 @@ void transfer(rt::Context& c, bool write, const char* fn) {
     // IoStatusBlock, 0), run at the thread's next alertable wait) follow it.
     uint32_t event_object = 0;
     if (event) {
-        event_object = sched::handle_object(event);
-        if (!event_object) {
+        // An event's handle only: another object (a semaphore, a mutant, a
+        // thread) would have its signal state reset and set as an event's.
+        if (!sched::handle_object(event)) {
             ret(c, kInvalidHandle, 32);
             return;
         }
-        rt::st32(mem(c), event_object + 4, 0, 0);  // KEVENT SignalState
+        event_object = sched::event_object(event);
+        if (!event_object) {
+            ret(c, kObjectTypeMismatch, 32);
+            return;
+        }
     }
     if (h && h->kind == Handle::Kind::Device) {
+        if (event_object) st(c, event_object + 4, 0);  // KEVENT SignalState
         raw_transfer(c, *h, write, fn);
         if (event_object) sched::set_event(event_object, 1);  // the disc's and the hard disk's increment
         // raw_transfer has already popped the syscall arguments.
@@ -814,7 +948,7 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         ret(c, h ? kInvalidDeviceRequest : kInvalidHandle, 32);
         return;
     }
-    if (write && !h->writable) {
+    if ((write && !h->writable) || (!write && !(h->granted_access & kFileReadData))) {
         io_status(c, iosb, kAccessDenied, 0);
         ret(c, kAccessDenied, 32);
         return;
@@ -838,22 +972,25 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         ret(c, 0xC0000005, 32);
         return;
     }
+    if (event_object) st(c, event_object + 4, 0);  // Record acceptance only after validating the file request.
     uint32_t done = 0, status = kSuccess;
     if (write) {
         // After a failed write the handle's writes fail on (the file is in a
         // state the guest doesn't know); before its first, a save's history.
-        if (h->write_failed || !preserve_save(*h)) {
-            io_status(c, iosb, kAccessDenied, 0);
-            ret(c, kAccessDenied, 32);
-            return;
+        if (h->write_failed || (len && !preserve_save(*h))) {
+            status = kAccessDenied;
+        } else if (file_io::write(*h->file, off, reinterpret_cast<const char*>(c.mem + buf), len)) {
+            done = len;
+        } else {
+            // A stream doesn't say why; a disk without room for the bytes is
+            // the game's "disk full" (XAPI's ERROR_DISK_FULL).
+            std::error_code space_error;
+            const fs::space_info space = fs::space(h->host.parent_path(), space_error);
+            status = !space_error && space.available < len ? kDiskFull : kAccessDenied;
+            h->write_failed = true;
         }
-        const bool written = file_io::write(*h->file, off, reinterpret_cast<const char*>(c.mem + buf), len);
-        done = written ? len : 0;
-        if (!written) status = kAccessDenied, h->write_failed = true;
     } else {
-        uint64_t size = 0;
-        if (h->device->writable) size = open_size(*h);
-        else size = h->fixed_size ? *h->fixed_size : *(h->fixed_size = host_size(h->host));
+        const uint64_t size = open_size(*h);
         if (off >= size && len) {
             status = kEndOfFile;
         } else {
@@ -880,9 +1017,12 @@ void transfer(rt::Context& c, bool write, const char* fn) {
             g_game_reads.fetch_sub(1, std::memory_order_relaxed);
             const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(io1 - io0).count());
             g_io_ns += ns;
-            // Reads over 3 ms are logged (the first 300): a stutter while a scene loads is often the disk.
+            // Slow reads are logged (the first 300): a stutter while a scene
+            // loads is often the disk. Slow is over 3 ms plus the time the
+            // bytes take at 50 MB/s, so a large read at an ordinary disk's
+            // speed (256 KB in 4 ms) doesn't fill the error log.
             static uint32_t slow = 0;
-            if (ns > 3'000'000 && slow < 300)
+            if (ns > 3'000'000 + uint64_t(len) * 20 && slow < 300)
                 ++slow, std::fprintf(stderr, "qilin: reading %u bytes at %llu of %s took %.1f ms\n", len, static_cast<unsigned long long>(off),
                                      utf8_path(h->host.filename()).c_str(), double(ns) / 1e6);
         }
@@ -912,7 +1052,9 @@ void nt_query_information_file(rt::Context& c) {
     Handle* h = find(arg(c, 0));
     const uint32_t iosb = arg(c, 1), out = arg(c, 2), len = arg(c, 3), cls = arg(c, 4);
     if (!h || h->kind == Handle::Kind::Device || h->kind == Handle::Kind::Link) {
-        ret(c, h ? kInvalidParameter : kInvalidHandle, 20);
+        const uint32_t status = h ? kInvalidParameter : kInvalidHandle;
+        io_status(c, iosb, status, 0);
+        ret(c, status, 20);
         return;
     }
     uint32_t need = 0;
@@ -944,7 +1086,7 @@ void nt_query_information_file(rt::Context& c) {
             st64(c, out, (n + 0xFFF) & ~uint64_t(0xFFF));
             st64(c, out + 8, n);
             st(c, out + 16, 1);
-            rt::st8(mem(c), out + 20, h->delete_on_close ? 1 : 0, 0);
+            rt::st8(mem(c), out + 20, delete_pending(h->host) ? 1 : 0, 0);
             rt::st8(mem(c), out + 21, dir ? 1 : 0, 0);
             rt::st16(mem(c), out + 22, 0, 0);
             break;
@@ -971,19 +1113,89 @@ void nt_query_information_file(rt::Context& c) {
     ret(c, kSuccess, 20);
 }
 
+// FILE_RENAME_INFORMATION (MoveFile): BOOLEAN ReplaceIfExists, HANDLE
+// RootDirectory, the new name's OBJECT_STRING. XAPI's MoveFileA opens the
+// file for DELETE and gives ObDosDevicesDirectory and "Z:\\..."; this game
+// moves each file it has copied to the cache partition into place so
+// (z:\\tempcopy.___ to its name). The handles to the file keep it, under
+// its new name. NT's refusals: another device (STATUS_NOT_SAME_DEVICE), a
+// name taken without ReplaceIfExists (STATUS_OBJECT_NAME_COLLISION), a
+// folder or a file open elsewhere in the way, or a folder with something
+// open inside it (STATUS_ACCESS_DENIED). A save replaced keeps its copy in
+// the save history first.
+uint32_t rename_file(const rt::Context& c, Handle& h, uint32_t in) {
+    if (!h.device->writable) return kWriteProtected;
+    if (!(h.granted_access & kDelete)) return kAccessDenied;
+    if (h.host.empty() || h.host == h.device->root) return kAccessDenied;
+    const bool replace = rt::ld8(mem(c), in, 0) != 0;
+    uint32_t status = kSuccess;
+    const auto base = root_object(ld(c, in + 4), &status);
+    if (!base) return status;
+    const auto r = resolve(ansi(c, in + 8), *base, &status);
+    if (!r) return status;
+    if (r->device != h.device) return kNotSameDevice;
+    if (r->host.empty() || r->host == r->device->root) return kObjectNameInvalid;
+    std::error_code ec;
+    const auto parent = fs::status(r->host.parent_path(), ec);
+    if (ec || !fs::exists(parent)) return ec && ec != std::errc::no_such_file_or_directory ? filesystem_status(ec) : kPathNotFound;
+    if (!fs::is_directory(parent)) return kNotADirectory;
+    const bool itself = same_host_path(r->host, h.host);  // a change of case
+    const auto under = [](const fs::path& p, const fs::path& folder) {
+        const fs::path rel = p.lexically_relative(folder);
+        return !rel.empty() && *rel.begin() != ".." && rel != ".";
+    };
+    if (h.kind == Handle::Kind::Directory && under(r->host, h.host)) return kInvalidParameter;  // into itself
+    const auto target = fs::symlink_status(r->host, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) return filesystem_status(ec);
+    const bool replacing = fs::exists(target) && !itself;
+    if (replacing) {
+        if (!replace) return kNameCollision;
+        if (fs::is_directory(target) || h.kind == Handle::Kind::Directory || delete_pending(r->host)) return kAccessDenied;
+    }
+    std::vector<Handle*> same;  // the handles to it, this one among them
+    for (auto& [value, other] : handles()) {
+        if (other.host.empty()) continue;
+        if (replacing && same_host_path(other.host, r->host)) return kAccessDenied;  // the file in the way is open
+        if (same_host_path(other.host, h.host)) same.push_back(&other);
+        else if (h.kind == Handle::Kind::Directory && under(other.host, h.host)) return kAccessDenied;
+    }
+    // The open streams' bytes to the system now: a failure leaves the file where it was.
+    for (Handle* o : same)
+        if (o->file && o->writable && (o->write_failed || !file_io::flush(*o->file))) return o->write_failed = true, kAccessDenied;
+    if (replacing && !preserve_save(*r->device, r->host)) return kAccessDenied;
+    closer().wait_closed(h.host);
+    closer().wait_closed(r->host);
+    // Closed for the host's rename (Windows doesn't rename a file open
+    // without delete sharing, as a stream is), then opened again.
+    for (Handle* o : same)
+        if (o->file) o->file->close();
+    fs::rename(h.host, r->host, ec);
+    const fs::path now = ec ? h.host : r->host;
+    for (Handle* o : same) {
+        if (!ec) o->host = now, o->object = r->object;
+        if (!o->file) continue;
+        o->file = std::make_unique<std::fstream>(now, file_io::open_mode(file_io::write_access(o->granted_access)));
+        o->disc_stream_position = std::numeric_limits<uint64_t>::max();
+        if (!*o->file) o->write_failed = true;  // (its reads and writes fail from here, the close too)
+    }
+    return ec ? filesystem_status(ec, kNameNotFound) : kSuccess;
+}
+
 // NTSTATUS NtSetInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG Length,
 //     FILE_INFORMATION_CLASS) (226)
 void nt_set_information_file(rt::Context& c) {
     Handle* h = find(arg(c, 0));
     const uint32_t iosb = arg(c, 1), in = arg(c, 2), cls = arg(c, 4);
     if (!h || h->kind == Handle::Kind::Device || h->kind == Handle::Kind::Link) {
-        ret(c, h ? kInvalidParameter : kInvalidHandle, 20);
+        const uint32_t status = h ? kInvalidParameter : kInvalidHandle;
+        io_status(c, iosb, status, 0);
+        ret(c, status, 20);
         return;
     }
     // The structure must be all there, and a position or size one the host's
     // streams can reach (not negative).
     const uint32_t length = arg(c, 3);
-    const uint32_t needed = cls == 4 ? 40 : cls == 13 ? 1 : (cls == 14 || cls == 19 || cls == 20) ? 8 : 0;
+    const uint32_t needed = cls == 4 ? 40 : cls == 10 ? 16 : cls == 13 ? 1 : (cls == 14 || cls == 19 || cls == 20) ? 8 : 0;
     if (length < needed) {
         io_status(c, iosb, kInfoLengthMismatch, 0);
         ret(c, kInfoLengthMismatch, 20);
@@ -1014,14 +1226,20 @@ void nt_set_information_file(rt::Context& c) {
             }
             break;
         }
+        case 10:  // FileRenameInformation: MoveFile
+            status = rename_file(c, *h, in);
+            break;
         case 13:  // FileDispositionInformation: DeleteFile
             if (!h->device->writable) { status = kWriteProtected; break; }
             if (!(h->granted_access & kDelete)) { status = kAccessDenied; break; }
-            if (h->kind == Handle::Kind::Directory && rt::ld8(mem(c), in, 0) && !fs::is_empty(h->host, ec)) {
-                status = kDirectoryNotEmpty;
-                break;
+            if (!rt::ld8(mem(c), in, 0)) { h->delete_on_close = h->delete_requested = false; break; }
+            if (h->host == h->device->root) { status = kAccessDenied; break; }
+            if (h->kind == Handle::Kind::Directory) {
+                const bool empty = fs::is_empty(h->host, ec);
+                if (ec) { status = filesystem_status(ec, kNameNotFound); break; }
+                if (!empty) { status = kDirectoryNotEmpty; break; }
             }
-            h->delete_on_close = rt::ld8(mem(c), in, 0) != 0;
+            h->delete_on_close = h->delete_requested = true;
             break;
         case 4: {  // FileBasicInformation: the timestamp callers compare when copying and caching a file
             if (!h->write_attributes) { status = kAccessDenied; break; }  // FILE_WRITE_ATTRIBUTES, whatever is set
@@ -1029,7 +1247,6 @@ void nt_set_information_file(rt::Context& c) {
             if (stamp == 0 || stamp == -1 || stamp == -2) break;
             if (stamp < 0) { status = kInvalidParameter; break; }
             if (!h->device->writable) { status = kWriteProtected; break; }
-            if (!h->write_attributes) { status = kAccessDenied; break; }
             const auto time = host_filetime(stamp);
             if (!time) { status = kInvalidParameter; break; }
             // Write buffers must reach the file before applying the caller's timestamp.
@@ -1106,8 +1323,10 @@ uint64_t tree_bytes(const fs::path& root, uint64_t cluster) {
 void nt_query_volume_information_file(rt::Context& c) {
     Handle* h = find(arg(c, 0));
     const uint32_t iosb = arg(c, 1), out = arg(c, 2), len = arg(c, 3), cls = arg(c, 4);
-    if (!h) {
-        ret(c, kInvalidHandle, 20);
+    if (!h || !h->device) {
+        const uint32_t status = h ? kInvalidParameter : kInvalidHandle;
+        io_status(c, iosb, status, 0);
+        ret(c, status, 20);
         return;
     }
     const Device& d = *h->device;
@@ -1196,9 +1415,9 @@ bool wildcard(std::string_view mask, std::string_view name) {  // * and ?, case-
 // for the scheduler's next alertable wait, like NtReadFile and NtWriteFile.
 bool begin_io_completion(rt::Context& c, uint32_t& event_object) {
     const uint32_t event = arg(c, 1);
-    event_object = event ? sched::handle_object(event) : 0;
+    event_object = event ? sched::event_object(event) : 0;
     if (event && !event_object) {
-        ret(c, kInvalidHandle, 40);
+        ret(c, sched::handle_object(event) ? kObjectTypeMismatch : kInvalidHandle, 40);
         return false;
     }
     if (event_object) st(c, event_object + 4, 0);
@@ -1229,12 +1448,23 @@ void nt_query_directory_file(rt::Context& c) {
         ret(c, h ? kInvalidParameter : kInvalidHandle, 40);
         return;
     }
+    // Too small for an entry's fixed part: refused as the call's parameters
+    // are checked (NT's), before its event is reset or an APC queued.
+    if (len < 64) {
+        ret(c, kInfoLengthMismatch, 40);
+        return;
+    }
     uint32_t event_object;
     if (!begin_io_completion(c, event_object)) return;
     if (!h->scanned || restart) {
         h->entries.clear();
         std::error_code ec;
-        for (const auto& e : fs::directory_iterator(h->host, ec)) h->entries.push_back(e);
+        for (fs::directory_iterator it(h->host, ec), end; !ec && it != end; it.increment(ec)) h->entries.push_back(*it);
+        if (ec) {
+            h->scanned = false;
+            complete_io(c, event_object, filesystem_status(ec), 0);
+            return;
+        }
         std::ranges::sort(h->entries, {}, [](const fs::directory_entry& e) { return lower(qilin::utf8_path(e.path().filename())); });
         h->cursor = 0;
         h->returned = false;
@@ -1254,10 +1484,6 @@ void nt_query_directory_file(rt::Context& c) {
     const fs::path p = h->entries[h->cursor].path();
     const std::string name = qilin::utf8_path(p.filename());
     const uint32_t need = 64 + uint32_t(name.size());
-    if (len < 64) {
-        complete_io(c, event_object, kInfoLengthMismatch, 0);
-        return;
-    }
     const uint64_t t = filetime(p), n = host_size(p);
     st(c, out, 0);
     st(c, out + 4, uint32_t(h->cursor));
@@ -1265,8 +1491,10 @@ void nt_query_directory_file(rt::Context& c) {
     st64(c, out + 40, n);
     st64(c, out + 48, (n + 0xFFF) & ~uint64_t(0xFFF));
     st(c, out + 56, attributes(p, h->device->writable));
-    st(c, out + 60, uint32_t(name.size()));
+    // The name's length as written: on a short buffer, what fitted (FastFat's),
+    // so a caller reading FileNameLength bytes stays within what it was given.
     const uint32_t fit = std::min<uint32_t>(uint32_t(name.size()), len - 64);
+    st(c, out + 60, fit);
     for (uint32_t k = 0; k < fit; ++k) rt::st8(mem(c), out + 64 + k, uint8_t(name[k]), 0);
     ++h->cursor;
     h->returned = true;
@@ -1362,7 +1590,11 @@ void io_delete_symbolic_link(rt::Context& c) {
 }
 // NTSTATUS NtOpenSymbolicLinkObject(PHANDLE, POBJECT_ATTRIBUTES) (203)
 void nt_open_symbolic_link_object(rt::Context& c) {
-    const std::string name = lower(ansi(c, ld(c, arg(c, 1) + 4)));
+    // OBJECT_ATTRIBUTES: RootDirectory, ObjectName. A name under
+    // ObDosDevicesDirectory() ("D:" with the root 0xFFFFFFFD) is \??\D:.
+    const uint32_t oa = arg(c, 1), root = ld(c, oa);
+    std::string name = lower(ansi(c, ld(c, oa + 4)));
+    if (root == 0xFFFFFFFDu && !name.starts_with('\\')) name = "\\??\\" + name;
     const auto it = links().find(name);
     if (it == links().end()) {
         ret(c, kNameNotFound, 8);
@@ -1377,15 +1609,18 @@ void nt_open_symbolic_link_object(rt::Context& c) {
 void nt_query_symbolic_link_object(rt::Context& c) {
     Handle* h = find(arg(c, 0));
     const uint32_t target = arg(c, 1), plen = arg(c, 2);
+    // Another kind of object's handle: NT's STATUS_OBJECT_TYPE_MISMATCH,
+    // and a target that doesn't fit STATUS_BUFFER_TOO_SMALL (an error, not
+    // the warning STATUS_BUFFER_OVERFLOW: nothing is copied).
     if (!h || h->kind != Handle::Kind::Link) {
-        ret(c, kInvalidHandle, 12);
+        ret(c, h ? 0xC0000024 : kInvalidHandle, 12);
         return;
     }
     const uint32_t max = rt::ld16(mem(c), target + 2, 0), buf = ld(c, target + 4);
     const uint32_t n = uint32_t(h->object.size());
     if (plen) st(c, plen, n);
     if (n > max) {
-        ret(c, kBufferOverflow, 12);
+        ret(c, 0xC0000023, 12);
         return;
     }
     for (uint32_t k = 0; k < n; ++k) rt::st8(mem(c), buf + k, uint8_t(h->object[k]), 0);

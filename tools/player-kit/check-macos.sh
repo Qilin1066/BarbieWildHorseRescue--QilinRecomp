@@ -11,16 +11,26 @@
 # stand-in, linked with the kit's library), then runs it; and the
 # recompiler's identify on a stand-in folder.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 dmg=$1
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/games.sh"
+. "$here/smoke-flags.sh"
 EXE=${EXE%.exe}
 fail() { echo "check-macos: $*" >&2; exit 1; }
 
 mnt=$(mktemp -d)
+scratch=
+attached=false
+cleanup() {
+    if $attached; then hdiutil detach "$mnt" -force >/dev/null 2>&1 || true; fi
+    rmdir "$mnt" 2>/dev/null || true
+    if [ -n "$scratch" ]; then rm -rf "$scratch"; fi
+}
+trap cleanup EXIT
 scratch=$(mktemp -d)
 hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$dmg" >/dev/null
-trap 'hdiutil detach "$mnt" -force >/dev/null 2>&1 || true; rm -rf "$scratch"' EXIT
+attached=true
 app="$mnt/$TITLE.app"
 contents="$app/Contents"
 kit="$contents/Resources/kit"
@@ -33,7 +43,7 @@ for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" 
          "$kit/include/x87_math.hpp" "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$lic/$PACKAGE/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/Dear ImGui/LICENSE.txt" "$lic/volk/LICENSE.md" \
          "$lic/Vulkan-Headers/LICENSE.md" "$lic/Zydis/LICENSE.txt" "$lic/FidelityFX FSR/LICENSE.txt" "$lic/FidelityFX FSR 3/LICENSE.txt" "$lic/SMAA/LICENSE.txt" \
-         "$lic/nxdk/README.txt" "$lic/XbSymbolDatabase/LICENSE.txt" \
+         "$lic/nxdk/README.txt" "$lic/XbSymbolDatabase/LICENSE.txt" "$lic/XbSymbolDatabase/ODbL-1.0.txt" "$lic/XbSymbolDatabase/README.txt" \
          "$lic/MoltenVK/LICENSE.txt" "$lic/MoltenVK/SPIRV-Cross-LICENSE.txt" "$lic/MoltenVK/cereal-LICENSE.txt" \
          "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/include/guest.hpp" "$ios_kit/build-flags.txt" "$ios_kit/README-ios.txt" \
          "$ios_kit/VERSION" "$ios_kit/xcode/QilinGame.xcodeproj/project.pbxproj" "$ios_kit/xcode/Info.plist" \
@@ -50,7 +60,8 @@ plutil -lint "$contents/Info.plist" >/dev/null
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$contents/Info.plist")" = "Play $TITLE" ] || fail "CFBundleExecutable"
 grep -qx "game=$game" "$kit/game.txt" || fail "game.txt: game"
 grep -qx "exe=$EXE" "$kit/game.txt" || fail "game.txt: exe"
-grep -qx "input=folder" "$kit/game.txt" || fail "game.txt: input"
+grep -qx 'input=either' "$kit/game.txt" && grep -qx 'input_extensions=iso,xiso' "$kit/game.txt" &&
+    grep -qx 'extract_disc_images=1' "$kit/game.txt" || fail "game.txt doesn't enable Xbox disc images and folders"
 grep -qx "compiler=/usr/bin/clang++" "$kit/game.txt" || fail "game.txt: compiler"
 if grep -q '^compiler_args' "$kit/game.txt"; then fail "game.txt has compiler_args"; fi
 
@@ -86,26 +97,26 @@ set -e
 
 # The game's build, as the launcher does it (build.cpp): from work/, the
 # flags with $kit for the kit's folder, this Mac's own `<name>.<arch>`.
-arch=x86_64
-[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] && arch=arm64
+# The compiler follows this process architecture, including under Rosetta.
+arch=$(uname -m)
+case $arch in arm64|x86_64) ;; *) fail "unsupported macOS architecture: $arch" ;; esac
+flags_file="$kit/build-flags.txt"
 flags() {
-    for key in "$1" "$1.$arch"; do
-        sed -n "s/^$key = //p" "$kit/build-flags.txt"
-    done
+    smoke_flag_value "$1" "$flags_file" || true
+    smoke_flag_value "$1.$arch" "$flags_file" || true
 }
+native_flags=$(smoke_flag_value "native.$arch" "$flags_file") ||
+    native_flags=$(smoke_flag_value native "$flags_file") ||
+    native_flags=-march=native
+compile_flags="$(flags cxxflags) $native_flags"
+link_flags=$(flags ldflags)
+link_libs=$(flags libs)
 # Arguments one by one, $kit made the kit's path after splitting (paths have spaces).
-set --
-for f in $(flags cxxflags) $(flags native); do set -- "$@" "$(printf '%s' "$f" | sed "s|\\\$kit|$kit|g")"; done
-[ $# -gt 3 ] || fail "build-flags.txt has no cxxflags or native.$arch"
+[ -n "$(flags cxxflags)" ] || fail "build-flags.txt has no cxxflags"
 cp "$here/link_check.cpp" "$scratch/stand_in.cpp"
-echo "> /usr/bin/clang++ $* -c stand_in.cpp"
-(cd "$scratch" && /usr/bin/clang++ "$@" -c stand_in.cpp -o stand_in.o)
-set --
-for f in $(flags ldflags); do set -- "$@" "$f"; done
-set -- "$@" -o "$EXE" stand_in.o
-for f in $(flags libs); do set -- "$@" "$(printf '%s' "$f" | sed "s|\\\$kit|$kit|g")"; done
-echo "> /usr/bin/clang++ $*"
-(cd "$scratch" && /usr/bin/clang++ "$@")
+echo "> /usr/bin/clang++ $compile_flags -c stand_in.cpp"
+(cd "$scratch" && smoke_build "$kit" "$game" "$compile_flags" '' /usr/bin/clang++ '' -c stand_in.cpp -o stand_in.o)
+(cd "$scratch" && smoke_build "$kit" "$game" "$link_flags" "$link_libs" /usr/bin/clang++ '' -o "$EXE" stand_in.o)
 file "$scratch/$EXE"
 lipo -archs "$scratch/$EXE" | grep -qx "$arch" || fail "the game isn't built for $arch only"
 otool -L "$scratch/$EXE"

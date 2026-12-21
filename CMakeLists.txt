@@ -12,7 +12,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(BarbieWildHorseRescue--QilinRecomp VERSION 0.19.0 LANGUAGES C CXX)
+project(BarbieWildHorseRescue--QilinRecomp VERSION 0.20.1 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -152,6 +152,30 @@ add_library(qilin_xbe STATIC recomp/src/xbe.cpp recomp/src/xiso.cpp recomp/src/s
 target_include_directories(qilin_xbe PUBLIC recomp/src recomp/runtime)
 target_link_libraries(qilin_xbe PRIVATE qilin_warnings)
 
+# ---- XbSymbolDatabase (vendored; library MIT, signature database ODbL-1.0): the XDK symbol scan `qilin lift` runs ----
+# Its library and signature database only (third_party/xbsymboldatabase), C11.
+set(QILIN_XBSDB third_party/xbsymboldatabase)
+add_library(qilin_xbsdb STATIC
+    ${QILIN_XBSDB}/src/lib/libXbSymbolDatabase.c
+    ${QILIN_XBSDB}/src/OOVPADatabase/D3D8_OOVPA.c
+    ${QILIN_XBSDB}/src/OOVPADatabase/D3D8LTCG_OOVPA.c
+    ${QILIN_XBSDB}/src/OOVPADatabase/DSound_OOVPA.c
+    ${QILIN_XBSDB}/src/OOVPADatabase/JVS_OOVPA.c
+    ${QILIN_XBSDB}/src/OOVPADatabase/XActEng_OOVPA.c
+    ${QILIN_XBSDB}/src/OOVPADatabase/XGraphic_OOVPA.c
+    ${QILIN_XBSDB}/src/OOVPADatabase/XNet_OOVPA.c
+    ${QILIN_XBSDB}/src/OOVPADatabase/XOnline_OOVPA.c
+    ${QILIN_XBSDB}/src/OOVPADatabase/Xapi_OOVPA.c)
+target_include_directories(qilin_xbsdb PUBLIC ${QILIN_XBSDB}/include PRIVATE ${QILIN_XBSDB}/src/OOVPADatabase)
+target_compile_definitions(qilin_xbsdb PRIVATE _CRT_SECURE_NO_WARNINGS)
+set_target_properties(qilin_xbsdb PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+if(MSVC)
+    target_compile_options(qilin_xbsdb PRIVATE /W0)
+else()
+    target_compile_options(qilin_xbsdb PRIVATE -w)
+endif()
+qilin_tool(qilin_xbsdb)
+
 # ---- Recompiler core ----
 add_library(qilin_core STATIC
     recomp/src/xbe_json.cpp
@@ -160,9 +184,12 @@ add_library(qilin_core STATIC
     recomp/src/vrange.cpp
     recomp/src/lifter.cpp
     recomp/src/identify.cpp
+    recomp/src/xdk_scan.cpp
+    recomp/src/shape.cpp
+    recomp/src/build_facts.cpp
 )
 target_include_directories(qilin_core PUBLIC recomp/src)
-target_link_libraries(qilin_core PUBLIC qilin_xbe Zydis qilin_runtime PRIVATE qilin_warnings)
+target_link_libraries(qilin_core PUBLIC qilin_xbe Zydis qilin_runtime PRIVATE qilin_xbsdb qilin_warnings)
 qilin_tool(qilin_core)
 
 add_executable(qilin recomp/src/main.cpp)
@@ -175,6 +202,22 @@ enable_testing()
 add_executable(qilin_file_io_tests recomp/runtime/host/file_io_tests.cpp)
 target_link_libraries(qilin_file_io_tests PRIVATE qilin_warnings)
 add_test(NAME qilin_file_io_tests COMMAND qilin_file_io_tests)
+add_executable(qilin_precise_wait_test recomp/runtime/host/precise_wait_test.cpp
+               recomp/runtime/host/precise_wait.cpp recomp/runtime/host/clock.cpp)
+target_include_directories(qilin_precise_wait_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_precise_wait_test PRIVATE qilin_warnings)
+add_test(NAME qilin_precise_wait_test COMMAND qilin_precise_wait_test)
+set_tests_properties(qilin_precise_wait_test PROPERTIES TIMEOUT 10)
+add_executable(qilin_tsc_test recomp/runtime/host/tsc_test.cpp
+               recomp/runtime/host/tsc.cpp recomp/runtime/host/clock.cpp)
+target_include_directories(qilin_tsc_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_tsc_test PRIVATE qilin_warnings)
+add_test(NAME qilin_tsc_test COMMAND qilin_tsc_test)
+add_executable(qilin_capture_archive_test recomp/runtime/gfx/capture_archive_test.cpp)
+target_include_directories(qilin_capture_archive_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_capture_archive_test PRIVATE qilin_file_store qilin_warnings)
+add_test(NAME qilin_capture_archive_test COMMAND qilin_capture_archive_test)
+set_tests_properties(qilin_capture_archive_test PROPERTIES TIMEOUT 10)
 add_executable(qilin_tests recomp/tests/tests.cpp)
 target_link_libraries(qilin_tests PRIVATE qilin_core qilin_warnings)
 qilin_tool(qilin_tests)
@@ -199,9 +242,15 @@ include(tools/player-kit/launcher/launcher.cmake)
 set(QILIN_TEST_XBE ${CMAKE_BINARY_DIR}/synthetic.xbe)
 add_test(NAME qilin_tool_write_xbe COMMAND qilin_tests --write-xbe ${QILIN_TEST_XBE})
 set_tests_properties(qilin_tool_write_xbe PROPERTIES FIXTURES_SETUP qilin_xbe_file)
+# Each must exit with its status (0, or qilin_tool_failure's) and print what's expected:
+# PASS_REGULAR_EXPRESSION alone ignores the exit code.
+function(qilin_tool_failure name status expect)
+    add_test(NAME qilin_tool_${name} COMMAND ${CMAKE_COMMAND} "-DEXPECT=${expect}" "-DSTATUS=${status}"
+             -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/expect_output.cmake -- $<TARGET_FILE:qilin> ${ARGN})
+    set_tests_properties(qilin_tool_${name} PROPERTIES FIXTURES_REQUIRED qilin_xbe_file)
+endfunction()
 function(qilin_tool_test name expect)
-    add_test(NAME qilin_tool_${name} COMMAND qilin ${ARGN})
-    set_tests_properties(qilin_tool_${name} PROPERTIES FIXTURES_REQUIRED qilin_xbe_file PASS_REGULAR_EXPRESSION "${expect}")
+    qilin_tool_failure(${name} 0 "${expect}" ${ARGN})
 endfunction()
 qilin_tool_test(info "sha256: [0-9a-f]+" info ${QILIN_TEST_XBE} --any-build)
 qilin_tool_test(imports "AvGetSavedDataAddress" imports ${QILIN_TEST_XBE} --any-build)
@@ -209,11 +258,11 @@ qilin_tool_test(cfg "functions" cfg ${QILIN_TEST_XBE} --any-build)
 qilin_tool_test(align "\\.text" align ${QILIN_TEST_XBE} --any-build)
 qilin_tool_test(lift "lifted [0-9]+ of [0-9]+ functions" lift ${QILIN_TEST_XBE} --out ${CMAKE_BINARY_DIR}/synthetic-gen --any-build)
 # Unknown bytes in a lifted region are an error: the synthetic XBE has seven.
-qilin_tool_test(coverage "unknown bytes in lifted regions: [1-9]" coverage ${QILIN_TEST_XBE} --list --any-build)
+qilin_tool_failure(coverage 3 "unknown bytes in lifted regions: [1-9]" coverage ${QILIN_TEST_XBE} --list --any-build)
 # An executable that is not the supported build is refused unless --any-build is given.
-qilin_tool_test(other_build "this is not the supported build" info ${QILIN_TEST_XBE})
+qilin_tool_failure(other_build 4 "this is not the supported build" info ${QILIN_TEST_XBE})
 # Not an XBE and not a disc image: refused, with the reason.
-qilin_tool_test(not_a_game "not an Xbox disc image" info ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE)
+qilin_tool_failure(not_a_game 1 "not an Xbox disc image" info ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE)
 
 # x87 transcendentals: fast paths against slow paths on each CI platform's compiler and CPU.
 add_executable(qilin_x87_consistency tools/check/x87/consistency.cpp)
@@ -255,7 +304,7 @@ target_include_directories(qilin_file_store PUBLIC recomp/runtime/platform)
 target_link_libraries(qilin_file_store PRIVATE qilin_warnings)
 add_library(qilin_gfx STATIC recomp/runtime/gfx/renderer.cpp recomp/runtime/gfx/threaded_renderer.cpp recomp/runtime/gfx/fsr/fsr_constants.cpp recomp/runtime/gfx/fsr3/fsr3_inputs.cpp recomp/runtime/gfx/fsr3/fsr3_upscale.cpp recomp/runtime/gfx/fsr3/fsr3_fg.cpp recomp/runtime/gfx/png.cpp recomp/runtime/gfx/capture.cpp recomp/runtime/gfx/vsh.cpp
     recomp/runtime/gfx/spirv.cpp recomp/runtime/gfx/nv2a_vs.cpp recomp/runtime/gfx/nv2a_ps.cpp recomp/runtime/gfx/texture.cpp)
-target_include_directories(qilin_gfx PUBLIC recomp/runtime/gfx PRIVATE recomp/runtime)
+target_include_directories(qilin_gfx PUBLIC recomp/runtime/gfx PRIVATE recomp/runtime tools/player-kit/launcher)
 target_link_libraries(qilin_gfx PUBLIC qilin_volk qilin_file_store PRIVATE qilin_warnings)
 add_executable(qilin_gfx_tests recomp/runtime/gfx/gfx_tests.cpp)
 target_link_libraries(qilin_gfx_tests PRIVATE qilin_gfx qilin_warnings)
@@ -309,6 +358,11 @@ if(NOT TARGET SDL3::SDL3)
         # controllers come through Apple's GameController.
         set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
         set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+    elseif(ANDROID)
+        # The game draws with Vulkan. SDL's OpenGL ES renderer would need
+        # libGLESv2 and libEGL in the link the phone makes of the game
+        # (DeviceBuild.java), which the APK's kit doesn't carry.
+        set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
     endif()
     FetchContent_Declare(SDL3
         URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz
@@ -360,8 +414,10 @@ target_compile_definitions(qilin_ui PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 add_executable(qilin_menu_preview recomp/runtime/ui/menu_preview.cpp)
 target_include_directories(qilin_menu_preview PRIVATE recomp/runtime)
 target_link_libraries(qilin_menu_preview PRIVATE qilin_ui qilin_warnings)
-# Run for a few frames with the menu open, where there is a display and Vulkan (else skipped).
-add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 30 --open-menu)
+# Run for a few frames with the menu open, where there is a display and Vulkan (else skipped):
+# in a hidden window, drawn and presented as a shown one, so a test run never
+# puts a window on the desktop or takes the focus.
+add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 30 --open-menu --hidden)
 set_tests_properties(qilin_menu_preview PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 add_executable(qilin_settings_tests recomp/runtime/platform/settings_tests.cpp)
 target_include_directories(qilin_settings_tests PRIVATE recomp/runtime)
@@ -369,10 +425,18 @@ target_link_libraries(qilin_settings_tests PRIVATE qilin_platform qilin_warnings
 add_test(NAME qilin_settings_tests COMMAND qilin_settings_tests)
 # The scripts a player double-clicks through the .bat files, parsed on every
 # machine with PowerShell: a syntax error there is found here, not by a player.
-find_program(QILIN_POWERSHELL NAMES pwsh powershell)
+# Windows PowerShell 5.1 first, as players run them (pwsh 7 takes syntax 5.1 doesn't, ?? and &&).
+find_program(QILIN_POWERSHELL NAMES powershell pwsh NAMES_PER_DIR)
 if(QILIN_POWERSHELL)
     add_test(NAME qilin_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
              -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
+endif()
+find_package(Python3 COMPONENTS Interpreter QUIET)
+# The shell scripts (the build script, the packaging and checks) parsed by sh and bash: bash once
+# failed to parse a quote inside ${...} that sh took (Simpsons Road Rage's build script).
+if(Python3_Interpreter_FOUND)
+    add_test(NAME qilin_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
+    set_tests_properties(qilin_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The player's files replaced whole, rumble stopped, a fifth controller taking a
 # freed port, the sound output through an outage (SDL's virtual controllers and
@@ -407,12 +471,14 @@ add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/k
                               recomp/runtime/host/d3d.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp
                               recomp/runtime/host/game_hooks.cpp recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp)
 target_include_directories(qilin_host PUBLIC recomp/runtime/host PRIVATE recomp/src)
+target_compile_definitions(qilin_host PRIVATE QILIN_VERSION="${PROJECT_VERSION}")  # the build's line (host/crash.cpp)
 target_link_libraries(qilin_host PUBLIC qilin_runtime qilin_gfx qilin_audio qilin_platform qilin_ui PRIVATE qilin_warnings)
 if(WIN32)
     target_link_libraries(qilin_host PRIVATE dbghelp)  # QILIN_PROFILE's names (host/profiler.cpp)
 endif()
 add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)
+target_compile_definitions(qilin_host_tests PRIVATE QILIN_VERSION="${PROJECT_VERSION}")  # the build's line
 add_test(NAME qilin_host_tests COMMAND qilin_host_tests)
 
 # Direct3D's device made twice and shut down (a real renderer, synthetic
@@ -540,6 +606,12 @@ if(QILIN_PLAYER_KIT)
             set(kit_link_options -static -Wl,--stack,16777216)
             set(kit_icon " $kit/lib/icon.o")
             set(kit_native "")  # the launcher's default, -march=native
+        elseif(ANDROID)
+            set(kit_system_libraries android log OpenSLES dl m)
+            set(kit_ldflags "")
+            set(kit_link_options -Wl,--no-undefined -Wl,-z,max-page-size=16384)
+            set(kit_icon "")
+            set(kit_native "")
         elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             # SDL3 loads X11, Wayland, the sound servers and Vulkan at run
             # time: the game links only glibc's own libraries (and zig's libc++).
@@ -574,9 +646,15 @@ if(QILIN_PLAYER_KIT)
             "ldflags = ${kit_ldflags}\n"
             "libs = $kit/lib/libwildhorse_kit.a${kit_icon} ${kit_system_text}\n")
         # Linked with stand-ins for the lifted code: the kit is complete.
-        add_executable(wildhorse_kit_link_check tools/player-kit/link_check.cpp)
+        if(ANDROID)
+            add_library(wildhorse_kit_link_check SHARED tools/player-kit/link_check.cpp)
+            target_link_libraries(wildhorse_kit_link_check PRIVATE "-Wl,--whole-archive" "${kit_archive}"
+                                  "-Wl,--no-whole-archive" ${kit_system_libraries})
+        else()
+            add_executable(wildhorse_kit_link_check tools/player-kit/link_check.cpp)
+            target_link_libraries(wildhorse_kit_link_check PRIVATE "${kit_archive}" ${kit_system_libraries})
+        endif()
         target_include_directories(wildhorse_kit_link_check PRIVATE recomp/runtime)
-        target_link_libraries(wildhorse_kit_link_check PRIVATE "${kit_archive}" ${kit_system_libraries})
         target_link_options(wildhorse_kit_link_check PRIVATE ${kit_link_options})
         add_dependencies(wildhorse_kit_link_check wildhorse_kit)
         if(WIN32)
@@ -602,7 +680,7 @@ target_link_libraries(qilin_make_test_xbe PRIVATE qilin_warnings)
 function(qilin_add_program name expect)
     set(dir ${CMAKE_BINARY_DIR}/programs/${name})
     set(gen ${dir}/gen)
-    set(sources ${gen}/lifted_000.cpp ${gen}/stubs.cpp ${gen}/table.cpp)
+    set(sources ${gen}/lifted_000.cpp ${gen}/stubs.cpp ${gen}/table.cpp ${gen}/build.cpp)
     add_custom_command(OUTPUT ${dir}/disc/default.xbe ${sources} ${gen}/functions.hpp
         COMMAND ${CMAKE_COMMAND} -E make_directory ${dir}/disc
         COMMAND qilin_make_test_xbe ${name} ${dir}/disc/default.xbe
@@ -623,3 +701,23 @@ qilin_add_program(files "the entry point returned 1818")
 # A kernel function the runtime doesn't provide stops it, named, with its caller.
 qilin_add_program(missing "no replacement for kernel DbgPrint \\(ordinal 8\\), called from 0001100B")
 
+# qilin_run's command line: two game paths, or a disc folder that isn't
+# one, are refused at once and said plainly.
+add_test(NAME qilin_run_two_paths COMMAND qilin_program_hello --any-build ${CMAKE_BINARY_DIR}/programs/hello/disc ${CMAKE_BINARY_DIR}/programs/x87/disc)
+add_test(NAME qilin_run_missing_game_dir COMMAND qilin_program_hello --any-build --game-dir ${CMAKE_BINARY_DIR}/programs/hello/no-such-folder
+         --data-dir ${CMAKE_BINARY_DIR}/programs/hello/data ${CMAKE_BINARY_DIR}/programs/hello/disc)
+set_tests_properties(qilin_run_two_paths PROPERTIES PASS_REGULAR_EXPRESSION "two game paths" TIMEOUT 60)
+set_tests_properties(qilin_run_missing_game_dir PROPERTIES PASS_REGULAR_EXPRESSION "isn't a folder" TIMEOUT 60
+                     ENVIRONMENT "QILIN_EXIT_AFTER_ENTRY=1")
+# Options that would be ignored or replaced, unsaid: refused.
+set(qilin_hello_disc ${CMAKE_BINARY_DIR}/programs/hello/disc)
+add_test(NAME qilin_run_empty_press COMMAND qilin_program_hello --any-build --press "" ${qilin_hello_disc})
+add_test(NAME qilin_run_twice COMMAND qilin_program_hello --any-build --frames 10 --frames 20 ${qilin_hello_disc})
+add_test(NAME qilin_run_two_scripts COMMAND qilin_program_hello --any-build --press 10:a/1 --press-port 1 20:b/1 ${qilin_hello_disc})
+add_test(NAME qilin_run_frames_zero COMMAND qilin_program_hello --any-build --frames 0 ${qilin_hello_disc})
+add_test(NAME qilin_run_dump_every_alone COMMAND qilin_program_hello --any-build --dump-every 5 ${qilin_hello_disc})
+set_tests_properties(qilin_run_empty_press PROPERTIES PASS_REGULAR_EXPRESSION "missing value for --press" TIMEOUT 60)
+set_tests_properties(qilin_run_twice PROPERTIES PASS_REGULAR_EXPRESSION "--frames given twice" TIMEOUT 60)
+set_tests_properties(qilin_run_two_scripts PROPERTIES PASS_REGULAR_EXPRESSION "two scripts for controller port 1" TIMEOUT 60)
+set_tests_properties(qilin_run_frames_zero PROPERTIES PASS_REGULAR_EXPRESSION "--frames takes a positive whole number" TIMEOUT 60)
+set_tests_properties(qilin_run_dump_every_alone PROPERTIES PASS_REGULAR_EXPRESSION "--dump-every goes with --dump-frames" TIMEOUT 60)

@@ -4,7 +4,8 @@ rem first time) and reads your copy of Barbie Horse Adventures: Wild Horse
 rem Rescue with it. The results go to analysis-out\ in this folder, which is
 rem never committed.
 setlocal
-cd /d "%~dp0"
+rem pushd, not cd: from a network share (\\server\share) it maps a drive.
+pushd "%~dp0"
 powershell -NoProfile -ExecutionPolicy Bypass -File "tools\analyse-game.ps1" %*
 if errorlevel 1 (
     echo.

@@ -27,6 +27,7 @@ constexpr uint32_t kZEnable = 0x177AB0 + 4 * 143;  // D3D__RenderState[D3DRS_ZEN
 }
 int main() {
     using namespace qilin;
+    host::use_test_build_tables();  // no lifted build: made-up addresses for what the replacements look up
     gfx::Config probe;
     probe.width = 64; probe.height = 48; probe.validation = true;
     std::string error;

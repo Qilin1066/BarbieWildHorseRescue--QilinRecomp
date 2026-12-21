@@ -29,7 +29,7 @@ uint32_t string_table(uint32_t console_language) {
 void package_begins(rt::Context& c) {
     const rt::Mem m{c.mem, c.mem_size};
     if (rt::ld32(m, c.esp, 0) != 0xE9BD3u) return;
-    if (rt::ld32(m, c.esp + 4, 0) != 10u) rt::trap(0x321C0u, "the string table's language isn't the 10 this build passes");
+    if (rt::ld32(m, c.esp + 4, 0) != 10u) rt::trap(build_address("package begins"), "the string table's language isn't the 10 this build passes");
     rt::st32(m, c.esp + 4, string_table(console_language()), 0);
 }
 
@@ -38,18 +38,17 @@ void package_begins(rt::Context& c) {
 
 namespace qilin::rt {
 
+// By the functions' addresses in this build, as the lift found them
+// (game.hpp's kRuntimeAddresses; 0xF2E60 and 0x321C0 in the USA build).
 void after_return(Context& c, uint32_t fn) {
-    switch (fn) {
-        case 0xF2E60: return host::projection_built(c);
-        default: trap(fn, "a function marked after_return that has no hook (host/game_hooks.cpp)");
-    }
+    static const uint32_t projection = host::build_address("projection built");
+    if (fn == projection) return host::projection_built(c);
+    trap(fn, "a function marked after_return that has no hook (host/game_hooks.cpp)");
 }
 
 void before_entry(Context& c, uint32_t fn) {
-    switch (fn) {
-        case 0x321C0: return host::package_begins(c);
-        default: break;
-    }
+    static const uint32_t package = host::build_address("package begins");
+    if (fn == package) return host::package_begins(c);
     trap(fn, "a function marked before_entry that has no hook (host/game_hooks.cpp)");
 }
 

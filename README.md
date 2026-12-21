@@ -1,14 +1,37 @@
 # BarbieWildHorseRescue--QilinRecomp
 
-**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
+**Plays on Windows, macOS, Linux, Android and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
 
-A static recompilation of **Barbie Horse Adventures: Wild Horse Rescue** (Blitz Games / Vivendi Universal Games, original Xbox, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
+A static recompilation of **Barbie Horse Adventures: Wild Horse Rescue** (Blitz Games / Vivendi Universal Games, original Xbox, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (the download needs macOS 14.5 or later, for the Apple compiler that builds the game).
 
 > **No game data is included, and none ever will be.** You need your own copy of the game: the USA release. The tools read your disc image, or the files extracted from it, from a path you give them.
+
+## Your disc
+
+**Releases** (`recomp/src/build.hpp`, `kBuilds`):
+
+| Release | Title ID | Certificate regions | `default.xbe` | This port |
+|---|---|---|---|---|
+| **USA**, `VU-042` | `5655002A` | 3 (North America and Japan) | built 26 September 2003, SHA-256 `51e6aa2a064be35414866d1f048b184f174db749a3c65156211d5307d2bda7e4` | ✅ supported (pinned by its SHA-256) |
+| Europe | `5655002A` (assumed: no disc read) | 4 (the rest of the world) | not read yet | ⚠️ unchecked: recognised, can't be built yet |
+
+An unchecked release is recognised by its certificate (title ID and game regions), but it can't be built yet: this port has only been checked against the USA release, and the game still needs some addresses the runtime knows only in the USA build (`recomp/src/game.hpp`, `kRuntimePinned`). `qilin identify` names it as such, with its `default.xbe`'s SHA-256, timestamp, title ID and regions (exit 3, `"build"` and `"checked": false` in its JSON); `qilin lift` goes as far as it can and lists what it found and what is missing. A `default.xbe` with the USA certificate whose SHA-256 isn't the USA one is refused as changed or damaged: extract it from your disc again. `qilin_run` runs only the `default.xbe` the game was built from (the SHA-256 the lift records in `gen/build.cpp`).
+
+**Please report another release:** open an issue with what the launcher or `qilin identify <folder> --json` says (its SHA-256, timestamp, title ID and regions), and if you build from source, the end of what `qilin lift <folder>/default.xbe --out gen` prints. That is what's needed to describe and pin it.
+
+**Saves:** the game's saves are kept by the certificate's title ID (`hdd/partition1/UDATA/5655002a/` in the data folder), so a release with the same title ID uses the same save folder as the USA one. Whether it accepts the USA release's saves depends on its certificate's signature key, which the game signs its saves with: untested, as no other release's disc has been read. A release with another key would take the USA saves for damaged ones, so back the folder up before trying one.
+
+**What to choose:** on Windows, Linux and macOS, select your Xbox disc image (`.iso` or `.xiso`), its extracted folder, or the `default.xbe` in that folder. The folder contains `default.xbe` and the `Packages` and `Video` folders. The launcher extracts images once on your computer.
+
+**Make one from your own console:** dump your own disc (this repository has no dumping guide); [`docs/platforms.md`](docs/platforms.md#what-the-player-gives-it) says what the downloads take.
+
+**Check your dump:** `default.xbe`'s SHA-256 (the USA release's, in the table), else its certificate's title ID and regions (`recomp/src/identify.hpp`), and the `Packages` and `Video` folders. `qilin identify <folder> --json` checks it (the launcher runs it when you choose the disc) and prints `This is Barbie Horse Adventures: Wild Horse Rescue (USA), VU-042 (built 26 September 2003): the right disc.` Another game is named from its own `default.xbe` ("This Xbox disc image is <game> (<region>, <ID>, version <n>), not Barbie Horse Adventures: Wild Horse Rescue. This download is for …"); another release as "… Barbie Horse Adventures: Wild Horse Rescue (Europe), VU-042 version <n>: a release this port knows by its certificate (SHA-256 …, timestamp …, title ID 5655002A, regions 4 (Europe)), but has only been checked against the USA release. It can't be built yet: … Please report it with its SHA-256."; a changed one as "… isn't the one this port was checked against: its SHA-256 is …, not …. It has been changed (patched) or damaged: extract it from your disc again.".
 
 ## Features
 
 The settings are in the game's own menu (F1 or Esc; on a controller, Back and Start together).
+
+In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
 
 ### Picture
 
@@ -27,7 +50,7 @@ The settings are in the game's own menu (F1 or Esc; on a controller, Back and St
 
 ### Play
 
-- **Controllers** — any controller SDL3 knows (Xbox, PlayStation, Switch and others), up to four, with rumble (its strength set in the menu) and a stick dead zone of your choice; Windows' XInput is read directly when SDL sees none.
+- **Controllers** — any controller SDL3 knows (Xbox, PlayStation, Switch and others), up to four, with rumble (its strength set in the menu) and a stick dead zone of your choice; Windows' XInput is read directly when SDL sees none; each control's button (or trigger or stick direction) can be changed in the menu's Controls page.
 - **Keyboard** — plays controller 1, with keys rebound in the menu.
 - **Five languages** — the disc's English, German, French, Spanish and Italian text, which the US release never offers.
 - **Sound** — 5.1 surround or stereo, on the sound device you choose; muted while another window is in front, if you like.
@@ -71,8 +94,13 @@ Each release on the [Releases page](https://github.com/Qilin1066/BarbieWildHorse
 | Linux x86-64 (glibc 2.35 or later) | `BarbieWildHorseRescue--QilinRecomp-<version>-linux-x86_64.tar.gz` | unpack it, double-click **Play Wild Horse Rescue** |
 | Linux ARM64: Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS) | `BarbieWildHorseRescue--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
 | macOS 14.5 or later, Apple silicon or Intel | `BarbieWildHorseRescue--QilinRecomp-<version>-macos.dmg` | drag the app onto Applications and open it; the first time, Privacy & Security's **Open Anyway** |
+| Android 13 or newer, ARM64, Vulkan 1.3 | `BarbieWildHorseRescue--QilinRecomp-<version>-android.apk` | install it, choose your disc folder, tap **Build game** (**On Android**, below) |
 
-Then choose the folder you extracted your disc into (the one holding `default.xbe`, `Packages` and `Video`), or drag it onto the window: it says straight away if it's another game, another release, or a disc image still to be extracted (with extract-xiso or xdvdfs). The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); [`docs/platforms.md`](docs/platforms.md) describes the downloads.
+Choose an Xbox disc image or its extracted folder, or drag either onto the window. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); [`docs/platforms.md`](docs/platforms.md) describes the downloads.
+
+### On Android
+
+Each release has an Android app, `BarbieWildHorseRescue--QilinRecomp-<version>-android.apk`, that builds the game on the phone or tablet itself from your own disc: no PC is needed. It needs Android 13 or newer on ARM64 with a Vulkan 1.3 driver, and a game controller to play. Copy the APK to the device and open it to install it (Android asks you to allow installs from the app you opened it with). In the app (Barbie Horse Adventures: Wild Horse Rescue), choose the folder you extracted your USA disc into (the one holding `default.xbe`); it is copied into the app and checked. Then **Build game** recompiles and compiles it there, which takes a while on a phone, and **Play** starts it. The app is signed with the project's own key, the same for every release, so each new version installs over the last and keeps your build's files. The earlier preview APK (`android-on-device-preview`) was signed differently: uninstall it before installing this one. CI builds the APK and runs its on-device toolchain in an Android emulator before each release (`.github/workflows/android-apk.yml`); like the other downloads it holds none of the game's code.
 
 ### From the source on Windows
 
@@ -137,7 +165,7 @@ build/qilin lift     <game> --out gen/          # lift to C++ (gen/ is gitignore
 build/qilin_run      <extracted disc> [--data-dir DIR] [--ram-mb N]   # run it (built with -DQILIN_GEN_DIR=gen)
 ```
 
-Another build is refused unless `--any-build` is given. `qilin_run` with no arguments lists its other options, including `--headless`, `--press`, `--dump-frames` and `--virtual-time`, which makes a scripted run repeatable frame for frame ([`docs/runtime.md`](docs/runtime.md)).
+Another build is refused unless `--any-build` is given. `qilin` exits 0 when it's done, 1 on an error, 2 on a usage error, 3 when a check fails (`coverage`, a `lift` that can't be completed) and 4 for an executable that isn't the supported build. `qilin_run` with no arguments lists its other options, including `--headless`, `--press`, `--dump-frames` and `--virtual-time`, which makes a scripted run repeatable frame for frame ([`docs/runtime.md`](docs/runtime.md)).
 
 `build/qilin_menu_preview` shows the settings menu (F1 or Esc) over a test card, with no game needed.
 
@@ -145,14 +173,14 @@ Code that compiles lifted C++ must link the `qilin_runtime` target (or pass `-ff
 
 ### Checks
 
-- **`ctest`**: unit tests on a synthetic XBE and disc image, and three hand-assembled programs lifted, built and run. No game files needed.
+- **`ctest`**: unit tests on a synthetic XBE and disc image, and four hand-assembled programs lifted, built and run. No game files needed.
 - **Decoder check** (`tools/check/verify_decoder.py`): Zydis against LLVM on the game's `qilin insns` listings; every reachable instruction agrees.
 - **x87 checks** (`tools/check/x87/`): x87 arithmetic against exact results and mpmath. No game needed.
 - **Differential test** (`tools/difftest/`): every lifted function against the original x86 under Unicorn on random states, registers and written memory compared bit for bit ([`docs/recompiler-core.md`](docs/recompiler-core.md)).
 
 ### Analysing your copy
 
-On Windows, with Visual Studio 2022 17.10 or later ("Desktop development with C++") and Git, double-click **`Analyse game.bat`**. It builds `qilin`, asks for your disc image or `default.xbe`, and writes the file list, executable summary and SHA-256, kernel imports, functions and byte accounting to `analysis-out\`, which is never committed.
+On Windows, with Visual Studio 2022 17.10 or later, or 2026 ("Desktop development with C++"), double-click **`Analyse game.bat`** (Git is needed only for `-Pull`). It builds `qilin`, asks for your disc image or `default.xbe`, and writes the file list, executable summary and SHA-256, kernel imports, functions and byte accounting to `analysis-out\`, which is never committed. Another release than the supported one is analysed with `tools\analyse-game.ps1 -AnyBuild`.
 
 ## Layout
 
@@ -172,7 +200,7 @@ On Windows, with Visual Studio 2022 17.10 or later ("Desktop development with C+
 | `tools/difftest/` | The differential test |
 | `tools/gen/` | Generators for committed tables and shaders |
 | `tools/analyse-game.ps1` | What `Analyse game.bat` runs |
-| `third_party/` | Vendored dependencies: Zydis and Zycore, Dear ImGui, FSR 1, the FidelityFX SDK's licence (FSR 3), SMAA and volk (MIT), the Vulkan headers (Apache-2.0 or MIT), nxdk's kernel export list (CC0), XbSymbolDatabase's licence (MIT; the XDK function names). See `third_party/README.md` |
+| `third_party/` | Vendored dependencies: Zydis and Zycore, Dear ImGui, FSR 1, the FidelityFX SDK's licence (FSR 3), SMAA and volk (MIT), the Vulkan headers (Apache-2.0 or MIT), nxdk's kernel export list (CC0), XbSymbolDatabase (its library MIT, its signature database ODbL-1.0; compiled into `qilin`, which names the XDK functions with it). See `third_party/README.md` |
 | `docs/` | The roadmap and design targets, the recompiler core, the runtime, graphics, the executable and code analysis, naming, prior art, validation records |
 
 ## Versions and changes

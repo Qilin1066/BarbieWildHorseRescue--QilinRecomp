@@ -5,6 +5,9 @@
 // A hint names the keys for the first seconds of a run.
 #pragma once
 
+#include "menu_shortcut.hpp"
+#include "menu_preview_input.hpp"
+
 #include "frame_times.hpp"
 #include <string>
 #include <utility>
@@ -40,6 +43,8 @@ public:
 
     bool ok() const { return ok_; }  // the menu can draw (a window that takes a UI)
     bool open() const { return open_; }
+    // Closes the menu, saving its settings, as leaving it does (for the window closing while it's open).
+    void close_and_save() { close(); }
     bool quit_requested() const { return quit_; }
 
     // An event from the window, first: true if the menu takes it (the game
@@ -59,8 +64,11 @@ public:
     bool take_reload_textures() { return std::exchange(reload_textures_, false); }
     // A line shown bottom left for a few seconds (where the hint goes).
     void banner(std::string text);
+    void settings_not_saved();  // said in the log and on screen
 
 private:
+    qilin::MenuShortcut menu_shortcut_;
+    qilin::MenuPreviewInput preview_input_;
     void toggle();
     void close();
     void draw_menu();
@@ -79,12 +87,19 @@ private:
     std::function<void(const platform::Settings&)> apply_;
     bool ok_ = false, sdl_backend_ = false, vulkan_backend_ = false;
     bool open_ = false, quit_ = false, close_asked_ = false, peek_ = false, drawing_ = false;
+    // The window's full screen as last seen: what the player changes (F11,
+    // Alt+Enter, the menu) is kept, a --fullscreen start alone isn't.
+    bool window_full_ = false;
+    bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool textures_waiting_ = false;  // the last frame's overlay uploads ImGui's textures: the next waits for it
     uint64_t hint_until_ = 0;
     FrameTimes frame_times_;
     std::vector<std::string> frame_details_;
     int capture_ = -1;            // the control waiting for a key, or -1
     uint64_t capture_until_ = 0;  // when waiting gives up
+    bool capture_pad_ = false;    // capture_ waits for a controller's button rather than a key
+    bool pad_armed_ = false;      // ... and what was held when it began has been let go
+    bool pad_quiet_ = false;      // the menu ignores the controller until the button just taken is let go
     std::string note_;
     bool capture_frames_ = false;
     bool reload_textures_ = false;

@@ -1,14 +1,16 @@
 // The settings file: wildhorserescue.ini in the data folder, as the sister
 // projects keep theirs (ghoulies.ini in GBTGhoulies--QilinRecomp, whose file
 // this is key for key; punchout.ini in PunchOutWii--QilinRecomp, apb.ini in
-// ApbArcade--QilinRecomp): [display], [controls], [sound] and [console]
+// ApbArcade--QilinRecomp): [display], [controls], [controller], [sound] and [console]
 // sections, written with every key and comments the first time the game runs. The settings menu (F1 or Esc in the game)
 // changes them and saves them back; the file can be edited by hand too. A
 // line that can't be read is named in the log and left at its default.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -24,10 +26,19 @@ enum Control : uint32_t {
 };
 const char* control_name(Control c);   // as the file names it: "left_stick_up"
 const char* control_label(Control c);  // as the menu shows it: "Left stick up"
-// Keys kept for the program: Escape and F1 (the menu), F9 (a capture), F11 (full screen).
+// Each control pressed by its own on the controller: the controller's defaults.
+using PadMap = std::array<Control, kControlCount>;
+constexpr PadMap default_pad_map() {
+    PadMap m{};
+    for (uint32_t c = 0; c < kControlCount; ++c) m[c] = Control(c);
+    return m;
+}
+// Keys kept for the program: Escape and F1 (the menu), F3 (the frame-time overlay),
+// F9 (a capture), F11 (full screen).
 bool key_reserved(const std::string& sdl_key_name);
 
 struct Settings {
+    std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     // [display]
     bool fullscreen = false;           // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     enum class Scaling : uint8_t { Integer, Fit, Stretch } scaling = Scaling::Fit;
@@ -40,6 +51,9 @@ struct Settings {
     // 1.5 (Quality), 1.7 (Balanced) or 2 (Performance), and made whole.
     enum class Fsr3 { Off, Native, Quality, Balanced, Performance };
     Fsr3 fsr3 = Fsr3::Off;
+    // fsr3_mode kept while the anti-aliasing isn't FSR 3 (so the file and the
+    // next switch back to FSR 3 keep it); never Off.
+    Fsr3 fsr3_mode = Fsr3::Native;
     bool fsr3_fg = false;  // with FSR 3, its frame generation: a frame made between each two
     enum class Look : uint8_t { Plain, Crt } look = Look::Plain;
     uint32_t scanlines = 60;           // CRT: the gaps between raster lines, 0-100 (percent dark)
@@ -55,6 +69,7 @@ struct Settings {
     // The frame rate counter, top left (F3 switches it): frames a second, the
     // 1% and 0.1% lows, the worst frame and a graph of the last four seconds.
     bool performance_overlay = false;
+    uint32_t draw_distance = 1;        // world camera visibility multiplier
     uint32_t anisotropy = 1;           // texture filtering: 1 (the console's), 2, 4, 8 or 16
     // Texture packs (host/texture_packs.hpp): PNG files in textures/load in the
     // data folder drawn in their textures' place; every texture drawn saved to
@@ -81,6 +96,9 @@ struct Settings {
     // 0-50 percent, the rest stretched over the whole range; 0: the game's own only.
     uint32_t stick_deadzone = 0;
     std::vector<std::string> keys[kControlCount];  // SDL's key names ("Space", "W")
+    // [controller]: which of the controller's controls (in the Xbox layout)
+    // presses each control; by default each its own.
+    PadMap pad = default_pad_map();
     // [sound]
     uint32_t volume = 100;             // 0-100
     bool mute_unfocused = false;       // silent while another window has the focus
@@ -102,6 +120,9 @@ void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uin
 
 Settings default_settings();
 void default_keys(Settings& s);  // the keyboard's controls back to the defaults (docs/input.md)
+// The controller's control `from` now presses `c`; the control it pressed
+// before (if any) takes what pressed `c`, so the two are exchanged.
+void bind_pad(Settings& s, Control c, Control from);
 
 // wildhorserescue.ini in `folder`: read it, or write the defaults there if it's missing.
 Settings load_settings(const std::filesystem::path& folder);
@@ -114,6 +135,7 @@ std::filesystem::path settings_file(const std::filesystem::path& folder);
 std::filesystem::path default_data_folder();
 
 // The text, and reading it (problems into `warnings`, one per line).
+void set_original_display(Settings& s, bool original);
 std::string settings_text(const Settings& s);
 Settings parse_settings(const std::string& text, std::vector<std::string>& warnings);
 

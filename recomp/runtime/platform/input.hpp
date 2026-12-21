@@ -20,6 +20,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -59,7 +60,7 @@ public:
     bool start();
     ~Input();
 
-    void on_event(const SDL_Event& e);  // connections, removals and the window's focus; the window forwards every event
+    void on_event(const SDL_Event& e);  // connections, removals and the window's focus; the window forwards relevant events
 
     PadState state(uint32_t port) const;  // as of the last events handled
     uint32_t connected_ports() const;     // bit n: port n has a controller (or the keyboard)
@@ -76,26 +77,55 @@ public:
     void set_rumble_strength(uint32_t percent);
     void set_stick_deadzone(uint32_t percent);
     bool focused() const { return focused_; }  // the window has the keyboard focus (always, with no window)
+    // The motors stopped while the game stands still (the settings menu, the
+    // app in the background, a run ending); resume_rumble starts again what
+    // the game last asked for, as its XInputSetState still holds it. Focus
+    // lost and regained, and rumble turned off and on, do the same by themselves.
     void stop_rumble();
+    void resume_rumble();
     // The keyboard's keys for each control (SDL's key names).
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);
+    // Which of a controller's controls presses each (Settings::pad).
+    void set_pad(const PadMap& pad) { pad_ = pad; }
 
 private:
     struct Port {
         uint32_t id = 0;  // SDL_JoystickID, 0 for none
         ::SDL_Gamepad* pad = nullptr;
-        uint16_t left = 0, right = 0;  // rumble asked for
+        uint16_t left = 0, right = 0;  // rumble asked for (the game's last, held while the motors are off)
     };
+    void apply_rumble(uint32_t port);  // the motors as asked, scaled, or off (settings, focus, paused)
     std::array<Port, kPorts> ports_{};
     bool started_ = false;
     bool rumble_on_ = true;
+    bool rumble_paused_ = false;  // stop_rumble until resume_rumble or the game's next request
     bool focused_ = true;  // the window has the keyboard focus (true with no window)
     uint32_t rumble_strength_ = 100, stick_deadzone_ = 0;
     std::array<std::vector<int>, kControlCount> keys_;  // SDL scancodes
+    PadMap pad_ = default_pad_map();
+    mutable std::array<std::atomic<uint16_t>, kPorts> pad_held_{};  // the controller's digital buttons last read (map_pad's held)
     void attach(uint32_t id);
     void detach(uint32_t id);
     bool any_sdl_pad() const;  // a gamepad is open through SDL (Windows' XInput is read directly only when none is)
 };
+
+// A controller's state from how far each of its own controls is pressed
+// (`raw`, 0 to 32768: a button 0 or 32767, a trigger or one direction of a
+// stick its travel), each control taking the one `pad` gives it. A button
+// is down from halfway, and let go below three eighths so one resting near
+// halfway doesn't chatter (`held`: the buttons pressed before); the face
+// buttons and triggers read 0-255; each stick axis is its positive
+// direction less its negative one.
+PadState map_pad(const std::array<int32_t, kControlCount>& raw, const PadMap& pad, uint16_t held = 0);
+// The controller's control an SDL gamepad button is (SDL_GamepadButton), or
+// false for one the Xbox controller doesn't have.
+bool pad_control_for_button(int sdl_button, Control* out);
+// The control an SDL gamepad axis (SDL_GamepadAxis) pushed to `value` is,
+// once past halfway: a trigger or a stick's direction (SDL's y is down).
+bool pad_control_for_axis(int sdl_axis, int value, Control* out);
+// A connected controller has a button down, or a trigger or stick pushed
+// beyond a quarter of its travel.
+bool gamepad_held();
 
 // A key held as if on the keyboard (a test run's script presses the game's
 // keys this way): `name` is SDL's name for it ("Return", "Space", "W",

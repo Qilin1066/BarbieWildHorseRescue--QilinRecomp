@@ -60,6 +60,7 @@ void run_above_background();
 // completion event, a critical section's hand-over, an I/O's completion),
 // waking what waits on it, as KeSetEvent with that priority increment.
 void set_event(uint32_t event, int increment);
+bool signal_event_handle(uint32_t handle);
 
 // A user-mode APC for the calling guest thread (an I/O completion routine),
 // run the next time it waits alertably: as NtQueueApcThread on itself.
@@ -82,9 +83,28 @@ void wait_object(uint32_t object);
 // The kernel object a handle names (an event's KEVENT), or 0: what
 // ObReferenceObjectByHandle would give a library that keeps the object.
 uint32_t handle_object(uint32_t handle);
+uint32_t event_object(uint32_t handle);
 
 // NtClose on a kernel object's handle: true if it was one.
 bool close_handle(uint32_t handle);
+
+// For runtime code that keeps a kernel object past the call (DirectSound's
+// completion and notification events): the handle's object with a
+// reference taken, as ObReferenceObjectByHandle (0, and none taken, for no
+// object, or with event_only for one that isn't an event); and the
+// reference given back (ObDereferenceObject), the object freed if nothing
+// else keeps it.
+uint32_t reference_object(uint32_t handle, bool event_only = false);
+void dereference_object(uint32_t object);
+// Another reference to an object already referenced (ObReferenceObject).
+void add_reference(uint32_t object);
+
+// The kernel pool's blocks in use (tests: objects closed are freed).
+size_t pool_blocks_in_use();
+
+// Allocating RTL conversions use the same kernel pool as ExAllocatePoolWithTag.
+uint32_t allocate_pool(uint32_t bytes);
+void free_pool(uint32_t address);
 
 void register_kernel_sched();
 

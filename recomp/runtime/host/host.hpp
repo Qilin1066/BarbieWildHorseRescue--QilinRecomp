@@ -177,6 +177,7 @@ void set_console_widescreen(bool widescreen);
 constexpr float kMaxGameAspect = 4.0f;
 float game_aspect_ratio(float requested);  // what set_game_aspect makes of it: 0 → 16:9, clamped to 4:3–4
 void set_game_aspect(const rt::Mem& m, float aspect, bool running);
+void set_game_draw_distance(const rt::Mem& m, uint32_t multiplier, bool running);
 // After the engine builds its projection (game_hooks.cpp): widens it.
 void projection_built(rt::Context& c);
 // The volume of what's played (0 to 1), and pausing the sound with the game
@@ -201,13 +202,17 @@ void register_dsound(const std::string& dump_wav, platform::AudioOut* out);
 // Brings the mix up to now (DirectSound calls do this too); Swap calls it, so
 // sound keeps playing while the game doesn't reach DirectSound.
 void pump_audio(rt::Context& c);
+// Whether a buffer's cursor, moving from prev to pos over a mix block (round
+// its loop, loop_start to loop_end, where pos < prev), went over a
+// notification offset: never one past where it stopped, or outside the loop.
+bool notification_passed(uint32_t offset, uint32_t prev, uint32_t pos, uint32_t loop_start, uint32_t loop_end);
 // The host's housekeeping while the game waits without swapping (its busy
 // loops read QueryPerformanceCounter), at most every 16 ms: what each
 // library added (D3D the window's events, DirectSound the mix).
 void idle(rt::Context& c);
 // The Xbox's time-stamp counter (rdtsc, 733 MHz), from the host's clock: what
 // XAPI's QueryPerformanceCounter reads.
-uint64_t tsc_now();
+uint64_t tsc_now(std::chrono::nanoseconds work = {});
 // The game's clocks stand still under the settings menu: the time-stamp
 // counter and KeTickCount (the game's frame timer and its waits' times)
 // leave out the time from game_clock_pause(true) to (false), so the game
@@ -240,6 +245,7 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port =
 // added, and the ports the script plugs in (bit n: port n).
 platform::PadState with_script(uint32_t port, platform::PadState s);
 uint32_t scripted_ports();
+uint64_t scripted_connection_id(uint32_t port);
 // Frames shown so far (Swap or an overlay update), for the script; the
 // Direct3D layer counts each with frame_shown().
 uint64_t frames_shown();
@@ -248,10 +254,15 @@ void frame_shown();
 double thread_cpu_ms();
 // The kernel replacements, registered at kernel_addr(ordinal) (kernel.cpp).
 void register_kernel();
+// The build's line (build_line.hpp: "<title> QilinRecomp <version> (<system>
+// <processor>)") made and written to stdout and stderr (the launcher's
+// run.log and run-errors.log; iPadOS: stdout only, the one log.txt): first,
+// before anything else is logged (crash.cpp). Only the first call does it.
+void announce_build(const char* title);
 // A crash in native code, or an exception nobody caught, said on stderr
 // before the program ends as it would have (crash.cpp): once, at the start,
 // before guest RAM is mapped (its fault handler passes faults outside guest
-// memory on to the one before it).
+// memory on to the one before it). The build's line comes before it.
 void report_crashes();
 // Room on the calling thread's stack for that line after a stack overflow
 // (Windows; nothing elsewhere). Every guest thread's host thread calls it.
@@ -305,6 +316,9 @@ uint32_t current_thread(const rt::Context& c);
 // reservation whose base is returned (the guest's address 0). Pages start
 // zero and cost nothing until touched. Null with the reason in *error.
 uint8_t* map_guest_ram(uint32_t ram_size, std::string* error);
+// Tests: make map_guest_ram's step `step` fail (each view of RAM by index, then
+// the virtual memory's reservation), -1 for none: what it reserved is given back.
+void fail_guest_ram_map_step_for_tests(int step);
 // The host pages under the guest's virtual memory [at, at + size): made
 // accessible, or given back (only those the range covers whole).
 void commit_guest_pages(uint32_t at, uint32_t size);
@@ -328,7 +342,24 @@ struct XdkSymbol {
     const char* name;
 };
 const XdkSymbol* xdk_symbol(uint32_t guest_addr);
-const XdkSymbol* xdk_symbol(std::string_view name);  // the first symbol of that name
+// The first symbol of that name. (With the tests' tables, a name not there
+// is given a made-up address unless `made_up` is false.)
+const XdkSymbol* xdk_symbol(std::string_view name, bool made_up = true);
+// The build's tables, from what `qilin lift` found in it (gen::kXdkSymbols
+// and gen::kBuildAddresses, set by the start-up before anything registers):
+// the XDK symbols, and the addresses the runtime hooks or calls by name.
+struct BuildAddress {
+    std::string name;
+    uint32_t address;
+};
+void set_build_tables(std::vector<XdkSymbol> symbols, std::vector<BuildAddress> addresses);
+// That address in this build; a name the lift didn't find stops the runtime, named.
+uint32_t build_address(std::string_view name);
+// The tests' tables, without a lifted build: every XDK name the replacements
+// look up, at made-up function addresses from 0x00F00000 (D3D's variables at
+// the pinned build's addresses, which the tests' memory has room for), and
+// the build addresses made up too, from 0x00F80000.
+void use_test_build_tables();
 // The argument bytes a named library function pops when it returns in this
 // build (xdk_ret_bytes.inc, read from its code), or -1 where that isn't known.
 int xdk_ret_bytes(std::string_view name);

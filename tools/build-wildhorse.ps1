@@ -30,33 +30,61 @@ $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build-game"
 $gen = Join-Path $build "gen"
 $discFile = Join-Path $build "disc-folder.txt"
+
+function Read-GameSelection([string]$path) {
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        return ([string](Get-Content -LiteralPath $path -Raw)).Trim()
+    }
+    return ""
+}
+
 $log = Join-Path $build "run.log"
 $onWindows = ($PSVersionTable.PSEdition -eq "Desktop") -or $IsWindows   # Windows PowerShell 5.1 has no $IsWindows
 $exe = if ($onWindows) { ".exe" } else { "" }
 
 function Find-Built([string]$name) {
-    @((Join-Path $build "Release/$name$exe"), (Join-Path $build "$name$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    @((Join-Path $build "Release/$name$exe"), (Join-Path $build "$name$exe")) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+}
+
+# Start-Process joins ArgumentList into one command line. Escape backslashes
+# before the closing quote so a directory root is passed intact.
+function Quote-GamePath([string]$path) {
+    '"' + [regex]::Replace($path, '(\\+)$', '$1$1') + '"'
 }
 
 function Start-Game([string]$game, [string]$disc) {
     if ($onWindows) {
-        $command = "`"`"$game`" `"$disc`" > `"$log`" 2>&1`""
-        Start-Process -FilePath "cmd.exe" -ArgumentList @("/s", "/c", $command) -WorkingDirectory (Split-Path -Parent $game) -WindowStyle Hidden
+        # Through cmd's redirection, not Start-Process's: Windows PowerShell
+        # reads -WorkingDirectory and -RedirectStandard* as wildcards, so a
+        # project folder with [ or ] in its path never started the game.
+        $errors = Join-Path $build "run-errors.log"
+        $start = New-Object System.Diagnostics.ProcessStartInfo
+        $start.FileName = $env:ComSpec
+        $start.Arguments = '/d /s /c ""' + $game + '" ' + (Quote-GamePath $disc) + ' >"' + $log + '" 2>"' + $errors + '""'
+        $start.WorkingDirectory = Split-Path -Parent $game
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        [System.Diagnostics.Process]::Start($start) | Out-Null
     } else {
-        Start-Process -FilePath $game -ArgumentList @($disc) -RedirectStandardOutput $log
+        Start-Process -FilePath $game -ArgumentList (Quote-GamePath $disc) -RedirectStandardOutput $log
     }
-    Write-Host "The game's messages go to $log"
+    Write-Host "The game's output goes to $log"
+    if ($onWindows) { Write-Host "Game errors go to $(Join-Path $build 'run-errors.log')" }
 }
 
-if ($Play) {
+if ($Play -and -not $Disc -and -not $ChooseDisc -and -not $Pull) {
     $built = Find-Built "qilin_run"
-    if ($built -and (Test-Path $discFile)) {
-        Start-Game $built (Get-Content $discFile -Raw).Trim()
+    if ($built -and (Test-Path -LiteralPath $discFile -PathType Leaf)) {
+        $last = Read-GameSelection $discFile
+        if (-not $last -or -not (Test-Path -LiteralPath (Join-Path $last "default.xbe") -PathType Leaf)) {
+            throw "The remembered disc is incomplete or moved. Use -ChooseDisc to select it again."
+        }
+        Start-Game $built $last
         exit 0
     }
     Write-Host "Barbie Horse Adventures: Wild Horse Rescue isn't built yet: building it now. The first build takes 10 to 40 minutes."
-    $Run = $true
 }
+if ($Play) { $Run = $true }
 
 function Invoke-Step([string]$what, [string]$program, [string[]]$arguments) {
     Write-Host "== $what" -ForegroundColor Cyan
@@ -78,13 +106,24 @@ function Add-Tool([string]$name, [string[]]$folders) {
 if ($onWindows) {
     $vs = ""
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) { $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
+    $vsAny = ""
+    $vsLine = ""
+    if (Test-Path -LiteralPath $vswhere) {
+        # One with the C++ compiler ('Desktop development with C++'), as
+        # analyse-game.ps1 finds it: an install without it found first only
+        # failed later, in CMake.
+        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+        $vsLine = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property catalog_productLineVersion | Select-Object -First 1
+        if (-not $vs) { $vsAny = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
+    }
     $ide = if ($vs) { Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft" } else { "" }
     $haveCmake = Add-Tool "cmake" @($(if ($ide) { Join-Path $ide "CMake\CMake\bin" }), (Join-Path $env:ProgramFiles "CMake\bin"))
     $haveGit = Add-Tool "git" @((Join-Path $env:ProgramFiles "Git\cmd"), $(if ($ide) { Join-Path $ide "TeamFoundation\Team Explorer\Git\cmd" }))
+    if (-not $vs -and $vsAny) { throw "Visual Studio ($vsAny) has no C++ compiler. In the Visual Studio Installer, add 'Desktop development with C++'." }
     if (-not $vs) { throw "Visual Studio 2022 wasn't found. Install it (the free Community edition) with 'Desktop development with C++'." }
     if (-not $haveCmake) { throw "CMake wasn't found. In the Visual Studio Installer, add 'C++ CMake tools for Windows'." }
-    if (-not $haveGit) { throw "Git wasn't found. Install Git for Windows (git-scm.com), or add 'Git for Windows' in the Visual Studio Installer." }
+    # Only -Pull uses Git: the build doesn't, so a player without it can still build and play.
+    if ($Pull -and -not $haveGit) { throw "Git wasn't found (-Pull uses it). Install Git for Windows (git-scm.com), or add 'Git for Windows' in the Visual Studio Installer." }
 } elseif (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
     throw "CMake isn't installed."
 }
@@ -96,9 +135,18 @@ if ($Pull) {
 }
 
 # The extracted disc: the one used last, else ask.
-if (-not $Disc -and -not $ChooseDisc -and (Test-Path $discFile)) { $Disc = (Get-Content $discFile -Raw).Trim() }
-while (-not $Disc -or -not (Test-Path (Join-Path $Disc "default.xbe"))) {
-    if ($Disc) { Write-Host "$Disc has no default.xbe: choose the extracted disc's folder (it holds default.xbe, Packages and Video)." -ForegroundColor Yellow }
+if (-not $Disc -and -not $ChooseDisc) { $Disc = (Read-GameSelection $discFile) }
+# The whole disc, as the game needs it: a folder with only default.xbe
+# would build for many minutes and then stop at the game's first package.
+function Get-MissingDiscPart([string]$folder) {
+    if (-not (Test-Path -LiteralPath (Join-Path $folder "default.xbe") -PathType Leaf)) { return "default.xbe" }
+    foreach ($part in @("Packages", "Video")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $folder $part) -PathType Container)) { return "the $part folder" }
+    }
+    return ""
+}
+while (-not $Disc -or (Get-MissingDiscPart $Disc)) {
+    if ($Disc) { Write-Host "$Disc has no $(Get-MissingDiscPart $Disc): choose the folder you extracted the whole disc into (it holds default.xbe, Packages and Video)." -ForegroundColor Yellow }
     if (-not $onWindows) { throw "give the extracted disc with -Disc <folder>" }
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -107,20 +155,34 @@ while (-not $Disc -or -not (Test-Path (Join-Path $Disc "default.xbe"))) {
     if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { throw "no disc folder chosen" }
     $Disc = $dialog.SelectedPath
 }
-$Disc = $Disc.TrimEnd('\')
+$Disc = (Resolve-Path -LiteralPath $Disc).ProviderPath
 $xbe = Join-Path $Disc "default.xbe"
+# Remembered now, as tools/build-wildhorse.sh does: a build that fails
+# later doesn't ask for the disc again next time.
+[System.IO.Directory]::CreateDirectory($build) | Out-Null
+Set-Content -LiteralPath $discFile -Value $Disc -Encoding UTF8
 
 # The recompiler first, then the lift, then the game from the lifted code.
 $configure = @("-S", $root, "-B", $build, "-DQILIN_GEN_DIR=$gen")
-if ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
+if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) {
+    # The generator of the Visual Studio found (2026's is 18): naming 2022's
+    # with only 2026 installed failed to configure.
+    $generator = if ($vsLine -eq "2026") { "Visual Studio 18 2026" } else { "Visual Studio 17 2022" }
+    $configure += @("-G", $generator, "-A", "x64")
+}
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
-New-Item -ItemType Directory -Force -Path $gen | Out-Null
+[System.IO.Directory]::CreateDirectory($gen) | Out-Null
 Invoke-Step "Configuring" "cmake" $configure
-Set-Content -Path $discFile -Value $Disc -Encoding UTF8
 Invoke-Step "Building the recompiler" "cmake" @("--build", $build, "--config", "Release", "--target", "qilin", "--parallel")
 $qilin = Find-Built "qilin"
 if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }
 Invoke-Step "Recompiling default.xbe into C++" $qilin @("lift", $xbe, "--out", $gen)
+# As tools/build-wildhorse.sh: a function that didn't lift would stop the
+# game when it's reached, long after the build.
+$failures = Join-Path $gen "failures.txt"
+if ((Test-Path -LiteralPath $failures -PathType Leaf) -and (Get-Item -LiteralPath $failures).Length -gt 0) {
+    throw "qilin couldn't recompile all of default.xbe (see $failures)"
+}
 Invoke-Step "Configuring with the recompiled code" "cmake" @("-S", $root, "-B", $build)
 Invoke-Step "Building Barbie Horse Adventures: Wild Horse Rescue (the first time compiles the whole game: 10 to 40 minutes)" "cmake" @("--build", $build, "--config", "Release", "--target", "qilin_run", "--parallel")
 $game = Find-Built "qilin_run"

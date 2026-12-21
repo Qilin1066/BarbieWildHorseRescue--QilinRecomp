@@ -32,17 +32,38 @@ namespace {
 
 constexpr uint32_t kProjection = 0x28F5B0;  // float[4][4], row-major (row vectors: clip = v · M)
 constexpr uint32_t kViewport = 0x28F830;    // the viewport's matrix, by which the perspective was multiplied
+constexpr uint32_t kNear = 0x28F884, kFar = 0x28F888;  // projection and visibility tests
 constexpr float k43 = 4.0f / 3.0f;
 
 float g_aspect = k43;                // the shape being drawn for
 bool g_have = false;                 // a projection has been built since start
+uint32_t g_draw_distance = 1;
+float g_near = 0, g_game_far = 0, g_built_far = 0, g_written_far = 0;
 std::array<uint32_t, 16> g_built{};  // the builder's own matrix, as it left it
 
 float ldf(const rt::Mem& m, uint32_t a) { return std::bit_cast<float>(rt::ld32(m, a, 0)); }
 
-// The builder's matrix, widened for the current shape, into guest memory.
+// Apply the requested far plane to the visibility test and to the saved
+// projection. The projection builder uses Q = far / (far - near), with
+// Z coefficients Q and -near * Q + bias, then multiplies by the viewport.
+void apply_far_plane(const rt::Mem& m) {
+    const float far = g_game_far * float(g_draw_distance);
+    if (!(g_near > 0.0f && g_built_far > g_near && far > g_near && std::isfinite(far))) return;
+    if (far != g_built_far) {
+        const double old_q = double(g_built_far) / (double(g_built_far) - g_near);
+        const double new_q = double(far) / (double(far) - g_near);
+        const float delta = float((new_q - old_q) * ldf(m, kViewport + 40));
+        rt::st32(m, kProjection + 40, std::bit_cast<uint32_t>(std::bit_cast<float>(g_built[10]) + delta), 0);
+        rt::st32(m, kProjection + 56, std::bit_cast<uint32_t>(std::bit_cast<float>(g_built[14]) - g_near * delta), 0);
+    }
+    rt::st32(m, kFar, std::bit_cast<uint32_t>(far), 0);
+    g_written_far = far;
+}
+
+// The builder's matrix, adjusted for the current settings, into guest memory.
 void write_widened(const rt::Mem& m) {
     for (uint32_t i = 0; i < 16; ++i) rt::st32(m, kProjection + 4 * i, g_built[i], 0);
+    apply_far_plane(m);
     if (std::fabs(g_aspect - k43) <= 1e-4f) return;
     const float k = k43 / g_aspect;
     const float tx = ldf(m, kViewport + 4 * 12);  // row 3, column 0: the viewport's x offset
@@ -69,9 +90,19 @@ void set_game_aspect(const rt::Mem& m, float aspect, bool running) {
     if (running && g_have) write_widened(m);
 }
 
+void set_game_draw_distance(const rt::Mem& m, uint32_t multiplier, bool running) {
+    const uint32_t distance = std::clamp(multiplier, 1u, 16u);
+    if (distance == g_draw_distance) return;
+    g_draw_distance = distance;
+    if (running && g_have) write_widened(m);
+}
+
 void projection_built(rt::Context& c) {
     const rt::Mem m{c.mem, c.mem_size};
     for (uint32_t i = 0; i < 16; ++i) g_built[i] = rt::ld32(m, kProjection + 4 * i, 0);
+    g_near = ldf(m, kNear);
+    g_built_far = ldf(m, kFar);
+    if (g_built_far != g_written_far || g_written_far == 0.0f) g_game_far = g_built_far;
     g_have = true;
     write_widened(m);
 }

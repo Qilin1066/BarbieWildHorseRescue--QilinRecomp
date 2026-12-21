@@ -1,0 +1,109 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Barbie Horse Adventures: Wild Horse Rescue",
+  "repo": "Qilin1066/BarbieWildHorseRescue--QilinRecomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Barbie Horse Adventures: Wild Horse Rescue (VU-042) — USA",
+      "help": "Select an Xbox ISO/XISO, an extracted disc folder, or its default.xbe with the game files beside it.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "folder"
+        },
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "xiso",
+            "xbe"
+          ]
+        }
+      ]
+    }
+  ],
+  "start": {
+    "program": [
+      "Play Wild Horse Rescue.exe",
+      "Play Wild Horse Rescue",
+      "Wild Horse Rescue.app"
+    ],
+    "args": [
+      "--recomplauncher-play"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "Play Wild Horse Rescue.exe",
+      "Play Wild Horse Rescue",
+      "Wild Horse Rescue.app"
+    ],
+    "args": [
+      "--recomplauncher-prepare",
+      "--disc=game:{input:game}"
+    ],
+    "label": "Build the recomp from your game files",
+    "done": [
+      "{data}/work/built-with.txt",
+      "{data}/launcher-disc.txt"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/wildhorserescue.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "in": "main",
+      "defaults": {
+        "display/fullscreen": "off"
+      },
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "display/fullscreen": "off"
+          }
+        },
+        {
+          "label": "Fullscreen",
+          "set": {
+            "display/fullscreen": "on"
+          }
+        }
+      ]
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "in": "main",
+      "slider": {
+        "key": "sound/volume",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    }
+  ],
+  "saves": [
+    "{data}/partition1"
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{data}"
+      }
+    ]
+  }
+}

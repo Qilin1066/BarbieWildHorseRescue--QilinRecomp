@@ -41,6 +41,7 @@
 #include "fsr3/fsr3_fg.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
+#include "build_line.hpp"
 #include "file_store.hpp"
 #include "path.hpp"
 #include "spirv.hpp"
@@ -85,9 +86,49 @@ namespace {
 // How long an acquire waits for a window image before the frame goes unshown.
 constexpr uint64_t kAcquireWaitNs = 250'000'000;
 
+// A VkResult by its name (a log read in a bug report said only "-4"),
+// with what the player can do about the common failures (as Simpsons Road Rage).
+std::string vk_result_text(VkResult r) {
+    const char* name = nullptr;
+    const char* hint = nullptr;
+    switch (r) {
+        case VK_ERROR_OUT_OF_HOST_MEMORY: name = "VK_ERROR_OUT_OF_HOST_MEMORY"; hint = "the computer ran out of memory: close other programs"; break;
+        case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+            name = "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+            hint = "the graphics card ran out of memory: lower the render resolution in the settings menu";
+            break;
+        case VK_ERROR_INITIALIZATION_FAILED: name = "VK_ERROR_INITIALIZATION_FAILED"; hint = "update the graphics driver"; break;
+        case VK_ERROR_DEVICE_LOST:
+            name = "VK_ERROR_DEVICE_LOST";
+            hint = "the graphics driver stopped or reset the GPU: update the driver; if it keeps happening, report it with this log";
+            break;
+        case VK_ERROR_MEMORY_MAP_FAILED: name = "VK_ERROR_MEMORY_MAP_FAILED"; break;
+        case VK_ERROR_LAYER_NOT_PRESENT: name = "VK_ERROR_LAYER_NOT_PRESENT"; break;
+        case VK_ERROR_EXTENSION_NOT_PRESENT: name = "VK_ERROR_EXTENSION_NOT_PRESENT"; hint = "update the graphics driver"; break;
+        case VK_ERROR_FEATURE_NOT_PRESENT: name = "VK_ERROR_FEATURE_NOT_PRESENT"; hint = "update the graphics driver"; break;
+        case VK_ERROR_INCOMPATIBLE_DRIVER:
+            name = "VK_ERROR_INCOMPATIBLE_DRIVER";
+            hint = "the graphics driver has no Vulkan 1.3: update it (on macOS, MoltenVK)";
+            break;
+        case VK_ERROR_TOO_MANY_OBJECTS: name = "VK_ERROR_TOO_MANY_OBJECTS"; break;
+        case VK_ERROR_FORMAT_NOT_SUPPORTED: name = "VK_ERROR_FORMAT_NOT_SUPPORTED"; break;
+        case VK_ERROR_FRAGMENTED_POOL: name = "VK_ERROR_FRAGMENTED_POOL"; break;
+        case VK_ERROR_OUT_OF_POOL_MEMORY: name = "VK_ERROR_OUT_OF_POOL_MEMORY"; break;
+        case VK_ERROR_SURFACE_LOST_KHR: name = "VK_ERROR_SURFACE_LOST_KHR"; break;
+        case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: name = "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR"; break;
+        case VK_ERROR_OUT_OF_DATE_KHR: name = "VK_ERROR_OUT_OF_DATE_KHR"; break;
+        case VK_ERROR_UNKNOWN: name = "VK_ERROR_UNKNOWN"; break;
+        default: break;
+    }
+    std::string text = name ? std::string(name) + " (" + std::to_string(int(r)) + ")" : "VkResult " + std::to_string(int(r));
+    if (hint) text += std::string("; ") + hint;
+    return text;
+}
+
 [[noreturn]] void fatal(const char* what, VkResult r) {
     std::fflush(stdout);
-    std::fprintf(stderr, "qilin: Vulkan: %s failed (VkResult %d)\n", what, int(r));
+    qilin::say_build_line(stderr);
+    std::fprintf(stderr, "qilin: Vulkan: %s failed: %s\n", what, vk_result_text(r).c_str());
     std::fflush(stderr);
     // At once, without exit's destructors: they wait on the render thread
     // and the GPU, which after a lost device never answer (the window hung).
@@ -224,8 +265,13 @@ public:
         out.queue_family = queue_family_;
         out.queue = queue_;
         out.format = uint32_t(swap_format_);
-        out.images = uint32_t(swap_images_.size());
-        out.min_images = std::max<uint32_t>(2, out.images - 1);
+        // The overlay's buffers are a ring of `images`, rewritten (or grown,
+        // the old ones destroyed) as each comes round again: as many as the
+        // submissions that can be in flight and one more, or a menu drawn
+        // with a short swapchain (vsync off, the GPU behind) rewrote buffers
+        // the GPU was still reading (a garbled menu, or a fault).
+        out.images = std::max<uint32_t>(uint32_t(swap_images_.size()), slot_count_ + 1);
+        out.min_images = std::max<uint32_t>(2, uint32_t(swap_images_.size()) - 1);
         return true;
     }
     void set_overlay(std::function<void(void*)> draw) override { overlay_ = std::move(draw); }
@@ -236,13 +282,22 @@ public:
     Image read_back_buffer() override { return read(color_[back_]); }
     Image read_shown(uint32_t width, uint32_t height) override;
     Image read_presented(uint32_t width, uint32_t height) override;
-    Image read_frame_buffer(uint32_t index) override { return read(color_.at(index)); }
-    void write_frame_buffer(uint32_t index, const Image& image) override { write(color_.at(index), image); }
-    void write_frame_buffer_rect(uint32_t index, uint32_t x, uint32_t y, const Image& image) override {
-        write(color_.at(index), image, x, y);
+    Image read_frame_buffer(uint32_t index) override {
+        return index < color_.size() ? read(color_[index]) : Image{};
     }
-    Image read_render_target(uint32_t id) override { return read(render_targets_.at(id)); }
-    void write_render_target(uint32_t id, const Image& image) override { write(render_targets_.at(id), image); }
+    void write_frame_buffer(uint32_t index, const Image& image) override {
+        if (index < color_.size()) write(color_[index], image);
+    }
+    void write_frame_buffer_rect(uint32_t index, uint32_t x, uint32_t y, const Image& image) override {
+        if (index < color_.size()) write(color_[index], image, x, y);
+    }
+    Image read_render_target(uint32_t id) override {
+        const auto it = render_targets_.find(id);
+        return it != render_targets_.end() ? read(it->second) : Image{};
+    }
+    void write_render_target(uint32_t id, const Image& image) override {
+        if (const auto it = render_targets_.find(id); it != render_targets_.end()) write(it->second, image);
+    }
     void show_front() override {
         end_pass(EndWhy::Show);
         show(color_[front_]);
@@ -419,6 +474,11 @@ private:
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swap_format_ = VK_FORMAT_UNDEFINED;
     VkExtent2D swap_extent_{};
+    // The window's size the swapchain was made for: what a new size is told
+    // by. Where the swapchain sizes the window (Wayland) the images' own
+    // (swap_extent_) can differ from it for good, clamped to the device's
+    // largest, and compared with that the swapchain was made again every frame.
+    VkExtent2D swap_requested_{};
     std::vector<VkImage> swap_images_;
     std::vector<VkImageView> swap_views_;  // when the window's images can be drawn into (present_pass_)
     bool present_pass_ = false;
@@ -456,9 +516,12 @@ private:
     bool takes_blocks_ = false;  // BC1-3 textures sampled as they are
 public:
     bool takes_blocks() const override { return takes_blocks_; }
+    uint32_t max_texture_size_ = 4096;
+    uint32_t max_texture_size() const override { return max_texture_size_; }
     bool wide_lines() const override { return wide_lines_; }
     bool wide_lines_ = false;
     float line_width_max_ = 1;
+    float lod_bias_max_ = 2;  // the device's maxSamplerLodBias (Vulkan promises at least 2)
     bool update_texture(uint32_t id, const TextureData& t) override;
 private:
     uint32_t unsaved_pipelines_ = 0;
@@ -831,7 +894,7 @@ private:
     uint32_t texture_pool_left_ = 0, texture_pool_sets_ = 0, texture_set_cap_ = 0;
     VkImageView blank_view_ = VK_NULL_HANDLE;
     VkDescriptorSet texture_set(const DescriptorKey& key);
-    void forget_texture_sets();  // those holding a view in dead_textures_
+    void forget_texture_sets();  // those holding a view in dead_textures_ or dead_targets_
     void release_texture_sets();  // the whole map
     // The last texture set's key, a quick look before the map.
     DescriptorKey last_key_{};
@@ -999,7 +1062,7 @@ bool VulkanRenderer::create_instance(std::string* error) {
     info.enabledExtensionCount = uint32_t(extensions.size());
     info.ppEnabledExtensionNames = extensions.data();
     if (const VkResult r = vkCreateInstance(&info, nullptr, &instance_); r != VK_SUCCESS) {
-        *error = "can't create a Vulkan instance (VkResult " + std::to_string(int(r)) + ")";
+        *error = "can't create a Vulkan instance: " + vk_result_text(r);
         return false;
     }
     volkLoadInstance(instance_);
@@ -1033,16 +1096,31 @@ bool VulkanRenderer::pick_device(std::string* error) {
         return false;
     }
     std::string rejected;
+    // Every device by its index (what --gpu takes), its kind and Vulkan
+    // version, and why it can't be used: said once on stderr, so a log
+    // shows what there was to choose from.
+    std::string listing;
+    bool old_driver = false;
+    uint32_t chosen = 0;
     int best_score = -1;
     for (uint32_t i = 0; i < devices.size(); ++i) {
-        if (config_.gpu >= 0 && uint32_t(config_.gpu) != i) continue;
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(devices[i], &props);
+        const char* kind = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? "discrete"
+                           : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? "integrated"
+                           : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? "virtual"
+                           : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU            ? "software"
+                                                                                        : "other";
+        listing += (listing.empty() ? "" : "; ") + std::to_string(i) + " " + props.deviceName + " (" + kind + ", Vulkan " +
+                   std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." + std::to_string(VK_API_VERSION_MINOR(props.apiVersion)) +
+                   "." + std::to_string(VK_API_VERSION_PATCH(props.apiVersion)) + ")";
+        if (config_.gpu >= 0 && uint32_t(config_.gpu) != i) continue;
         std::string why;
         uint32_t family = UINT32_MAX;
         if (props.apiVersion < VK_API_VERSION_1_3) {
             why = "its driver has Vulkan " + std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." +
                   std::to_string(VK_API_VERSION_MINOR(props.apiVersion)) + ", not 1.3";
+            old_driver = true;
         } else {
             VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
             VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -1076,6 +1154,7 @@ bool VulkanRenderer::pick_device(std::string* error) {
         }
         if (!why.empty()) {
             rejected += std::string(rejected.empty() ? "" : "; ") + props.deviceName + ": " + why;
+            listing += " can't be used: " + why;
             continue;
         }
         int score = 1;
@@ -1084,6 +1163,7 @@ bool VulkanRenderer::pick_device(std::string* error) {
         else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) score = 2;
         if (score > best_score) {
             best_score = score;
+            chosen = i;
             gpu_ = devices[i];
             queue_family_ = family;
             device_name_ = props.deviceName;
@@ -1091,10 +1171,15 @@ bool VulkanRenderer::pick_device(std::string* error) {
     }
     if (gpu_ == VK_NULL_HANDLE) {
         *error = config_.gpu >= 0 && uint32_t(config_.gpu) >= devices.size()
-                     ? "there is no Vulkan device number " + std::to_string(config_.gpu)
-                     : "no graphics device can run the renderer (" + rejected + ")";
+                     ? "there is no Vulkan device number " + std::to_string(config_.gpu) + " (there are: " + listing + ")"
+                     : "no graphics device can run the renderer (" + rejected + ")" +
+                           (old_driver ? ": update the graphics driver to one with Vulkan 1.3" : "");
         return false;
     }
+    static std::atomic<bool> listed{false};
+    if (!listed.exchange(true))
+        std::fprintf(stderr, "qilin: Vulkan devices: %s; drawing with %u%s\n", listing.c_str(), chosen,
+                     devices.size() > 1 && config_.gpu < 0 ? " (--gpu N picks another)" : "");
     vkGetPhysicalDeviceMemoryProperties(gpu_, &memory_);
     uint32_t e = 0;
     vkEnumerateDeviceExtensionProperties(gpu_, nullptr, &e, nullptr);
@@ -1152,6 +1237,8 @@ void VulkanRenderer::create_device() {
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(gpu_, &props);
         line_width_max_ = wide_lines_ ? props.limits.lineWidthRange[1] : 1.0f;
+        lod_bias_max_ = props.limits.maxSamplerLodBias;
+        max_texture_size_ = std::max<uint32_t>(4096, props.limits.maxImageDimension2D);
     }
     // BC1-3 sampled with filtering, where the device has them; QILIN_NO_BC=1 decodes them on the CPU instead.
     if (have.textureCompressionBC && !(std::getenv("QILIN_NO_BC") && *std::getenv("QILIN_NO_BC") == '1')) {
@@ -1708,7 +1795,8 @@ bool VulkanRenderer::write_pipeline_cache() {
     size_t size = 0;
     if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || !size) return false;
     std::vector<char> data(size);
-    if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data()) != VK_SUCCESS) return false;
+    const VkResult result = vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data());
+    if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || size == 0 || size > data.size()) return false;
     const std::filesystem::path to = qilin::native_path(config_.pipeline_cache);
     std::error_code ec;
     std::filesystem::create_directories(to.parent_path(), ec);
@@ -1806,7 +1894,7 @@ void VulkanRenderer::recreate_surface() {
     swap_images_.clear();
     if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = VK_NULL_HANDLE;
-    swap_extent_ = {};
+    swap_extent_ = swap_requested_ = {};
     vkDestroySurfaceKHR(instance_, surface_, nullptr);
     std::string error;
     surface_ = VkSurfaceKHR(config_.surface.create(instance_, &error));
@@ -1838,7 +1926,7 @@ bool VulkanRenderer::acquire_early() {
     if (!surface_ || !swapchain_ || swap_stale_ || surface_lost_ || early_index_ >= 0) return false;
     uint32_t w = 0, h = 0;
     if (config_.surface.size) config_.surface.size(&w, &h);
-    if (w != swap_extent_.width || h != swap_extent_.height) return false;  // the next present makes the swapchain again
+    if (w != swap_requested_.width || h != swap_requested_.height) return false;  // the next present makes the swapchain again
     uint32_t index = 0;
     const VkSemaphore sem = take_acquire_semaphore();
     const VkResult got = vkAcquireNextImageKHR(device_, swapchain_, kAcquireWaitNs, sem, VK_NULL_HANDLE, &index);
@@ -1898,7 +1986,8 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
         check(asked, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     }
     VkExtent2D extent = caps.currentExtent;
-    if (extent.width == UINT32_MAX) {  // the window takes its size from the swapchain (Wayland)
+    const bool sized_by_swapchain = extent.width == UINT32_MAX;
+    if (sized_by_swapchain) {  // the window takes its size from the swapchain (Wayland)
         extent.width = std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width);
         extent.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
@@ -1989,6 +2078,11 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
     if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = made;
     swap_extent_ = extent;
+    // Where the swapchain sets the window's size, a size clamped to the
+    // device's limits stays clamped: the window's own size is what tells a
+    // change. Elsewhere the surface's extent follows the window (one that
+    // still lags behind a resize is made again at the next frame).
+    swap_requested_ = sized_by_swapchain ? VkExtent2D{width, height} : extent;
     swap_stale_ = false;
 
     vkGetSwapchainImagesKHR(device_, swapchain_, &n, nullptr);
@@ -2045,8 +2139,8 @@ void VulkanRenderer::show(Target& frame) {
     uint32_t w = 0, h = 0;
     if (config_.surface.size) config_.surface.size(&w, &h);
     if (w == 0 || h == 0) return submit();  // minimised: nothing to show
-    if (w != swap_extent_.width || h != swap_extent_.height) suboptimal_remakes_ = 0;  // a new size: a new count
-    if (!swapchain_ || swap_stale_ || surface_lost_ || (w != swap_extent_.width || h != swap_extent_.height))
+    if (w != swap_requested_.width || h != swap_requested_.height) suboptimal_remakes_ = 0;  // a new size: a new count
+    if (!swapchain_ || swap_stale_ || surface_lost_ || (w != swap_requested_.width || h != swap_requested_.height))
         if (!make_swapchain(w, h)) return submit();
     uint32_t index = 0;
     if (early_index_ >= 0) {  // taken already (acquire_early)
@@ -2417,12 +2511,13 @@ void VulkanRenderer::record_present(Target& frame, VkImage image, VkImageView vi
     ai.pSetLayouts = &present_set_layout_;
     VkDescriptorSet set = VK_NULL_HANDLE;
     check(vkAllocateDescriptorSets(device_, &ai, &set), "vkAllocateDescriptorSets");
-    SamplerDesc linear, nearest;
-    linear.u = linear.v = nearest.u = nearest.v = Address::Clamp;
-    linear.anisotropy = nearest.anisotropy = 0;  // the present pass's own: never anisotropic
-    nearest.mag = nearest.min = Filter::Nearest;
-    const VkDescriptorImageInfo images[2] = {{sampler(linear), source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                             {sampler(nearest), textures_.at(gamma_texture_).view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    SamplerDesc linear;
+    linear.u = linear.v = Address::Clamp;
+    linear.anisotropy = 0;
+    const VkSampler present_sampler = sampler(linear);
+    // Interpolate gamma for colours between the ramp entries after scaling or CRT shading.
+    const VkDescriptorImageInfo images[2] = {{present_sampler, source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                             {present_sampler, textures_.at(gamma_texture_).view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet writes[2]{};
     for (uint32_t i = 0; i < 2; ++i) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -2473,8 +2568,8 @@ void VulkanRenderer::record_present(Target& frame, VkImage image, VkImageView vi
 // height, without one: an image of the window's format (B8G8R8A8 with no
 // window yet) drawn as present_through_pass draws, read back.
 Image VulkanRenderer::read_presented(uint32_t width, uint32_t height) {
-    end_pass(EndWhy::Read);
     if (width == 0 || height == 0 || width > 16384 || height > 16384) return {};
+    end_pass(EndWhy::Read);
     const VkFormat format = swap_format_ != VK_FORMAT_UNDEFINED ? swap_format_ : VK_FORMAT_B8G8R8A8_UNORM;
     Target t = create_image(format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, width, height);
     int32_t dx = 0, dy = 0;
@@ -3186,7 +3281,7 @@ VkBuffer VulkanRenderer::staging_buffer(VkDeviceSize bytes, const std::function<
 // The CPU's pixels into a frame buffer (RGBA in, the image's BGRA out).
 void VulkanRenderer::write(Target& t, const Image& im) {
     // At the game's size: each pixel becomes sx × sy of the image's.
-    if (im.width * t.sx != t.width || im.height * t.sy != t.height) return;
+    if (im.width != t.width / t.sx || im.height != t.height / t.sy) return;
     write(t, im, 0, 0);
 }
 
@@ -3200,9 +3295,11 @@ bool VulkanRenderer::can_blit(VkFormat format) {
 
 // The same into the rectangle at x, y of the game's pixels, leaving the rest.
 void VulkanRenderer::write(Target& t, const Image& im, uint32_t x0, uint32_t y0) {
-    const uint64_t right = (uint64_t(x0) + im.width) * t.sx, bottom = (uint64_t(y0) + im.height) * t.sy;
-    if (!im.width || !im.height || right > t.width || bottom > t.height ||
-        uint64_t(im.width) * im.height * 4 > im.rgba.size()) return;  // (the pixels' own bounds: The Simpsons: Road Rage's check)
+    if (!im.width || !im.height ||
+        uint64_t{x0} + im.width > t.width / t.sx ||
+        uint64_t{y0} + im.height > t.height / t.sy ||
+        uint64_t{im.width} * im.height > im.rgba.size() / 4) return;
+    const uint32_t right = (x0 + im.width) * t.sx, bottom = (y0 + im.height) * t.sy;
     // Enlarged: the game's pixels go up at its size (a sixteenth of the
     // bytes at 4x) and the GPU repeats each sx × sy times, a nearest blit
     // by a whole number being exact. Building and writing the enlarged
@@ -3286,6 +3383,7 @@ void VulkanRenderer::write(Target& t, const Image& im, uint32_t x0, uint32_t y0)
 // the picture's settings say (the CRT look, the scaling and the gamma ramp
 // left out). At the frame's own size with neither.
 Image VulkanRenderer::read_shown(uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0 || width > 16384 || height > 16384) return {};
     end_pass(EndWhy::Read);
     Target& frame = color_[front_];
     const bool fsr = picture_.fsr && (width > frame.width || height > frame.height);
@@ -3692,10 +3790,17 @@ VkDescriptorSet VulkanRenderer::texture_set(const DescriptorKey& key) {
 // The texture sets holding a view that is going, out of the map, once the
 // draws that used them are recorded (from submit).
 void VulkanRenderer::forget_texture_sets() {
-    if (dead_textures_.empty() || texture_sets_.empty()) return;
+    if ((dead_textures_.empty() && dead_targets_.empty()) || texture_sets_.empty()) return;
     std::vector<VkImageView> dead;
     for (const Texture& t : dead_textures_)
         if (t.view) dead.push_back(t.view);
+    // Render and depth targets given back too (draw() samples them through
+    // their views): once a spare is dropped its view is destroyed, and a new
+    // view can come back with the same handle, so a set kept for the old one
+    // was found for the new and drew from the freed image.
+    for (const Target& t : dead_targets_)
+        for (VkImageView v : {t.view, t.depth_view, t.stencil_view})
+            if (v) dead.push_back(v);
     std::ranges::sort(dead);
     for (auto it = texture_sets_.begin(); it != texture_sets_.end();) {
         bool going = false;
@@ -4306,6 +4411,9 @@ VkSampler VulkanRenderer::sampler(const SamplerDesc& wanted) {
     SamplerDesc d = wanted;
     if (d.anisotropy == 0) d.anisotropy = 1;  // (the present pass's: never)
     else d.anisotropy = d.min == Filter::Linear ? anisotropy_ : 1;
+    // The game's LOD bias is any float it wrote (D3DTSS_MIPMAPLODBIAS);
+    // Vulkan takes only what the device allows: beyond it is undefined.
+    d.lod_bias = std::isfinite(d.lod_bias) ? std::clamp(d.lod_bias, -lod_bias_max_, lod_bias_max_) : 0.0f;
     for (auto& [desc, s] : samplers_)
         if (desc == d) return s;
     static constexpr VkSamplerAddressMode kAddress[] = {VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
@@ -4452,6 +4560,7 @@ VkComponentMapping packing_swizzle(Packing p) {
 }
 
 uint32_t VulkanRenderer::create_texture(const TextureData& t) {
+    if (!t.has_complete_data() || (t.blocks != Blocks::None && (!takes_blocks_ || t.depth > 1))) return 0;
     struct Timed {  // into costs_
         Costs& c;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -4539,6 +4648,7 @@ VkImageView VulkanRenderer::unpacked_view(uint32_t id) {
 }
 
 bool VulkanRenderer::update_texture(uint32_t id, const TextureData& t) {
+    if (!t.has_complete_data()) return false;
     struct Timed {  // into costs_
         Costs& c;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -4673,19 +4783,29 @@ void VulkanRenderer::copy_frame_to_target(uint32_t frame_index, uint32_t target_
     if (frame_index >= color_.size() || it == render_targets_.end() || regions.empty()) return;
     Target& from = color_[frame_index];
     Target& to = it->second;
-    if (target_id == current_rt_) end_pass(EndWhy::Copy), current_rt_ = 0, rt_depth_ = Renderer::kDeviceDepth;  // not drawn into while it's copied into
-    end_pass(EndWhy::Copy);
-    record();
-    transition(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    // FSR 3's scene drawn smaller in the back buffer: the rectangles from
-    // where it is, scaled to their size.
+    if (to.sx != from.sx || to.sy != from.sy) return;
+    // FSR 3 can draw the source scene into a smaller part of the back buffer.
     const bool smaller = frame_index == back_ && in_scene() && (scene_.scale_x != 1 || scene_.scale_y != 1);
-    for (CopyRegion r : regions) {  // the game's pixels; both images are at the render resolution
-        r.sx *= from.sx, r.dx *= from.sx, r.width *= from.sx;
-        r.sy *= from.sy, r.dy *= from.sy, r.height *= from.sy;
-        if (!r.width || !r.height || r.sx + r.width > from.width || r.sy + r.height > from.height || r.dx + r.width > to.width ||
-            r.dy + r.height > to.height || to.sx != from.sx || to.sy != from.sy)
-            continue;
+    bool copying = false;
+    for (CopyRegion r : regions) {
+        // Validate in game pixels before scaling. The sums also must not wrap.
+        if (!r.width || !r.height ||
+            uint64_t{r.sx} + r.width > from.width / from.sx ||
+            uint64_t{r.sy} + r.height > from.height / from.sy ||
+            uint64_t{r.dx} + r.width > to.width / to.sx ||
+            uint64_t{r.dy} + r.height > to.height / to.sy) continue;
+        if (!copying) {
+            end_pass(EndWhy::Copy);
+            if (target_id == current_rt_) {
+                current_rt_ = 0;
+                rt_depth_ = Renderer::kDeviceDepth;
+            }
+            record();
+            transition(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            copying = true;
+        }
+        r.sx *= from.sx, r.dx *= to.sx, r.width *= from.sx;
+        r.sy *= from.sy, r.dy *= to.sy, r.height *= from.sy;
         VkImageCopy c{};
         c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         c.srcOffset = {int32_t(r.sx), int32_t(r.sy), 0};
@@ -4705,7 +4825,7 @@ void VulkanRenderer::copy_frame_to_target(uint32_t frame_index, uint32_t target_
         }
         vkCmdCopyImage(cmd_, from.image, from.layout, to.image, to.layout, 1, &c);
     }
-    transition(to, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (copying) transition(to, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 void VulkanRenderer::set_resolution_scale(uint32_t x, uint32_t y) {
@@ -5109,11 +5229,15 @@ void VulkanRenderer::draw(const DrawCmd& c) {
     // change per pixel, which at a render resolution s times the game's is
     // 1/s of the console's: the factor times s keeps the offset the
     // console's (or, with s across and down differing, no less), else a
-    // floor's projected shadows sink into the floor in patches.
-    r.slope = c.depth_slope * float(std::max(ssx, ssy));
+    // floor's projected shadows sink into the floor in patches. FSR 3's
+    // scene is drawn smaller again (scene_.scale_x, _y): its pixels are the
+    // ones that count, or the offset grows by as much (twice the console's
+    // in Performance mode) and decals stand off what they lie on.
+    const float kx = in_scene() ? scene_.scale_x : 1.0f, ky = in_scene() ? scene_.scale_y : 1.0f;
+    r.slope = c.depth_slope * std::max(float(ssx) * kx, float(ssy) * ky);
     r.bias = c.depth_bias;
     r.bias_on = c.depth_bias != 0 || r.slope != 0;
-    r.line = wide_lines_ ? std::clamp(c.line_width * float(ssy), 1.0f, line_width_max_) : 1.0f;
+    r.line = wide_lines_ ? std::clamp(c.line_width * float(ssy) * ky, 1.0f, line_width_max_) : 1.0f;
     r.topology = kTopology[uint8_t(c.primitive)];
     r.indexed = indexed, r.index_u16 = !c.indices && c.indices_u16;
     r.first_vertex = int32_t(lowest) + (r.index_u16 ? c.base_vertex : 0);

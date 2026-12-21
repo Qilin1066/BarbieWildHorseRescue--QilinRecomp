@@ -138,6 +138,7 @@ public:
         buffers_ = r_->config().back_buffers + 1;
         device_name_ = r_->device_name();
         takes_blocks_ = r_->takes_blocks(), wide_lines_ = r_->wide_lines(), packs_depth_ = r_->packs_depth();
+        max_texture_size_ = r_->max_texture_size();
         max_anisotropy_ = r_->max_anisotropy();
         resync();
         stats_ = std::getenv("QILIN_DRAW_STATS") != nullptr;
@@ -249,24 +250,29 @@ public:
     }
 
     uint32_t create_texture(const TextureData& data) override {
+        if (!data.has_complete_data() || (data.blocks != Blocks::None && (!takes_blocks_ || data.depth > 1))) return 0;
         const uint32_t id = next_id_++;
+        made_[id] = {Kind::Texture, data.width, data.height};
         cur_->cmds.push_back({Op::CreateTexture, id, 0, 0, 0, cur_->textures.size()});
         cur_->textures.push_back(data);
         return id;
     }
     bool takes_blocks() const override { return takes_blocks_; }
+    uint32_t max_texture_size() const override { return max_texture_size_; }
     bool wide_lines() const override { return wide_lines_; }
-    // Always true here: one of another shape is made again under the same
-    // id on the render thread, as the caller would have done with a new one.
+    // Another valid shape is made again under the same id on the render
+    // thread, as the caller would have done with a new one.
     bool update_texture(uint32_t id, const TextureData& data) override {
+        const auto found = made_.find(id);
+        if (found == made_.end() || found->second.kind != Kind::Texture || !data.has_complete_data() ||
+            (data.blocks != Blocks::None && (!takes_blocks_ || data.depth > 1)))
+            return false;
         cur_->cmds.push_back({Op::UpdateTexture, id, 0, 0, 0, cur_->textures.size()});
         cur_->textures.push_back(data);
         return true;
     }
     void destroy_texture(uint32_t id) override {
-        if (!id) return;
-        made_.erase(id);
-        cur_->cmds.push_back({Op::DestroyTexture, id});
+        if (made_.erase(id)) cur_->cmds.push_back({Op::DestroyTexture, id});
     }
 
     // The arena's allocations are the renderer's own, under its lock
@@ -379,7 +385,7 @@ public:
     uint32_t resolution_scale_y() const override { return scale_y_; }
 
 private:
-    enum class Kind : uint8_t { RenderTarget, DepthTarget };
+    enum class Kind : uint8_t { Texture, RenderTarget, DepthTarget };
     struct Made {
         Kind kind;
         uint32_t width, height;
@@ -582,11 +588,12 @@ private:
     // The game's thread's: what it mirrors, and its batch.
     std::string device_name_;
     bool takes_blocks_ = false, wide_lines_ = false, packs_depth_ = false, stats_ = false;
+    uint32_t max_texture_size_ = 4096;
     uint32_t max_anisotropy_ = 1, buffers_ = 2, back_ = 0, front_ = 0, scale_x_ = 1, scale_y_ = 1;
     uint64_t frames_ = 0, presents_queued_ = 0;
     Picture picture_;
     uint32_t next_id_ = 1;
-    std::unordered_map<uint32_t, Made> made_;  // targets by this side's id (pack_depth)
+    std::unordered_map<uint32_t, Made> made_;  // live textures and targets by producer-side id
     Kept<std::vector<uint32_t>> codes_[2];  // vertex, fragment: by key
     Kept<vsh::Program> programs_;
     Kept<nv2a::CombinerSetup> setups_;
@@ -612,10 +619,14 @@ std::array<uint64_t, 4> vs_uniforms_read(const vsh::Program* program) {
     bool all = !program;
     if (program)
         for (const vsh::Instruction& in : program->code) {
-            const bool reads = in.a.kind == vsh::Src::Const || in.b.kind == vsh::Src::Const || in.c.kind == vsh::Src::Const;
-            if (!reads) continue;
-            if (in.relative || in.constant >= nv2a::kVsConstants) all = true;
-            else read[in.constant / 64] |= uint64_t(1) << (in.constant % 64);
+            const bool reads = (in.uses_a() && in.a.kind == vsh::Src::Const) ||
+                               (in.uses_b() && in.b.kind == vsh::Src::Const) ||
+                               (in.uses_c() && in.c.kind == vsh::Src::Const);
+            if (reads) {
+                if (in.relative || in.constant >= nv2a::kVsConstants) all = true;
+                else read[in.constant / 64] |= uint64_t(1) << (in.constant % 64);
+            }
+            if (in.final || all) break;
         }
     if (all) read = {~0ull, ~0ull, ~0ull, ~0ull};
     for (const uint32_t own : {nv2a::kVsScreen, nv2a::kVsPixels}) read[own / 64] |= uint64_t(1) << (own % 64);

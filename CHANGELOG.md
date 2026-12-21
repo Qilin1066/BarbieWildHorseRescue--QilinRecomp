@@ -4,6 +4,164 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-18
+
+- Sound: after the program stands still (a sleep, a debugger, a long hitch) the mixer takes up where it was, with at most a second caught up, instead of mixing the whole time away in one burst and pushing the game's sound clock ahead; the APU's sample counter is read under the mixer's lock
+- Sound: Play with DSBPLAY_FROMSTART goes back to the start of the buffer's play region, not its first byte; SetMixBinVolumes on a buffer on the default speakers (front left and right) changes their volumes (they were dropped and the sound played on at full level), and GetVoiceProperties reports an explicitly empty mix bin list as empty
+- Sound: play-cursor notifications fire only at positions the cursor went over: not those past a play region's end when the voice stops there, nor those outside a loop region at every loop
+- Sound: SetBufferData pointing inside a buffer's own memory (a Lock pointer) keeps that memory, which was handed to the next buffer created and zeroed under the first one's sound
+- Sound: with no sound device the log says "no sound device (muted)", not 5.1 or stereo; a WAV capture says it is stereo
+- Kernel: MoveFile (FileRenameInformation) renames and replaces files on the hard disk, as the game's file cache does when it moves `tempcopy.___` into place (it stopped the game); renames to another drive, into the same folder's child, over an open file or without DELETE access get NT's statuses
+- Kernel: the time zone is the computer's (the Xbox's settings' bias, so save times show in local time; UTC in virtual time)
+- Kernel: a thread preempted by a higher-priority one goes back to the front of its queue with the rest of its quantum, as NT does (it went to the back with a fresh one)
+- Kernel: NtFreeVirtualMemory away from an allocation's base gives STATUS_FREE_VM_NOT_AT_BASE, and releases a region given the size first asked for (rounded to pages); NtQueryVirtualMemory reports the page at 0 as free, not part of the game's image; MmCreateKernelStack's top is page-aligned for a size that isn't whole pages
+- Kernel: user-mode alertable waits pushed with other bytes above the processor mode stay alertable (their APCs were held to the wait's end); NtQuerySymbolicLinkObject gives STATUS_BUFFER_TOO_SMALL for a short buffer and STATUS_OBJECT_TYPE_MISMATCH for another object's handle; RtlAnsiStringToUnicodeString sets the length needed when the buffer is short
+- Controller: a stick or trigger read as a button lets go a little below where it pressed (no flicker held at the threshold)
+- wildhorserescue.ini: a `[controller]` line swaps buttons as the menu does, so `a = b` alone no longer leaves one button unbound and another pressing two controls; `anisotropy` takes only 1, 2, 4, 8 or 16, as the menu offers
+- `qilin identify` finds the disc's folders beside a file of the same name in another case (Linux and macOS); `qilin anchors` writes a pattern whose address follows every byte with its trailing `|`; a kernel thunk table with no end is refused (tested)
+- Android: "Save troubleshooting log" saves the game's own log (now written to the data folder, with the run before's) as well as the build's; an imported disc is identified from its default.xbe before the whole of it is copied; the processor is told from the installed app's libraries, not the Java runtime's `os.arch`
+- Linux and macOS READMEs name F3 (the frame times)
+- Scripts: `Play Wild Horse Rescue.bat` needs Git only for `-Pull`, finds a Visual Studio with the C++ compiler and uses Visual Studio 2026's generator when that's the one; `Analyse game.bat` starts when its remembered path file is empty and remembers a relative `-Game` as a full path; the packaging no longer ships an empty README when its template is missing; `xdk_ret_bytes.py` reads Windows PowerShell's UTF-16 output and refuses an empty symbol list instead of writing an empty table; `verify_decoder.py` fails on an empty listing; `difftest.py --test` fails when no lifted function matches
+- Tests: the qilin tool's tests check its exit status as well as its output (a command that printed its summary and then failed passed); the PowerShell syntax test runs Windows PowerShell 5.1, as players do, where it's installed
+- CI: the Android emulator action is pinned to a commit; the Linux kit's CMake from PyPI is checked against its wheels' SHA-256s; the macOS and iOS jobs run on the release's runner (macOS 26) on every push, not only for a tag
+- Tests: `qilin_menu_preview`'s ctest run draws and presents in a hidden window (`--hidden`), so running the tests never puts a window on the desktop or takes the focus
+- Scripts: `tools/build-wildhorse.sh` and the packaging and check scripts clear `CDPATH`, so with it set a relative `cd` no longer goes to a folder of that name elsewhere or prints the folder into a path (`$(cd ... && pwd)` held it twice); a new test, `qilin_shell_syntax_test`, parses every shell script with sh and bash (bash alone for bash scripts)
+- Kernel: a thread suspended while waiting takes nothing it waits on (a sync event set meanwhile went to it and was lost to the other waiters); it gets it when resumed
+- Android build: `build-android-apk.sh` takes SDL from a local checkout when CMake was given one (`FETCHCONTENT_SOURCE_DIR_SDL3`), as the licence step already did; `tools/fsr3_sdk.py` downloads DXC again when its extraction was cut short instead of using it broken
+- Kernel: NtYieldExecution (SwitchToThread) gives way to a ready thread of lower priority too, as the console's does: a thread spinning on it for such a thread's work was told "no yield" each time and the work never ran
+- Kernel: an alertable wait on an object that is already signalled returns it, with a queued APC left for the next alertable wait, as NT's waits do (it returned WAIT_IO_COMPLETION)
+- Kernel: NtQueryDirectoryFile refuses a buffer too small for an entry before resetting its event or queuing its APC, and on a short buffer gives the name's length as written; RtlTimeToTimeFields reads a time before 1601 (an unset or damaged FILETIME) as 1601-01-01 instead of stopping the game
+- `Analyse game.bat`: works from a network share; needs Git only for `-Pull`; finds a Visual Studio with the C++ compiler (and says to add it when the one installed has none) and uses Visual Studio 2026's generator when that's the one; cancelling the file picker ends quietly; `-AnyBuild` analyses another release (it stopped at the first step with exit code 4, now said plainly)
+- CI: the Android workflow's token is read-only except in the release job, a release tag must match CMakeLists.txt's version as in the other downloads, and the Gradle cache follows the Gradle version; ctest runs of one named test fail when no test matches; the x87 transcendental check fails on a driver that stops early; verify_decoder.py picks the newest LLVM by number
+- **The launcher no longer rebuilds the game at every start** (Windows and Linux downloads): `game.txt`'s list of old files to tidy away named `work/built-with.txt`, the launcher's own record of the build, so it was deleted before being checked
+- Sound: play-cursor notifications follow Stop, Play and SetCurrentPosition made between mix blocks: a Stop signalled every position past the cursor (not just the stop's), a jump every position between, and the first block after a Play none at all
+- Sound: the 60 ms cushion ahead of the sound device is put back when the game's sound starts and after the settings menu closes, so the first sounds after it don't crackle
+- Sound: SetNotificationPositions on a playing buffer gets the original's DSERR_INVALIDCALL instead of stopping the game; GetVoiceProperties reads a pitch past the mixer's range at its end, not wrapped
+- Two sound devices with the same name (two of the same headset) are listed apart in the settings menu ("Name", "Name (2)") and either can be chosen; only the first could be
+- `qilin_menu_preview --data-dir` takes a folder named outside the Windows code page
+- `qilin_run` refuses options that would be ignored or replaced without a word: `--press ""` (an empty script), an option given twice, two scripts for one controller port, `--frames 0` and `--dump-every` without `--dump-frames`
+- `aspect` in wildhorserescue.ini outside 4:3 to 4:1 is named in the log and left at its default, as the file's comment says (1:1 was read, shown in the menu and drawn at 4:3)
+- A texture pack picture larger than the graphics card makes (over 4096 pixels on a Raspberry Pi 4) is said in the log once and the game's own texture drawn, instead of the game stopping with a Vulkan error
+- Wayland: a window larger than the graphics card's largest picture no longer makes the swapchain again every frame (a stutter at such sizes)
+- F11 and Alt+Enter switch full screen with the settings menu open, as its Full screen entry says (the menu took the keys and nothing happened)
+- The menu's Full screen box saves full screen only when the switch worked; a refused switch is said in the log instead of being kept for the next start
+- Rumble comes back after the game's window is in front again, after the settings menu closes and after it's turned on again in the menu, as the game left it (the motors stayed off until the game happened to change them)
+- Temporary files left in the data folder by a crash or a power cut in the middle of writing the settings or the pipeline cache are removed at the next start
+- The Controls page shows keys as the keyboard's layout names them (on an AZERTY keyboard the key labelled Z shows as Z, not W); the settings file keeps the same names as before
+- A shader setup the renderer can't build (combiner output mappings 5 and 7, an alpha test function outside D3D's) stops with a message naming it instead of an unexplained exception
+- FSR 3: a start of its upscaler that failed for lack of memory is taken up again next time without writing through an unmapped buffer (a crash) or leaking a sampler each try
+- LoadVertexShader loads a program at the slot it's given (it took the slot number for a word offset), and a slot near the 32-bit limit can no longer wrap past the bounds check
+- The CPU's copies of the frame buffer check the buffer lies inside the game's memory, as the other surface copies do
+- NtOpenSymbolicLinkObject finds a drive letter named under ObDosDevicesDirectory() ("D:" with its root), as NtOpenFile does
+- A request for 0 bytes of contiguous memory no longer logs an out-of-memory line
+- A settings file that is there but can't be read (another user's, held by another program, a cloud copy not yet downloaded) is no longer replaced with the defaults when the menu closes: the menu says the changes weren't saved, and the file keeps every setting it had
+- A settings file with a line that can't be read (a hand edit such as `vsync = of`) is kept as `wildhorserescue.ini.bak` before the menu writes it again without that line
+- A settings file saved as UTF-16 (Notepad's "Unicode") or with old Mac line ends is read, instead of every line being ignored
+- `qilin identify --allow-disc-image` on a folder holding the right disc image says to choose that image (the Windows launcher takes it), instead of sending the player off to extract it with another tool
+- `qilin identify` and `qilin info --json` always write valid JSON: a name that isn't UTF-8 (a Linux file name in another encoding, a damaged XBE header's) has U+FFFD in its place, so the launcher can read the answer
+- `qilin lift --out` to a place that can't be a folder says so (it said "internal error"), and a generated file or `insns -o` listing cut short by a full disk is an error instead of a later compiler failure
+- `qilin identify` reports the first wrong argument (a mistyped option was reported as the folder after it), and `qilin --help` lists the exit codes
+- "Play Wild Horse Rescue.bat" starts the game when the project's folder has [ or ] in its path (Windows PowerShell took the game's log files and folder for wildcards: the build finished and the game never started)
+- Building from a clone on Windows checks that the chosen folder holds the whole disc (default.xbe, Packages and Video) before the long build, stops if any of the game's functions didn't recompile (as the Linux and macOS script does) instead of building a game that stops when one is reached, and remembers the disc folder as soon as it's chosen, so a failed build doesn't ask for it again
+- tools/build-wildhorse.sh finds default.xbe, Packages and Video whatever their case (an extraction may write DEFAULT.XBE), and when qilin can't read default.xbe it shows why instead of calling it another release
+- The macOS app asks for macOS 14.5 or later, which it needs for Apple's compiler (it opened on 13.3 and failed at the build)
+- macOS, Linux and Android: the game's threads get a 16 MB stack, as on Windows (they had the system's default: 512 KB on macOS, about 1 MB on Android, which the game's deepest calls can outgrow and crash on)
+- Linux and macOS: a crash from a stack overflow is now said in run-errors.log (the crash handler runs on a stack of its own), as on Windows
+- A stop the port reports (a part of the game it doesn't do yet) first finishes writing the files the game wrote and the save history's copies, so a save the game had just begun rewriting isn't lost with its backup
+- A save that can't be written because the disk is full is reported to the game as a full disk, not as "access denied"
+- File reads and writes given a semaphore, mutant or thread handle for their event are refused as the Xbox kernel refuses them (STATUS_OBJECT_TYPE_MISMATCH), instead of resetting and signalling that object as if it were an event
+- XcSHAUpdate and XcHMAC (the game's save signatures) hash the game's memory where it is, and a length past the end of the address space stops with a message naming it instead of an out-of-memory exception
+- Docs: README says the game plays on Android too, counts four test programs (and docs/runtime.md lists `x87`), and gives qilin's exit codes; docs/platforms.md's table of `qilin identify` answers matches the code (the release picked by its SHA-256, a changed `default.xbe`, the European release, an unknown `--build`) and names the runner release tags use
+
+## [0.20.0] - 2026-12-17
+
+- `qilin identify` names the release with `build.hpp`'s `select_build`: the USA build by its `default.xbe`'s SHA-256 (it went by the title ID and timestamp, leaving a changed `default.xbe` to `qilin_run`); a Europe disc as an unchecked release, with its SHA-256, timestamp, title ID and regions, and that it can't be built yet (exit 3); the USA certificate on another SHA-256 as changed or damaged. Its JSON adds `"build"` and `"checked"`. `qilin_run` runs the `default.xbe` the game was lifted from (the lift records its SHA-256 in `gen/build.cpp`, `kBuildSha256`), not only the USA one.
+- Licences: XbSymbolDatabase is compiled into the download's `qilin` now. Its library is MIT, but its signature database files are marked ODbL-1.0, whose text upstream doesn't ship: `third_party/xbsymboldatabase/ODbL-1.0.txt` is added, and every download carries `LICENSES/XbSymbolDatabase` with `LICENSE.txt`, `ODbL-1.0.txt` and a README saying what is included (it said "None of its code is included"). The Windows, Linux and macOS checks and the Android packager look for them.
+- README, "Your disc": the releases (USA supported, Europe unchecked), what identify says about each, what to report, and the shared save folder (same title ID; whether another release takes USA saves depends on its signature key, untested).
+- Groundwork for the European release: `build.hpp` describes each release (the USA build pinned by its SHA-256, Europe unchecked, known by its certificate), picked by hash, then title ID, region and timestamp. `qilin lift` runs XbSymbolDatabase's scan itself (now vendored in `third_party/xbsymboldatabase`) instead of reading the committed `xdk_symbols.inc`, finds every code address `game.hpp` records by its XDK symbol or a byte pattern (`recomp/src/anchors.inc`, made by the new `qilin anchors`), derives `.text`'s regions and the libraries' ranges from them, and writes what it found into `gen/build.cpp`, from which the runtime takes its XDK symbols, D3D's globals (the device pointer, render-state, texture-stage and stream tables) and the addresses it hooks. On the USA build every finding is checked against the recorded value; an unchecked build stops with what wasn't found and what the runtime still knows only by the USA addresses. `qilin xdk-symbols <game>` prints the scan. XGraphics' library range now ends at its section's end (`0x1A4508`, eight bytes of zero fill past `0x1A4500`).
+- The intro no longer logs "frame 1241 took 9229 ms" and "frame 1788 took 3196 ms": those were its two movies, shown through the video overlay without a Swap, counted as one frame each. A movie's pictures are now frames of their own in the long-frame log (over 150 ms) and in `QILIN_PROFILE`.
+- The window opens at three quarters of the screen's usable area each way (it opened at 90%: 2985x1289 on a 3440x1440 screen, nearly all of it).
+- Movies keep their own 4:3 shape on a wide window, with bars at the sides, instead of being stretched across it (the letterboxed intro became about 3.6:1 on a 21:9 screen); the game's own pictures are still widened as before.
+- The Windows download takes the Xbox disc image (.iso or .xiso) as well as the extracted folder: the launcher has the download's `qilin extract` unpack it once, into its data folder (`qilin identify --allow-disc-image`, as The Simpsons: Road Rage's)
+- `qilin identify` names what a wrong choice is: an Xbox disc image is read for its default.xbe (another game or release named, the right one told to be extracted), and another game's message says whether it is an extracted disc or an image, with its version; another release's gives its ID. The README's new "Your disc" section says which disc works, what to choose and what the check says
+- A settings file that can't be written (a full disk, the file held by a sync client or a virus scanner) is said on screen when the menu closes, not only on a console the launcher doesn't show, so the player knows the changes last only until the game closes
+- Settings menu: "Quit the game" asks first ("Keep playing" is focused; Esc or the controller's cancel button keeps playing). It sits beside Close, where a controller press or a slip of the mouse lands, and used to quit at once, losing what the game hadn't saved
+- A texture drawn from a picture the game rendered earlier (a render or depth target) can no longer be drawn from freed GPU memory: the renderer kept its texture bindings for a target after the target was given back and destroyed, and a new one that happened to get the same handle used them (wrong textures, or a crash with VK_ERROR_DEVICE_LOST)
+- The settings menu and the frame-time overlay are no longer rewritten while the GPU still draws them: their buffers were a ring as long as the window's images (two with vsync on), not the three frames the renderer keeps in flight, which with vsync turned off and the GPU behind could garble the menu or crash
+- A Vulkan failure that stops the game names the error (`VK_ERROR_DEVICE_LOST`, `VK_ERROR_OUT_OF_DEVICE_MEMORY`, ...) and says what to try (update the driver, lower the render resolution), not only a bare number such as -4
+- With FSR 3 upscaling (Quality, Balanced, Performance), depth-offset decals such as projected shadows sit on their surfaces as at native resolution: the offset no longer grows by the upscale factor (up to twice in Performance mode)
+- When the game asks for a disc file the game folder lacks, the log now says to extract the whole disc again (every file and folder, not only default.xbe), as the game shows only its disc-error screen
+- RtlCopyString ends the copy with a NUL where the buffer has room, as the Xbox kernel does, so code that reads the copy as a C string no longer runs on into stale bytes
+- run-errors.log no longer fills with disc reads that ran at an ordinary disk's speed: a read is logged as slow only past 3 ms plus its bytes' time at 50 MB/s
+- On widescreen pictures the stable yard's "Talk" prompt stays in the right-hand column with the other prompts, its text inside its box, instead of being pulled towards the middle beside the stamina bar
+- Alt+Enter switches full screen without also pressing Start (Return's default control)
+- Closing the window while the settings menu is open keeps that visit's changes
+- Starting once with --fullscreen no longer makes full screen the saved setting for every later start
+- On widescreen pictures the minigames' menu keeps its buttons inside their frames and the description inside its panel, instead of tearing them apart
+- With no sound device the log says so once instead of every second
+- If the game's window can't be opened (no Vulkan 1.3 driver, a broken display) it says so and stops, instead of running on unseen with no way to close it
+- A disc or data folder given as a relative path (or default.xbe started from its own folder) works: the game's open of the disc's root no longer fails
+- A second copy of the game on the same data folder says the game is already running and stops, instead of the two writing over each other's saves and settings
+- Binding a key on the Controls page takes it off a control it was written on by hand in another case ("space" and "Space")
+- "Back to the defaults" on the Controls page cancels a key or button binding still waiting, instead of the next press landing on top of the defaults
+- Fix "Analyse game.bat" failing, and asking for the game every time, when the project folder or the game's path contains [ or ]
+- The launcher: a build that fails because the drive filled up says so, naming the drive and its free space (it said only "failed (exit code 1)", with "No space left on device" in build.log), and its text wraps only between words (a file type such as `.wbfs` was split as "(." and "wbfs").
+- Windows: the data folder's `.lock` file is no longer left behind after the game closes. It is deleted when it is let go, by the game or by Windows however the game ends, as in Billy Hatcher; a player took the one left there for a sign the game hadn't closed properly.
+- Android: every release now has an APK (`-android.apk`) that builds the game on the phone from your own disc, with no PC needed. It's signed with the same key every release, so updates install over it; the earlier preview APK must be uninstalled first. The game is now linked without OpenGL ES (it draws with Vulkan), which the phone's build was missing and couldn't finish without. CI builds the APK and runs its on-device toolchain (the recompiler, zig's compiler and the link with the runtime) in an Android emulator before each release.
+
+## [0.19.6] - 2026-12-16
+
+- Choose which controller button, trigger or stick direction presses each control in the settings menu's Controls page, saved in the new [controller] section of wildhorserescue.ini; Back to the defaults resets keys and buttons
+- The build's version and platform are now the first line of every log and crash report
+- Take controller and keyboard input in the settings menu every time it is opened, not only the first time
+- Stop F3 from being bound to a game control: it always toggles the frame-time overlay, so each press also rewrote the settings file
+- Keep controller rumble running for as long as the game asks, instead of stopping after 250 ms
+- Read wildhorserescue.ini's sections, names and values whatever their case
+- List every graphics device in the log by number, and tell the player what to do when the graphics fail to start or the command line is wrong
+- Start Play sooner: the launcher remembers fingerprints of the game's files instead of reading them all again on every start
+- Keep Windows builds going when an antivirus or the search indexer briefly holds a file, and start correctly from frontends that pass `\\?\` paths or extra arguments of their own
+- Clear away folders left by an interrupted update at the next start, and replace the unpacked copy of a changed disc image instead of keeping both
+
+## [0.19.5] - 2026-12-15
+
+- Include the runtime and player-kit fixes integrated on main since the last release candidate.
+
+## [0.19.3] - 2026-12-14
+
+- Fix Windows launchers reporting a complete player kit as incomplete
+- Handle long Windows launcher input and tool paths
+- Fix Windows launcher reopening player kit files
+- Keep the active Android game intact until its replacement is ready
+- Recover Android on-device builds and serialize game imports
+- Keep settings navigation in focus and consume picture preview presses
+- Route Escape to active settings widgets and reset menu state between visits
+- Track settings shortcuts in event order and honor binding deadlines
+- Keep settings menus usable after resizing, reopening and controller changes
+- Allocate enough sampled-image descriptors for the Vulkan settings menu
+- Cancel queued texture dumps when their destination changes
+- Preserve PNGs through failed replacement and report blocked texture dumps
+- Bound texture dump memory while PNG writes are pending
+- Keep texture-pack workers running after load or mip allocation failures
+- Avoid a duplicate surface when loading RGBA textures
+- Protect existing texture dumps and validate replacement PNGs
+- Read saved disc paths consistently across launcher modes
+- Validate RecompLauncher options and route disc inputs
+- Preserve current launcher files during legacy cleanup
+- Verify object cache files and compiler inputs
+- Validate and preserve shared disc extraction caches
+- Validate installed games against the actual input bytes
+- Preserve installed games when launcher publication fails
+- Handle long save names, invalid paths and temporary Windows locks
+- Harden controller input and reduce frame timing overhead
+
+## [0.19.2] - 2026-12-14
+
+### Fixed
+
+- Fixed Windows launchers reporting a complete player kit as incomplete when opening the icon object or another file with an extended-length path.
+
+## [0.19.1] - 2026-12-13
+
 ### Added
 
 - **AMD FSR 3** (FidelityFX Super Resolution 3.1.6, from AMD's FidelityFX SDK v2.4.0, MIT): temporal anti-aliasing and upscaling of the 3D scene, the HUD drawn whole after it (`antialiasing = fsr3`, `fsr3_mode = native | quality | balanced | performance`, and the settings menu's Anti-aliasing list; off by default), and frame generation (`fsr3_frame_generation = on`, in a window: a frame made between each two). The scene is drawn with AMD's sub-pixel jitter, and smaller in the upscaling modes (1.5, 1.7 or 2 times). Motion vectors come from Direct3D's own transforms: the depth buffer is reprojected by the fixed-function pipeline's view and projection (which also give the lens), and each 3D draw whose position constants (its world × view × projection) differ from last frame's at the same draw is drawn again into the motion image with both frames' (`host/scene_motion.hpp`, `nv2a::motion_vertex_program`, `gfx/fsr3/`). The shaders are AMD's HLSL compiled once with DXC by `tools/fsr3_sdk.py` (pinned files and SHA-256s; the `.inc` files are committed). See `docs/graphics.md`, "FSR 3".
@@ -345,7 +503,6 @@ Every function lifts, the lifted game compiles, and it starts: XAPI's entry poin
 
 ### Fixed
 - **Every controller works the F1 menu**, not only the first one SDL lists (which can be a virtual pad or a wheel's base): Dear ImGui's SDL3 backend is set to read them all, as in the other QilinRecomp projects.
-
 
 ## [0.4.0] - 2026-11-21
 

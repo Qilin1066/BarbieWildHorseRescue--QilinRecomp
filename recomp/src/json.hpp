@@ -11,6 +11,29 @@
 
 namespace qilin {
 
+// The length of the well-formed UTF-8 sequence at s[i] (1 to 4), or 0 if the
+// bytes there aren't one (a stray continuation byte, a cut-off sequence, an
+// overlong form, a surrogate, past U+10FFFF). JSON must be UTF-8: names read
+// from a file header or a Linux file name may be anything.
+inline size_t utf8_sequence(std::string_view s, size_t i) {
+    const auto at = [&](size_t k) { return static_cast<unsigned char>(s[k]); };
+    const unsigned char c = at(i);
+    if (c < 0x80) return 1;
+    size_t n;
+    uint32_t code;
+    if (c >= 0xC2 && c <= 0xDF) n = 2, code = c & 0x1Fu;
+    else if (c >= 0xE0 && c <= 0xEF) n = 3, code = c & 0x0Fu;
+    else if (c >= 0xF0 && c <= 0xF4) n = 4, code = c & 0x07u;
+    else return 0;
+    if (i + n > s.size()) return 0;
+    for (size_t k = 1; k < n; ++k) {
+        if ((at(i + k) & 0xC0) != 0x80) return 0;
+        code = code << 6 | (at(i + k) & 0x3Fu);
+    }
+    if ((n == 3 && code < 0x800) || (n == 4 && (code < 0x10000 || code > 0x10FFFF)) || (code >= 0xD800 && code <= 0xDFFF)) return 0;
+    return n;
+}
+
 class JsonWriter {
 public:
     explicit JsonWriter(bool pretty = false) : pretty_(pretty) {}
@@ -80,7 +103,18 @@ private:
     }
     void string_raw(std::string_view s) {
         out_ += '"';
-        for (unsigned char c : s) {
+        for (size_t i = 0; i < s.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            if (c >= 0x80) {
+                // Well-formed UTF-8 as it is; anything else as U+FFFD.
+                if (const size_t n = utf8_sequence(s, i)) {
+                    out_.append(s.substr(i, n));
+                    i += n - 1;
+                } else {
+                    out_ += "\\ufffd";
+                }
+                continue;
+            }
             switch (c) {
                 case '"': out_ += "\\\""; break;
                 case '\\': out_ += "\\\\"; break;

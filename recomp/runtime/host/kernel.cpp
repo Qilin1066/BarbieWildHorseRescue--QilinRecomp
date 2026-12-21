@@ -5,6 +5,8 @@
 // locks, XAPI's thread data) sees what it would on the Xbox.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <ctime>
 #include <map>
 #include <cstdio>
 #include <cstdlib>
@@ -110,7 +112,8 @@ void rtl_try_enter_critical_section(rt::Context& c) {
 
 // ---------------------------------------------------------------- memory
 constexpr uint32_t kStatusSuccess = 0, kStatusInvalidParameter = 0xC000000D, kStatusNoMemory = 0xC0000017,
-                   kStatusConflictingAddresses = 0xC0000018, kStatusMemoryNotAllocated = 0xC00000A0;
+                   kStatusConflictingAddresses = 0xC0000018, kStatusMemoryNotAllocated = 0xC00000A0,
+                   kStatusFreeVmNotAtBase = 0xC000009F;
 constexpr uint32_t kMemCommit = 0x1000, kMemReserve = 0x2000, kMemDecommit = 0x4000, kMemRelease = 0x8000,
                    kMemTopDown = 0x100000;
 
@@ -180,15 +183,27 @@ void nt_free_virtual_memory(rt::Context& c) {
     const uint32_t base = ld(c, pbase), size = ld(c, psize);
     VirtualMemory& v = space_of(base);
     uint32_t status = kStatusSuccess;
+    // Inside a reservation but not at its base, where the whole of it is
+    // meant (MEM_RELEASE, or size 0): NT's STATUS_FREE_VM_NOT_AT_BASE, not
+    // "not allocated" (the memory is).
+    const auto at = v.query(base);
+    const bool away_from_base = at && at->state != VirtualMemory::kMemFree && at->allocation_base != base;
     if (type == kMemRelease) {
         const uint32_t bytes = v.region_size(base);
-        if (!bytes || (size != 0 && size != bytes)) status = kStatusMemoryNotAllocated;
+        if (away_from_base && size == 0) status = kStatusFreeVmNotAtBase;
+        // A size is rounded out to whole pages first, as NT does: the size
+        // the caller asked for (0x1800 of a 0x2000 region) releases it.
+        else if (!bytes || (size != 0 && ((uint64_t(base & (VirtualMemory::kPage - 1)) + size + VirtualMemory::kPage - 1) &
+                                          ~uint64_t(VirtualMemory::kPage - 1)) != bytes))
+            status = kStatusMemoryNotAllocated;
         else {
             v.release(base);
             st(c, psize, bytes);
         }
     } else if (type == kMemDecommit) {
-        if (!v.decommit(base, size)) {
+        if (away_from_base && size == 0) {
+            status = kStatusFreeVmNotAtBase;
+        } else if (!v.decommit(base, size)) {
             status = kStatusMemoryNotAllocated;
         } else {  // the range decommitted, in whole pages, back to the caller
             const uint32_t first = base & ~(VirtualMemory::kPage - 1);
@@ -215,6 +230,8 @@ void nt_query_virtual_memory(rt::Context& c) {
         i = *q;
     } else if (auto vq = virtual_memory().query(addr)) {
         i = *vq;
+    } else if (addr < 0x10000) {  // below the image (the null page): nothing is mapped there
+        i = {page, 0, 0, 0x10000 - page, VirtualMemory::kMemFree, 1, 0};
     } else if (addr < v.lo()) {  // the image: committed, MEM_IMAGE
         i = {page, 0x10000, 0x40, v.lo() - page, VirtualMemory::kMemCommit, 0x40, 0x1000000};
     } else if (addr < memory_map().ram_size) {  // the main stack and the kernel's area: committed
@@ -380,9 +397,31 @@ Setting kSettings[] = {
     {0x012, 1, "DVD region 1"},          {0x103, 0x00400100, "AV region: NTSC-M"},
     {0x104, 1, "game region: North America"},
 };
+// The time zone's bias, in minutes (UTC is local time plus the bias), as
+// the host's is now: XAPI turns the system time (UTC) into local time with
+// it, as the dates the game shows its saves with. It was always 0, so they
+// read in UTC. Daylight saving is today's, kept for the run (no change
+// dates given: XAPI then applies none). With virtual time 0, as the clock's
+// start is fixed.
+int32_t time_zone_bias() {
+    if (clock::is_virtual()) return 0;
+    const std::time_t now = std::time(nullptr);
+    std::tm local{}, utc{};
+#ifdef _WIN32
+    if (localtime_s(&local, &now) || gmtime_s(&utc, &now)) return 0;
+#else
+    if (!localtime_r(&now, &local) || !gmtime_r(&now, &utc)) return 0;
+#endif
+    utc.tm_isdst = local.tm_isdst;  // both read back as local time: their difference is the offset
+    const std::time_t local_back = std::mktime(&local), utc_back = std::mktime(&utc);
+    if (local_back == std::time_t(-1) || utc_back == std::time_t(-1)) return 0;
+    return -int32_t(std::lround(std::difftime(local_back, utc_back) / 60.0));
+}
+
 void ex_query_non_volatile_setting(rt::Context& c) {
     const uint32_t index = arg(c, 0), ptype = arg(c, 1), value = arg(c, 2), len = arg(c, 3), plen = arg(c, 4);
     const auto it = std::ranges::find(kSettings, index, &Setting::index);
+    if (index == 0x002 && it != std::end(kSettings)) it->value = uint32_t(time_zone_bias());
     if (index == 0x009 && it != std::end(kSettings)) it->value = g_audio_flags;
     if (index == 0x007 && it != std::end(kSettings)) it->value = g_language;
     if (index == 0x008 && it != std::end(kSettings)) it->value = g_widescreen ? 0x00410000u : 0x00400000u;
@@ -392,8 +431,9 @@ void ex_query_non_volatile_setting(rt::Context& c) {
         // it): checksum, time zone bias, standard and daylight names, their
         // change dates and biases, language, video and audio flags, parental
         // controls, and the network settings, 0x60 bytes. Built from the same
-        // values the single settings return; the time zone is UTC with no
-        // daylight saving, and what has no single setting is zero.
+        // values the single settings return; the time zone is the host's
+        // bias with no daylight saving dates, and what has no single
+        // setting is zero.
         constexpr uint32_t kUserSection = 0x60;
         if (len < kUserSection) {
             ret(c, 0xC0000023, 20);  // STATUS_BUFFER_TOO_SMALL
@@ -404,11 +444,15 @@ void ex_query_non_volatile_setting(rt::Context& c) {
             return s != std::end(kSettings) ? s->value : 0u;
         };
         for (uint32_t k = 0; k < kUserSection; k += 4) st(c, value + k, 0);
+        st(c, value + 0x04, uint32_t(time_zone_bias()));
         st(c, value + 0x30, g_language);
         st(c, value + 0x34, g_widescreen ? 0x00410000u : 0x00400000u);
         st(c, value + 0x38, g_audio_flags);
         st(c, value + 0x3C, setting(0x00A));
+        st(c, value + 0x40, setting(0x00B));  // parental control password
         st(c, value + 0x44, setting(0x00C));
+        st(c, value + 0x58, setting(0x011));  // misc flags
+        st(c, value + 0x5C, setting(0x012));  // DVD region
         if (ptype) st(c, ptype, 3);  // REG_BINARY
         if (plen) st(c, plen, kUserSection);
         ret(c, kStatusSuccess, 20);
@@ -431,13 +475,19 @@ void ex_query_non_volatile_setting(rt::Context& c) {
 
 // ---------------------------------------------------------------- Rtl
 // ULONG RtlNtStatusToDosError(NTSTATUS) (301): the Win32 error XAPI stores as
-// the last error. The NT table, for the statuses this runtime returns and
-// the file system's; anything else stops, so a gap can't pass as an error.
+// the last error. As NT's: a customer code (bit 29) is returned as it is,
+// severity 0xD is read as 0xC, and facilities 0xC001, 0x8007 and 0xC007 carry
+// their Win32 error in the low word. Otherwise the table: NT's mapping for
+// every status the runtime and its file system return. A status outside it
+// stops the runtime, since NT maps most statuses to an error of their own
+// and answering ERROR_MR_MID_NOT_FOUND for one it maps would hide a gap in
+// the table.
 struct StatusMap {
     uint32_t status, error;
 };
 constexpr StatusMap kDosErrors[] = {
-    {0x00000000, 0},   {0x00000102, 258}, {0x00000103, 997}, {0x80000005, 234}, {0x80000006, 18},
+    {0x00000000, 0},   {0x00000080, 128}, {0x000000C0, 737}, {0x00000102, 1460}, {0x00000103, 997},
+    {0x40000000, 698}, {0x40000024, 721}, {0x40000025, 722}, {0x80000005, 234}, {0x80000006, 18}, {0xC0000001, 31},
     {0xC0000002, 1},   {0xC0000008, 6},   {0xC000000D, 87},  {0xC000000F, 2},   {0xC0000010, 1},
     {0xC0000011, 38},  {0xC0000017, 8},   {0xC0000018, 487}, {0xC0000022, 5},   {0xC0000023, 122},
     {0xC0000033, 123}, {0xC0000034, 2},   {0xC0000035, 183}, {0xC000003A, 3},   {0xC0000043, 32},
@@ -448,8 +498,14 @@ constexpr StatusMap kDosErrors[] = {
     // doesn't own it, a thread resumed past its limit): XAPI turns them into
     // its last error like any other.
     {0xC0000004, 24},  {0xC0000024, 6},   {0xC0000046, 288}, {0xC0000047, 298}, {0xC000004A, 156},
+    {0xC000004B, 5},   {0xC0000056, 5},  // (a file marked for deletion: ERROR_ACCESS_DENIED)
+    {0xC000009F, 487}, {0xC00000D4, 17},  // memory freed away from its base; MoveFile to another drive
 };
 uint32_t dos_error(uint32_t status) {
+    if (status & 0x20000000u) return status;  // customer-defined codes
+    if ((status >> 28) == 0xD) status &= ~0x10000000u;
+    const uint32_t facility = status >> 16;
+    if (facility == 0xC001 || facility == 0x8007 || facility == 0xC007) return status & 0xFFFFu;
     const auto it = std::ranges::find(kDosErrors, status, &StatusMap::status);
     if (it == std::end(kDosErrors)) {
         static std::string why;
@@ -496,29 +552,207 @@ void rtl_init_ansi_string(rt::Context& c) {
     const uint32_t s = arg(c, 0), src = arg(c, 1);
     uint32_t n = 0;
     if (src)
-        while (rt::ld8(mem(c), src + n, 0) && n < 0xFFFE) ++n;
+        while (n < 0xFFFE && rt::ld8(mem(c), src + n, 0)) ++n;
     rt::st16(mem(c), s, uint16_t(n), 0);
     rt::st16(mem(c), s + 2, uint16_t(src ? n + 1 : 0), 0);
     st(c, s + 4, src);
     ret(c, c.eax, 8);
 }
 
-// BOOLEAN RtlEqualString(PSTRING, PSTRING, BOOLEAN CaseInsensitive) (279)
-void rtl_equal_string(rt::Context& c) {
-    const uint32_t a = arg(c, 0), b = arg(c, 1);
-    const bool fold = (arg(c, 2) & 0xFF) != 0;
-    const uint32_t n = rt::ld16(mem(c), a, 0);
-    bool eq = n == rt::ld16(mem(c), b, 0);
-    const uint32_t pa = ld(c, a + 4), pb = ld(c, b + 4);
-    for (uint32_t k = 0; eq && k < n; ++k) {
-        uint8_t x = rt::ld8(mem(c), pa + k, 0), y = rt::ld8(mem(c), pb + k, 0);
-        if (fold) {  // RtlUpperChar: ASCII letters only (no NLS tables on the Xbox)
-            if (x >= 'a' && x <= 'z') x = uint8_t(x - 32);
-            if (y >= 'a' && y <= 'z') y = uint8_t(y - 32);
+// VOID RtlInitUnicodeString(PUNICODE_STRING, PCWSTR) (290)
+void rtl_init_unicode_string(rt::Context& c) {
+    const uint32_t s = arg(c, 0), src = arg(c, 1);
+    uint32_t n = 0;
+    if (src)
+        while (n < 0xFFFC && rt::ld16(mem(c), src + n, 0)) n += 2;
+    rt::st16(mem(c), s, uint16_t(n), 0);
+    rt::st16(mem(c), s + 2, uint16_t(src ? n + 2 : 0), 0);
+    st(c, s + 4, src);
+    ret(c, c.eax, 8);
+}
+
+// VOID RtlFreeAnsiString(PANSI_STRING) (286) and RtlFreeUnicodeString (287).
+void rtl_free_counted_string(rt::Context& c) {
+    const uint32_t s = arg(c, 0);
+    if (const uint32_t address = ld(c, s + 4)) sched::free_pool(address);
+    st(c, s, 0);
+    st(c, s + 4, 0);
+    ret(c, c.eax, 4);
+}
+
+void copy_string_bytes(const rt::Mem& m, uint32_t dst, uint32_t src, uint32_t size) {
+    if (!size) return;
+    rt::check(m, src, size, 0);
+    rt::check(m, dst, size, 0);
+    rt::traced(dst, size);
+    std::memmove(m.base + dst, m.base + src, size);
+}
+
+template <bool Wide>
+void rtl_copy_string(rt::Context& c) {
+    const rt::Mem m = mem(c);
+    const uint32_t d = arg(c, 0), s = arg(c, 1);
+    uint32_t count = 0;
+    if (s) {
+        const uint32_t max = rt::ld16(m, d + 2, 0);
+        count = std::min<uint32_t>(rt::ld16(m, s, 0), max);
+        if constexpr (Wide) count &= ~1u;
+        const uint32_t dst = ld(c, d + 4);
+        copy_string_bytes(m, dst, ld(c, s + 4), count);
+        // NT ends the copy with a NUL where there's room past it, the ANSI
+        // string's as the Unicode one's (RtlAppendStringToString doesn't).
+        if constexpr (Wide) {
+            if (count + 2 <= max) rt::st16(m, dst + count, 0, 0);
+        } else {
+            if (count < max) rt::st8(m, dst + count, 0, 0);
         }
-        eq = x == y;
     }
-    ret(c, (c.eax & ~0xFFu) | (eq ? 1u : 0u), 12);
+    rt::st16(m, d, uint16_t(count), 0);
+    ret(c, c.eax, 8);
+}
+
+template <bool Wide>
+uint32_t append_string(rt::Context& c, uint32_t d, uint32_t src, uint32_t bytes) {
+    constexpr uint32_t buffer_too_small = 0xC0000023;
+    if (!bytes) return kStatusSuccess;
+    const rt::Mem m = mem(c);
+    const uint32_t n = rt::ld16(m, d, 0), max = rt::ld16(m, d + 2, 0);
+    const uint32_t total = n + bytes;
+    if (total > max) return buffer_too_small;
+    const uint32_t dst = ld(c, d + 4);
+    copy_string_bytes(m, dst + n, src, bytes);
+    if constexpr (Wide) {
+        if (total + 2 <= max) rt::st16(m, dst + total, 0, 0);
+    }
+    rt::st16(m, d, uint16_t(total), 0);
+    return kStatusSuccess;
+}
+
+template <bool Wide>
+void rtl_append_string(rt::Context& c) {
+    const uint32_t d = arg(c, 0), s = arg(c, 1);
+    ret(c, append_string<Wide>(c, d, ld(c, s + 4), rt::ld16(mem(c), s, 0)), 8);
+}
+
+void rtl_append_unicode_to_string(rt::Context& c) {
+    const rt::Mem m = mem(c);
+    const uint32_t d = arg(c, 0), src = arg(c, 1);
+    if (!src) return ret(c, kStatusSuccess, 8);
+    const uint32_t current = rt::ld16(m, d, 0), capacity = rt::ld16(m, d + 2, 0);
+    const uint32_t room = capacity >= current ? capacity - current : 0;
+    uint32_t bytes = 0;
+    while (bytes <= room && rt::ld16(m, src + bytes, 0)) bytes += 2;
+    ret(c, append_string<true>(c, d, src, bytes), 8);
+}
+
+uint16_t upper_string_char(uint16_t ch) {
+    return ch >= 'a' && ch <= 'z' ? uint16_t(ch - ('a' - 'A')) : ch;
+}
+
+template <bool Wide, bool Equal>
+void rtl_compare_string(rt::Context& c) {
+    const rt::Mem m = mem(c);
+    const uint32_t a = arg(c, 0), b = arg(c, 1);
+    const uint32_t na = rt::ld16(m, a, 0), nb = rt::ld16(m, b, 0);
+    int32_t difference = int32_t(na) - int32_t(nb);
+    if constexpr (Equal) {
+        if (difference) return ret(c, c.eax & ~0xFFu, 12);
+    }
+    const bool fold = (arg(c, 2) & 0xFFu) != 0;
+    constexpr uint32_t width = Wide ? 2 : 1;
+    const uint32_t pa = ld(c, a + 4), pb = ld(c, b + 4);
+    for (uint32_t remaining = std::min(na, nb) / width, i = 0; i < remaining; ++i) {
+        const uint32_t offset = i * width;
+        uint16_t x = Wide ? rt::ld16(m, pa + offset, 0) : rt::ld8(m, pa + offset, 0);
+        uint16_t y = Wide ? rt::ld16(m, pb + offset, 0) : rt::ld8(m, pb + offset, 0);
+        if (fold) {  // RtlUpperChar: ASCII upper case, which orders "_" after "a"
+            x = upper_string_char(x);
+            y = upper_string_char(y);
+        }
+        if (x != y) {
+            difference = int32_t(x) - int32_t(y);
+            break;
+        }
+    }
+    if constexpr (Equal) ret(c, (c.eax & ~0xFFu) | uint32_t(difference == 0), 12);
+    else ret(c, uint32_t(difference), 12);
+}
+
+void rtl_create_unicode_string(rt::Context& c) {
+    const rt::Mem m = mem(c);
+    const uint32_t d = arg(c, 0), src = arg(c, 1);
+    constexpr uint32_t max_chars_bytes = 0xFFFC;
+    uint32_t bytes = 0, buffer = 0;
+    if (src) {
+        while (bytes <= max_chars_bytes && rt::ld16(m, src + bytes, 0)) bytes += 2;
+        if (bytes <= max_chars_bytes) buffer = sched::allocate_pool(bytes + 2);
+    }
+    if (buffer) {
+        copy_string_bytes(m, buffer, src, bytes + 2);
+        rt::st16(m, d, uint16_t(bytes), 0);
+        rt::st16(m, d + 2, uint16_t(bytes + 2), 0);
+        st(c, d + 4, buffer);
+    }
+    ret(c, (c.eax & ~0xFFu) | uint32_t(buffer != 0), 8);
+}
+
+bool string_integer_base(uint32_t base) {
+    return base == 2 || base == 8 || base == 10 || base == 16;
+}
+
+void rtl_integer_to_unicode_string(rt::Context& c) {
+    const rt::Mem m = mem(c);
+    uint32_t value = arg(c, 0), base = arg(c, 1);
+    const uint32_t d = arg(c, 2);
+    if (!base) base = 10;
+    if (!string_integer_base(base)) return ret(c, kStatusInvalidParameter, 12);
+    char digits[32];
+    uint32_t count = 0;
+    do {
+        digits[count++] = "0123456789ABCDEF"[value % base];
+        value /= base;
+    } while (value);
+    const uint32_t bytes = count * 2;
+    rt::st16(m, d, uint16_t(bytes), 0);
+    if (bytes + 2 > rt::ld16(m, d + 2, 0)) return ret(c, 0x80000005, 12);
+    const uint32_t dst = ld(c, d + 4);
+    for (uint32_t i = 0; i < count; ++i) rt::st16(m, dst + 2 * i, uint16_t(digits[count - 1 - i]), 0);
+    rt::st16(m, dst + bytes, 0, 0);
+    ret(c, kStatusSuccess, 12);
+}
+
+void rtl_unicode_string_to_integer(rt::Context& c) {
+    const rt::Mem m = mem(c);
+    const uint32_t s = arg(c, 0), out = arg(c, 2);
+    uint32_t base = arg(c, 1);
+    if (base && !string_integer_base(base)) return ret(c, kStatusInvalidParameter, 12);
+    if (!out) return ret(c, 0xC0000005, 12);
+    const uint32_t count = rt::ld16(m, s, 0) / 2, src = ld(c, s + 4);
+    const auto read = [&](uint32_t i) { return rt::ld16(m, src + 2 * i, 0); };
+    uint32_t i = 0;
+    while (i < count && read(i) <= ' ' && read(i) != 0) ++i;
+    bool negative = false;
+    if (i < count && (read(i) == '-' || read(i) == '+')) negative = read(i++) == '-';
+    if (!base) {
+        base = 10;
+        if (i + 1 < count && read(i) == '0') {
+            switch (read(i + 1)) {
+                case 'x': base = 16; i += 2; break;
+                case 'o': base = 8; i += 2; break;
+                case 'b': base = 2; i += 2; break;
+            }
+        }
+    }
+    uint32_t value = 0;
+    for (; i < count; ++i) {
+        const uint16_t ch = upper_string_char(read(i));
+        const uint32_t digit = ch >= '0' && ch <= '9' ? uint32_t(ch - '0')
+                             : ch >= 'A' && ch <= 'F' ? uint32_t(ch - 'A' + 10) : 16u;
+        if (digit >= base) break;
+        value = value * base + digit;
+    }
+    st(c, out, negative ? 0u - value : value);
+    ret(c, kStatusSuccess, 12);
 }
 
 // NTSTATUS RtlUnicodeStringToAnsiString(PANSI_STRING Dest, PUNICODE_STRING Src,
@@ -528,11 +762,18 @@ void rtl_equal_string(rt::Context& c) {
 // too short takes what fits with STATUS_BUFFER_OVERFLOW.
 void rtl_unicode_string_to_ansi_string(rt::Context& c) {
     const uint32_t d = arg(c, 0), sp = arg(c, 1);
-    if (arg(c, 2) & 0xFF) {
-        rt::trap(0, "RtlUnicodeStringToAnsiString: AllocateDestinationString (pool allocation) isn't modelled yet");
-    }
     const uint32_t chars = rt::ld16(mem(c), sp, 0) / 2u, src = ld(c, sp + 4);
-    const uint32_t max = rt::ld16(mem(c), d + 2, 0), buf = ld(c, d + 4);
+    uint32_t max, buf;
+    if (arg(c, 2) & 0xFF) {
+        max = chars + 1;
+        buf = sched::allocate_pool(max);
+        if (!buf) return ret(c, kStatusNoMemory, 12);
+        rt::st16(mem(c), d + 2, uint16_t(max), 0);
+        st(c, d + 4, buf);
+    } else {
+        max = rt::ld16(mem(c), d + 2, 0);
+        buf = ld(c, d + 4);
+    }
     uint32_t status = 0, with_nul = chars + 1;
     if (with_nul > max) {
         if (max == 0) {
@@ -599,8 +840,9 @@ int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
 // VOID RtlTimeToTimeFields(PLARGE_INTEGER Time, PTIME_FIELDS) (305)
 void rtl_time_to_time_fields(rt::Context& c) {
     const rt::Mem m = mem(c);
-    const int64_t t = int64_t(rt::ld64(m, arg(c, 0), 0));
-    if (t < 0) rt::trap(kernel_addr(305), "RtlTimeToTimeFields: a time before 1601 isn't modelled");
+    // A time before 1601 (a FILETIME never set, a damaged save's) reads as
+    // 1601-01-01: the console's gives meaningless fields, not a stop.
+    const int64_t t = std::max<int64_t>(0, int64_t(rt::ld64(m, arg(c, 0), 0)));
     const uint32_t f = arg(c, 1);
     const int64_t ms = t / kTicksPerMs, days = ms / kMsPerDay;
     const uint32_t in_day = uint32_t(ms % kMsPerDay);
@@ -633,7 +875,8 @@ void rtl_time_fields_to_time(rt::Context& c) {
     const int32_t year = field(0), month = field(1), day = field(2), hour = field(3), minute = field(4), second = field(5), milli = field(6);
     static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    if (year < 1601 || month < 1 || month > 12 || day < 1 || day > kDays[month - 1] + (month == 2 && leap) || hour < 0 || hour > 23 ||
+    if (year < 1601 || year >= 30828 || month < 1 || month > 12 || day < 1 || day > kDays[month - 1] + (month == 2 && leap) ||
+        hour < 0 || hour > 23 ||
         minute < 0 || minute > 59 || second < 0 || second > 59 || milli < 0 || milli > 999) {
         ret(c, 0, 8);
         return;
@@ -828,7 +1071,9 @@ void mm_create_kernel_stack(rt::Context& c) {
         out_of_memory("MmCreateKernelStack", bytes);
         return ret(c, 0, 8);
     }
-    const uint32_t top = limit + bytes;
+    // The top of the whole pages, as the kernel rounds the size: not
+    // part-way into the last committed page.
+    const uint32_t top = limit + uint32_t(committed);
     g_kernel_stacks.emplace(limit, top);
     ret(c, top, 8);
 }
@@ -853,10 +1098,21 @@ void mm_delete_kernel_stack(rt::Context& c) {
 // STATUS_BUFFER_OVERFLOW.
 void rtl_ansi_string_to_unicode_string(rt::Context& c) {
     const uint32_t d = arg(c, 0), sp = arg(c, 1);
-    if (arg(c, 2) & 0xFF) rt::trap(kernel_addr(260), "RtlAnsiStringToUnicodeString: AllocateDestinationString (pool allocation) isn't modelled yet");
     const uint32_t n = rt::ld16(mem(c), sp, 0), src = ld(c, sp + 4);
-    const uint32_t max = rt::ld16(mem(c), d + 2, 0), buf = ld(c, d + 4);
-    if (2 * n + 2 > max) return ret(c, 0x80000005, 12);  // STATUS_BUFFER_OVERFLOW
+    const uint32_t bytes = 2 * n + 2;
+    uint32_t buf;
+    if (arg(c, 2) & 0xFF) {
+        if (bytes > 0xFFFEu) return ret(c, kStatusInvalidParameter, 12);
+        buf = sched::allocate_pool(bytes);
+        if (!buf) return ret(c, kStatusNoMemory, 12);
+        rt::st16(mem(c), d + 2, uint16_t(bytes), 0);
+        st(c, d + 4, buf);
+    } else {
+        // The length is stored before the check, as NT does: a caller sizes its buffer from it.
+        rt::st16(mem(c), d, uint16_t(2 * n), 0);
+        if (bytes > rt::ld16(mem(c), d + 2, 0)) return ret(c, 0x80000005, 12);  // STATUS_BUFFER_OVERFLOW
+        buf = ld(c, d + 4);
+    }
     for (uint32_t k = 0; k < n; ++k) rt::st16(mem(c), buf + 2 * k, rt::ld8(mem(c), src + k, 0), 0);
     rt::st16(mem(c), buf + 2 * n, 0, 0);
     rt::st16(mem(c), d, uint16_t(2 * n), 0);
@@ -912,7 +1168,21 @@ constexpr KernelFn kKernel[] = {
     {"XeLoadSection", 4, xe_load_section},
     {"XeUnloadSection", 4, xe_unload_section},
     {"RtlInitAnsiString", 8, rtl_init_ansi_string},
-    {"RtlEqualString", 12, rtl_equal_string},
+    {"RtlInitUnicodeString", 8, rtl_init_unicode_string},
+    {"RtlFreeAnsiString", 4, rtl_free_counted_string},
+    {"RtlFreeUnicodeString", 4, rtl_free_counted_string},
+    {"RtlCopyString", 8, rtl_copy_string<false>},
+    {"RtlCopyUnicodeString", 8, rtl_copy_string<true>},
+    {"RtlAppendStringToString", 8, rtl_append_string<false>},
+    {"RtlAppendUnicodeStringToString", 8, rtl_append_string<true>},
+    {"RtlAppendUnicodeToString", 8, rtl_append_unicode_to_string},
+    {"RtlCompareString", 12, rtl_compare_string<false, false>},
+    {"RtlCompareUnicodeString", 12, rtl_compare_string<true, false>},
+    {"RtlEqualString", 12, rtl_compare_string<false, true>},
+    {"RtlEqualUnicodeString", 12, rtl_compare_string<true, true>},
+    {"RtlCreateUnicodeString", 8, rtl_create_unicode_string},
+    {"RtlIntegerToUnicodeString", 12, rtl_integer_to_unicode_string},
+    {"RtlUnicodeStringToInteger", 12, rtl_unicode_string_to_integer},
     {"RtlUnicodeStringToAnsiString", 12, rtl_unicode_string_to_ansi_string},
     {"RtlCompareMemoryUlong", 12, rtl_compare_memory_ulong},
     {"RtlRaiseException", 4, rtl_raise_exception},

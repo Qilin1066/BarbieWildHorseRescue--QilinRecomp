@@ -27,6 +27,7 @@ libLLVM-*.dll or LLVM-C.dll; the DLLs beside it are found too).
 import ctypes as C
 import glob
 import os
+import re
 import sys
 from collections import Counter, defaultdict
 
@@ -47,7 +48,9 @@ PREFIXES = {"rep", "repe", "repne", "lock", "data16", "data32", "addr16", "addr3
 
 
 def llvm():
-    path = os.environ.get("LIBLLVM") or (sorted(glob.glob("/usr/lib/llvm-*/lib/libLLVM*.so*")) or [None])[-1]
+    # The newest by number (sorted as text, llvm-9 came after llvm-18).
+    newest = lambda p: [int(n) for n in re.findall(r"\d+", p)]
+    path = os.environ.get("LIBLLVM") or (sorted(glob.glob("/usr/lib/llvm-*/lib/libLLVM*.so*"), key=newest) or [None])[-1]
     if not path:
         sys.exit("libLLVM not found; set LIBLLVM")
     if os.name == "nt":  # the DLLs it links against (libc++, libunwind) sit beside it
@@ -172,6 +175,10 @@ def main():
         check(p, reach, dis, hard, benign, stats)
     for k, v in stats.items():
         print(f"{k}: {v} instructions checked")
+    for p, reach in files:
+        if not stats["reachable" if reach else "linear"]:
+            # An empty listing (qilin insns failed after making its -o file) checked nothing.
+            sys.exit(f"FAIL: no instructions in {p}")
     if benign:
         print(f"linear sweep: {sum(len(v) for v in benign.values())} known-benign disagreements "
               "(bytes that are data, not reachable code):")

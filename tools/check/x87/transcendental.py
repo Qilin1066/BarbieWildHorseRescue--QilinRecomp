@@ -12,6 +12,7 @@ import argparse
 import math
 import os
 import random
+import sys
 import shlex
 import struct
 import subprocess
@@ -138,9 +139,12 @@ def main():
                     b = abs(b)
                 jobs.append((op, name, a, b))
     out = subprocess.run([*args.exec.split(), driver], input="".join(f"{op} {d2b(a):x} {d2b(b):x}\n" for op, _, a, b in jobs),
-                         capture_output=True, text=True, check=True).stdout.split("\n")
+                         capture_output=True, text=True, check=True).stdout.splitlines()
+    # A driver that stopped early (exit 0, fewer lines) is a failure, not a pass over what it gave.
+    if len(out) != len(jobs):
+        sys.exit(f"the driver answered {len(out)} of {len(jobs)} cases")
     stats, bad = {}, 0
-    for (op, name, a, b), line in zip(jobs, out):
+    for (op, name, a, b), line in zip(jobs, out, strict=True):
         ours, libm = (b2d(int(t, 16)) for t in line.split())
         ref = reference(op, a, b)
         s = stats.setdefault((op, name), [0, 0, 0])

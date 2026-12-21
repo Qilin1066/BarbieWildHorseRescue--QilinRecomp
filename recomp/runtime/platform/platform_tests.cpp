@@ -54,6 +54,26 @@ int main() {
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root);
+    {
+        // One copy of the game at a time on a data folder (run.cpp): a second
+        // lock on it is refused while it's held; let go, the lock file is gone
+        // on Windows (none left behind after a run) and it can be taken again.
+        const fs::path held = fs::temp_directory_path() / "qilin-wildhorse-lock-test";
+        fs::create_directories(held);
+        std::string why;
+        CHECK(lock_folder(held, "test.lock", 0, &why) && why.empty());
+        CHECK(!lock_folder(held, "test.lock", 0, &why));
+        CHECK(lock_folder(held / "missing" / "deeper", "test.lock", 0, &why) && !why.empty());  // can't be made: the game goes on
+        CHECK(fs::exists(held / "test.lock"));
+        unlock_folder();
+#ifdef _WIN32
+        CHECK(!fs::exists(held / "test.lock"));  // deleted on close
+#endif
+        CHECK(lock_folder(held, "test.lock", 0, &why) && why.empty());
+        unlock_folder();
+        std::error_code held_ec;
+        fs::remove_all(held, held_ec);
+    }
 
     // The settings: written, replaced (Windows too), read back; a BOM from an editor accepted.
     Settings s = default_settings();
@@ -74,6 +94,34 @@ int main() {
         fs::create_directories(settings_file(locked));
         CHECK(load_settings(locked).volume == default_settings().volume);
         CHECK(fs::is_directory(settings_file(locked)));
+        CHECK(!save_settings(locked, s));  // the menu says so; the file there is kept
+    }
+    // A hand edit with a line that can't be read: the file as it was is kept
+    // as wildhorserescue.ini.bak, since the menu's next save drops that line.
+    {
+        const fs::path edited = root / "edited";
+        fs::create_directories(edited);
+        std::ofstream(settings_file(edited), std::ios::binary) << "[sound]\nvolume = 33\n[display]\nvsync = of\n";
+        CHECK(load_settings(edited).volume == 33);
+        fs::path backup = settings_file(edited);
+        backup += ".bak";
+        std::string kept;
+        CHECK(read_file(backup, kept) && kept.contains("vsync = of"));
+        CHECK(no_temporaries(edited));
+    }
+    // Temporaries a crash left mid-write are removed at the next start; other
+    // files, and temporaries in subfolders, are left alone.
+    {
+        const fs::path crashed = root / "crashed";
+        fs::create_directories(crashed / "partition1");
+        std::ofstream(crashed / ".qilin.tmp.write.123.0", std::ios::binary) << "half";
+        std::ofstream(crashed / ".qilin.tmp.write.123.1", std::ios::binary) << "half";
+        std::ofstream(crashed / "keep.bin", std::ios::binary) << "keep";
+        std::ofstream(crashed / "partition1" / ".qilin.tmp.write.9.0", std::ios::binary) << "x";
+        CHECK(remove_stale_temporaries(crashed) == 2);
+        CHECK(fs::exists(crashed / "keep.bin") && fs::exists(crashed / "partition1" / ".qilin.tmp.write.9.0"));
+        CHECK(!fs::exists(crashed / ".qilin.tmp.write.123.0") && remove_stale_temporaries(crashed) == 0);
+        CHECK(remove_stale_temporaries(root / "no-such-folder") == 0);
     }
 
     // file_store: a destination that can't be replaced isn't, and leaves no temporary.
@@ -121,6 +169,40 @@ int main() {
         CHECK((zoned(1234, -4321, 0) == std::array<int16_t, 2>{1234, -4321}));
     }
 
+    // The controller's buttons: each its own by default, as the controller
+    // reads; one given another's takes its place (a button pressed for a
+    // stick direction pushes it fully; a stick for a button presses it from
+    // halfway); SDL's buttons and axes name the controls they are.
+    {
+        std::array<int32_t, kControlCount> raw{};
+        raw[kCtlA] = 32767, raw[kCtlUp] = 32767, raw[kCtlRightTrigger] = 16000, raw[kCtlLeftStickDown] = 32768, raw[kCtlRightStickRight] = 1000;
+        PadState state = map_pad(raw, default_pad_map());
+        CHECK(state.analog[kPadA] == 255 && state.analog[kPadB] == 0 && state.analog[kPadRightTrigger] == 16000 * 255 / 32767);
+        CHECK(state.buttons == kPadUp && state.thumbs[1] == -32768 && state.thumbs[2] == 1000 && state.thumbs[0] == 0);
+        PadMap pad = default_pad_map();
+        pad[kCtlB] = kCtlA, pad[kCtlA] = kCtlB;  // A and B exchanged
+        pad[kCtlLeftStickLeft] = kCtlUp;         // the d-pad's up pushes the stick left
+        pad[kCtlStart] = kCtlLeftStickDown;      // the stick down presses Start
+        state = map_pad(raw, pad);
+        CHECK(state.analog[kPadA] == 0 && state.analog[kPadB] == 255);
+        CHECK(state.thumbs[0] == -32767 && (state.buttons & kPadStart) && (state.buttons & kPadUp));
+        // Pressed from halfway, let go below three eighths: a stick resting
+        // between the two keeps what it was, so it doesn't chatter.
+        raw[kCtlLeftStickDown] = 14000;
+        CHECK(!(map_pad(raw, pad).buttons & kPadStart));
+        CHECK(map_pad(raw, pad, kPadStart).buttons & kPadStart);
+        raw[kCtlLeftStickDown] = 12000;
+        CHECK(!(map_pad(raw, pad, kPadStart).buttons & kPadStart));
+        Control c{};
+        CHECK(pad_control_for_button(SDL_GAMEPAD_BUTTON_SOUTH, &c) && c == kCtlA);
+        CHECK(pad_control_for_button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, &c) && c == kCtlBlack);
+        CHECK(!pad_control_for_button(SDL_GAMEPAD_BUTTON_GUIDE, &c));
+        CHECK(pad_control_for_axis(SDL_GAMEPAD_AXIS_LEFTY, -20000, &c) && c == kCtlLeftStickUp);
+        CHECK(pad_control_for_axis(SDL_GAMEPAD_AXIS_RIGHTX, 20000, &c) && c == kCtlRightStickRight);
+        CHECK(pad_control_for_axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 30000, &c) && c == kCtlLeftTrigger);
+        CHECK(!pad_control_for_axis(SDL_GAMEPAD_AXIS_LEFTX, 9000, &c));
+    }
+
     // Rumble: set, stopped when the setting goes off, by the settings menu,
     // and when the controllers go (the player's shutdown).
     CHECK(SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_EVENTS));
@@ -144,18 +226,37 @@ int main() {
         CHECK(hold_key("Space", false));
         input.rumble(0, 12345, 23456);
         CHECK(motors.left == 12345 && motors.right == 23456);
-        input.set_rumble_strength(50);  // the settings' strength scales both motors
-        input.rumble(0, 12345, 23456);
+        // The motors run until the game changes them, as XInputSetState's
+        // do: still on well after a moment (SDL ends a rumble when its time is up).
+        SDL_Delay(400);
+        SDL_UpdateJoysticks();
+        CHECK(motors.left == 12345 && motors.right == 23456);
+        input.set_rumble_strength(50);
         CHECK(motors.left == 6172 && motors.right == 11728);
+        input.set_rumble_strength(0);
+        CHECK(!motors.left && !motors.right);
         input.set_rumble_strength(100);
-        input.rumble(0, 12345, 23456);
         CHECK(motors.left == 12345 && motors.right == 23456);
         input.set_rumble(false);
         CHECK(!motors.left && !motors.right);
-        input.set_rumble(true);
+        input.set_rumble(true);  // on again: what the game asked still holds
+        CHECK(motors.left == 12345 && motors.right == 23456);
         input.rumble(0, 23456, 12345);
         input.stop_rumble();  // the settings menu opening, a run ending
         CHECK(!motors.left && !motors.right);
+        input.set_rumble_strength(80);  // changed in the menu: still off while it's open
+        CHECK(!motors.left && !motors.right);
+        input.resume_rumble();  // the menu closed: the game's motors as it left them
+        CHECK(motors.left == 18764 && motors.right == 9876);
+        input.set_rumble_strength(100);
+        // Another window in front stops them; back in front, they run again.
+        SDL_Event focus{};
+        focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+        input.on_event(focus);
+        CHECK(!motors.left && !motors.right);
+        focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        input.on_event(focus);
+        CHECK(motors.left == 23456 && motors.right == 12345);
         input.rumble(0, 12345, 23456);
     }
     CHECK(!motors.left && !motors.right);  // the controllers closed
@@ -213,6 +314,17 @@ int main() {
         CHECK(input.connected_ports() == 1);  // the keyboard's alone
         CHECK(input.connection_id(1) == 0 && input.connection_id(0) == uint64_t(1) << 32);
     }
+    {
+        // Focus events still reach the keyboard when gamepad support did not start.
+        Input keyboard_only;
+        SDL_Event focus{};
+        focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+        keyboard_only.on_event(focus);
+        CHECK(!keyboard_only.focused());
+        focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        keyboard_only.on_event(focus);
+        CHECK(keyboard_only.focused());
+    }
     SDL_Quit();
 
     // The sound output: refused formats, a device missing at the start and
@@ -241,6 +353,13 @@ int main() {
         output.prepare_catch_up(480);
         output.push(samples, 480);
         CHECK(output.pushed() - pushed == 3360);
+        // Once the queue has played out, prime() puts the cushion back
+        // (silence, not counted as pushed); a full queue is left alone.
+        SDL_Delay(200);
+        output.prime();
+        CHECK(output.queued_frames() >= 1800 && output.queued_frames() <= 2880);
+        output.prime();
+        CHECK(output.queued_frames() <= 2880 && output.pushed() - pushed == 3360);
     }
     CHECK(!SDL_WasInit(SDL_INIT_AUDIO));
     if (failures) return 1;
