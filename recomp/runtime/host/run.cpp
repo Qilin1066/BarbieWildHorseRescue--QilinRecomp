@@ -465,6 +465,7 @@ int main(int argc, char** argv) {
         // The picture's shape: 4:3, or wider with the game's cameras widened (aspect.cpp).
         const float aspect = host::game_aspect_ratio(platform::aspect_ratio(settings, headless ? 0.0f : platform::Window::main_screen_aspect()));
         host::set_game_aspect(m, aspect, false);
+        host::set_game_draw_distance(m, settings.draw_distance, false);
         d3d.settings = &settings;
         d3d.settings_folder = qilin::utf8_path(data_folder);
         // The window: where there's no display, the game still runs and draws.

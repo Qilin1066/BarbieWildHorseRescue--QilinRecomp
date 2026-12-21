@@ -277,6 +277,34 @@ int main() {
         host::set_game_aspect(pm, 4.0f / 3.0f, true);  // back to 4:3: the build exactly
         for (uint32_t i = 0; i < 16; ++i) CHECK(get(kProjection + 4 * i) == built[i]);
     }
+    {
+        constexpr uint32_t near_addr = 0x28F884, far_addr = 0x28F888;
+        constexpr uint32_t projection = 0x28F5B0, viewport_z = 0x28F830 + 40;
+        std::vector<uint8_t> memory(0x290000);
+        rt::Context pc{};
+        pc.mem = memory.data();
+        pc.mem_size = uint32_t(memory.size());
+        const rt::Mem pm{pc.mem, pc.mem_size};
+        const auto put = [&](uint32_t a, float v) { rt::st32(pm, a, std::bit_cast<uint32_t>(v), 0); };
+        const auto get = [&](uint32_t a) { return std::bit_cast<float>(rt::ld32(pm, a, 0)); };
+        const auto make_projection = [&](float clip_far) {
+            const float q = clip_far / (clip_far - 40.0f);
+            put(projection + 40, q);
+            put(projection + 56, -q * 40.0f);
+            host::projection_built(pc);
+        };
+        put(viewport_z, 1.0f);
+        put(near_addr, 40.0f);
+        put(far_addr, 10000.0f);
+        make_projection(10000.0f);
+        host::set_game_draw_distance(pm, 16, true);
+        CHECK(get(far_addr) == 160000.0f && get(near_addr) == 40.0f);
+        CHECK(std::fabs(get(projection + 40) - 160000.0f / 159960.0f) < 1e-6f);
+        make_projection(160000.0f);
+        CHECK(get(far_addr) == 160000.0f);
+        host::set_game_draw_distance(pm, 1, true);
+        CHECK(get(far_addr) == 10000.0f && std::fabs(get(projection + 40) - 10000.0f / 9960.0f) < 1e-6f);
+    }
     host::set_regions({{0x11000, 0x14A840, "game"}});
     CHECK(host::describe(0x12345) == "game code at 00012345");
 

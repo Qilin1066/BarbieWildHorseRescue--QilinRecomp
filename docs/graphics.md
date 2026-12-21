@@ -93,6 +93,10 @@ The game plays its movies with Microsoft's XMV library, which is linked in its o
 3. Each mirror of the library's code that the run reaches, checked against this build before it is trusted (`SetVertexShader`, `SetRenderTarget`, `SetTransform`, `SetScreenSpaceOffset` and `SetTextureState_TexCoordIndex` have been).
 4. The game-specific parts of the sister project's file are this game's now (v0.13.0): the projection widened (below), the HUD placed (below), and no frame clock to replace (below). Nothing in `d3d.cpp` uses a sister-build address any more: the last two, the sister's frame clock and `SetPixelShaderConstant` (which this build doesn't have), are gone with `unlocated()`.
 
+### Draw distance
+
+The Display menu offers Original (1x), 2x, 4x, 8x and 16x. It extends the engine's far limit at `0x28F888`, used by the camera and object visibility tests, and updates the depth terms in the 3D projection.
+
 ### Widescreen: the engine's projection (v0.13.0)
 The engine keeps one camera's fields of view, both angles in radians: horizontal at `0x28F88C`, vertical at `0x28F890`, set by `0xF41E0 (fovX, fovY)`. The display start-up (`0xF16E0`) sets 70° and 52.5°, near 40 and far 10,000 (`0x28F884`, `0x28F888`), and the screen shape 4 × 3 through `0xF2F70`, which keeps the aspect, 4/3, at `0x28F8D8`. A caller that passes a vertical angle of 0 gets it from the horizontal one and that aspect: `2·atan(tan(fovX/2) / aspect)`. The callers (`0x2960A`, `0x84DDD`, `0x111764` and the start-up's `0xF20D8`) pass both angles from camera data.
 

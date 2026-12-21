@@ -13,11 +13,9 @@ The files are named `Wild Horse Rescue` (as the clone's `Play Wild Horse Rescue.
 
 ## What the player gives it
 
-An extracted disc: the folder holding `default.xbe` and the game's `Packages` and `Video` folders, made with extract-xiso, xdvdfs or `qilin extract <image> --out <folder>`. The Windows download takes the Xbox disc image (`.iso` or `.xiso`) too (`input=either`, `extract_disc_images=1` in its `game.txt`, as The Simpsons: Road Rage's): the launcher has the kit's `qilin extract` unpack it once, into the data folder's `discs/`, and that folder is the input from then on; the same image chosen again isn't unpacked again. The Linux and macOS downloads take the folder (`input=folder`).
+The desktop launcher takes an Xbox disc image (`.iso` or `.xiso`) or an extracted disc folder with `default.xbe` and the `Packages` and `Video` folders. For an image, the launcher uses `qilin extract` to unpack it into the data folder's `discs/` directory on first use. The game reads its files from the extracted folder.
 
-The runtime reads the game's files from that folder while it runs (`qilin_run <folder>`; `kernel_io.cpp` maps the disc onto it), so an image is always extracted first, once (588 MB, a second copy on the player's disk). Where the folder is asked for, `qilin identify` makes the image case plain: a folder holding an Xbox disc image, or the image itself, is named from the image's own `default.xbe` and told to be extracted, and a folder one level above the extracted disc is told which folder to choose.
-
-The launcher runs `qilin identify <folder> --json --build "Barbie Horse Adventures: Wild Horse Rescue (USA)"` (`recomp/src/identify.cpp`; on Windows with `--allow-disc-image`, which takes an image whole) when the disc is chosen and at every start:
+The launcher uses `qilin identify --allow-disc-image` to check the selected disc. The source command `qilin identify <folder> --json` also checks an extracted folder.
 
 | Exit | When | The message says |
 |---|---|---|

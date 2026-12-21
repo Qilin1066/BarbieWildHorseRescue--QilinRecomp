@@ -1667,6 +1667,7 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     const platform::Settings* s = d.config.settings;
     if (!s || (!settings_changed && d.aspect && d.swaps % 64)) return;
     const float screen = d.config.window ? d.config.window->screen_aspect() : 0.0f;
+    if (settings_changed) set_game_draw_distance(mem(c), s->draw_distance, true);
     const float aspect = game_aspect_ratio(platform::aspect_ratio(*s, screen));
     if (aspect != d.aspect) {
         set_game_aspect(mem(c), aspect, true);

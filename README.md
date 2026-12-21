@@ -21,11 +21,7 @@ An unchecked release is recognised by its certificate (title ID and game regions
 
 **Saves:** the game's saves are kept by the certificate's title ID (`hdd/partition1/UDATA/5655002a/` in the data folder), so a release with the same title ID uses the same save folder as the USA one. Whether it accepts the USA release's saves depends on its certificate's signature key, which the game signs its saves with: untested, as no other release's disc has been read. A release with another key would take the USA saves for damaged ones, so back the folder up before trying one.
 
-**What to choose:**
-- the Windows download: your Xbox disc image (`.iso` or `.xiso`), which the launcher extracts once on your computer with the download's own `qilin extract`, or the extracted disc folder;
-- Linux, macOS and the source: the extracted disc folder only, holding `default.xbe` and the `Packages` and `Video` folders (extract the image with extract-xiso, xdvdfs or `qilin extract <image> --out <folder>`). A disc image chosen there is named and told to be extracted.
-
-Nothing is uploaded.
+**What to choose:** on Windows, Linux and macOS, select your Xbox disc image (`.iso` or `.xiso`), its extracted folder, or the `default.xbe` in that folder. The folder contains `default.xbe` and the `Packages` and `Video` folders. The launcher extracts images once on your computer.
 
 **Make one from your own console:** dump your own disc (this repository has no dumping guide); [`docs/platforms.md`](docs/platforms.md#what-the-player-gives-it) says what the downloads take.
 
@@ -100,7 +96,7 @@ Each release on the [Releases page](https://github.com/Qilin1066/BarbieWildHorse
 | macOS 14.5 or later, Apple silicon or Intel | `BarbieWildHorseRescue--QilinRecomp-<version>-macos.dmg` | drag the app onto Applications and open it; the first time, Privacy & Security's **Open Anyway** |
 | Android 13 or newer, ARM64, Vulkan 1.3 | `BarbieWildHorseRescue--QilinRecomp-<version>-android.apk` | install it, choose your disc folder, tap **Build game** (**On Android**, below) |
 
-Then choose the folder you extracted your disc into (the one holding `default.xbe`, `Packages` and `Video`), or on Windows the disc image itself (`.iso` or `.xiso`, extracted once into the launcher's data folder), or drag either onto the window: it says straight away if it's another game, another release, or (on Linux and macOS) a disc image still to be extracted (with extract-xiso or xdvdfs). The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); [`docs/platforms.md`](docs/platforms.md) describes the downloads.
+Choose an Xbox disc image or its extracted folder, or drag either onto the window. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); [`docs/platforms.md`](docs/platforms.md) describes the downloads.
 
 ### On Android
 

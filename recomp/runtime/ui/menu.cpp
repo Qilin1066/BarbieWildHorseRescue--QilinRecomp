@@ -636,6 +636,18 @@ void Menu::display_page() {
     }
 
     ImGui::SeparatorText("Enhancements");
+    const auto distance_name = [](uint32_t distance) {
+        return distance == 1 ? std::string("Original (1x)") : std::to_string(distance) + "x";
+    };
+    if (ImGui::BeginCombo("Draw distance", distance_name(s_.draw_distance).c_str())) {
+        for (const uint32_t distance : {1u, 2u, 4u, 8u, 16u}) {
+            if (ImGui::Selectable(distance_name(distance).c_str(), s_.draw_distance == distance)) {
+                s_.draw_distance = distance;
+                changed();
+            }
+        }
+        ImGui::EndCombo();
+    }
     const uint32_t most = renderer_.max_anisotropy();
     if (most > 1) {
         const std::string label = s_.anisotropy <= 1 ? std::string("Off (the console's)") : std::to_string(s_.anisotropy) + "x";

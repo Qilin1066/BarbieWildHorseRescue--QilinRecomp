@@ -338,6 +338,8 @@ std::string settings_text(const Settings& s) {
          "performance_overlay = " << on(s.performance_overlay) << "\n"
          "# Texture filtering: 1 (the console's), 2, 4, 8 or 16.\n"
          "anisotropy = " << s.anisotropy << "\n"
+         "# World draw distance: 1 (original), 2, 4, 8 or 16.\n"
+         "draw_distance = " << s.draw_distance << "\n"
          "# texture_packs: PNG files named <width>x<height>_<hash>.png in\n"
          "# textures/load in the data folder (or in folders in it) are drawn in\n"
          "# their textures' place, at any size. dump_textures: every texture drawn\n"
@@ -469,6 +471,11 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 else ok = false;
             } else if (key == "low_latency") ok = read_bool(lv, &s.low_latency);
             else if (key == "performance_overlay") ok = read_bool(lv, &s.performance_overlay);
+            else if (key == "draw_distance") {
+                uint32_t asked = 0;
+                ok = read_uint(v, 1, 16, &asked) && (asked & (asked - 1)) == 0;
+                if (ok) s.draw_distance = asked;
+            }
             else if (key == "anisotropy") {
                 // 1, 2, 4, 8 or 16, as the menu offers (3 showed as "3x" with none chosen).
                 uint32_t asked = 0;
