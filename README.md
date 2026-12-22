@@ -8,6 +8,8 @@ A static recompilation of **Barbie Horse Adventures: Wild Horse Rescue** (Blitz 
 
 ## Your disc
 
+**Expanded disc inputs.** You can select an Xbox ISO or XISO, an extracted disc folder, or the `default.xbe` within it. The USA build is verified. European releases are recognized for identification and still need runtime verification.
+
 **Releases** (`recomp/src/build.hpp`, `kBuilds`):
 
 | Release | Title ID | Certificate regions | `default.xbe` | This port |
