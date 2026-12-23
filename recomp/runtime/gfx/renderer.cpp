@@ -4273,20 +4273,20 @@ void VulkanRenderer::ask_builder(const std::shared_ptr<Build>& b) {
     if (enough || builder_.workers.size() >= builder_.most) return;
     builder_.workers.emplace_back([this] {
         for (;;) {
-            std::shared_ptr<Build> b;
+            std::shared_ptr<Build> job;
             {
                 std::unique_lock<std::mutex> hold(builder_.lock);
                 ++builder_.idle;
                 builder_.wake.wait(hold, [&] { return builder_.stop || !builder_.queue.empty(); });
                 --builder_.idle;
                 if (builder_.stop) return;
-                b = builder_.queue.front();
+                job = builder_.queue.front();
                 builder_.queue.pop_front();
             }
-            const VkPipeline p = make_pipeline(b->key, b->vs, b->fs);
+            const VkPipeline p = make_pipeline(job->key, job->vs, job->fs);
             {
                 std::lock_guard<std::mutex> hold(builder_.lock);
-                b->made = p, b->done = true;
+                job->made = p, job->done = true;
             }
             builder_.done.notify_all();
         }

@@ -917,16 +917,17 @@ int main() {
         }
 #if !defined(_WIN32)
         // A real write failure is never success, and stays one through the
-        // flush, another write and the close.
+        // flush, another write and the close: /dev/full's ENOSPC is the
+        // game's "disk full" (STATUS_DISK_FULL), as kernel_io.cpp reports it.
         if (fs::exists("/dev/full")) {
             fs::create_directories(root / "hdd" / "partition3");
             fs::create_symlink("/dev/full", root / "hdd" / "partition3" / "full", ec);
             CHECK(g.call("NtOpenFile", {handle, 0xC0100000, g.attributes("\\Device\\Harddisk0\\Partition3\\full"), iosb, 0, 0x60}) == 0);
             const uint32_t full = g.u32(handle);
-            CHECK(g.call("NtWriteFile", {full, 0, 0, 0, iosb, text, 1, 0}) == 0xC0000022 && g.u32(iosb + 4) == 0);
-            CHECK(g.call("NtFlushBuffersFile", {full, iosb}) == 0xC0000022);
-            CHECK(g.call("NtWriteFile", {full, 0, 0, 0, iosb, text, 1, 0}) == 0xC0000022);
-            CHECK(g.call("NtClose", {full}) == 0xC0000022);
+            CHECK(g.call("NtWriteFile", {full, 0, 0, 0, iosb, text, 1, 0}) == 0xC000007F && g.u32(iosb + 4) == 0);
+            CHECK(g.call("NtFlushBuffersFile", {full, iosb}) == 0xC000007F);
+            CHECK(g.call("NtWriteFile", {full, 0, 0, 0, iosb, text, 1, 0}) == 0xC000007F);
+            CHECK(g.call("NtClose", {full}) == 0xC000007F);
         }
 #endif
         g.put32(off, 0);
