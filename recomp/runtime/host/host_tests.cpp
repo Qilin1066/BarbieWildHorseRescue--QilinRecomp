@@ -802,7 +802,20 @@ int main() {
         CHECK(fs::file_size(history / "1.bin") == 2);  // made before the change, with no wait for the thread
         change_save(0);
         host::finish_file_work();
-        CHECK(fs::file_size(history / "2.bin") == 2 && fs::exists(history / "1.bin"));
+        // The same bytes again make no new copy: the older, different ones
+        // aren't pushed out by five copies of one save.
+        CHECK(fs::file_size(history / "1.bin") == 2 && !fs::exists(history / "2.bin"));
+        // What a publication cut short left (its staged copy) is put back in
+        // the history at the next save, before that save's own copy.
+        fs::create_directories(history / ".history-1-0");
+        std::ofstream(history / ".history-1-0" / "incoming.bin", std::ios::binary) << "77";
+        change_save(0);
+        host::finish_file_work();
+        CHECK(!fs::exists(history / ".history-1-0"));
+        std::getline(std::ifstream(history / "2.bin", std::ios::binary), kept);
+        CHECK(kept == "77");
+        std::getline(std::ifstream(history / "1.bin", std::ios::binary), kept);
+        CHECK(kept == "66");
         fs::remove_all(root / "hdd" / "save-history");
 
         CHECK(g.call("NtOpenFile", {handle, 0xC0100000, save_name, iosb, 0, 0x60}) == 0);

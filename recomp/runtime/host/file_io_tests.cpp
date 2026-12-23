@@ -64,5 +64,10 @@ int main() {
           "a nonempty write requires a buffer");
     check(io::write(file, offset, nullptr, 0) && file.str() == "oXdnew",
           "an empty write never reads a buffer");
+    check(io::room_to_replace(1000, 1000 + 64 * 1024) && !io::room_to_replace(1000, 999 + 64 * 1024) && !io::room_to_replace(0, 100),
+          "a save is rewritten only where its bytes and the file system's margin fit");
+    check(io::failed_at_once(0xC0000011u) && io::failed_at_once(0xC000007Fu) && !io::failed_at_once(0) &&
+              !io::failed_at_once(0x80000005u) && !io::failed_at_once(0x40000000u),
+          "only an error status counts as a request refused at once (no completion APC)");
     return failures ? 1 : 0;
 }

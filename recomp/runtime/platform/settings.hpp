@@ -120,6 +120,13 @@ void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uin
 
 Settings default_settings();
 void default_keys(Settings& s);  // the keyboard's controls back to the defaults (docs/input.md)
+// The menu's pages, each back to its defaults: the controls (the keys, the
+// controller's buttons, rumble and the dead zone), the display (but not full
+// screen, which is the window's to switch) and the game's, the sound and the
+// language.
+void default_controls(Settings& s);
+void default_display(Settings& s);
+void default_game(Settings& s);
 // The controller's control `from` now presses `c`; the control it pressed
 // before (if any) takes what pressed `c`, so the two are exchanged.
 void bind_pad(Settings& s, Control c, Control from);

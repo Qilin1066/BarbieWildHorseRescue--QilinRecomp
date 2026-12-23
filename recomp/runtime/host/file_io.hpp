@@ -38,6 +38,20 @@ inline uint64_t write_offset(WriteAccess access, uint64_t requested) {
     return access == WriteAccess::AppendOnly ? kAppendOffset : requested;
 }
 
+// Whether a disk with `available` bytes free has room for a save of `size`
+// bytes to be written again (its history copy first, then the new bytes),
+// with a margin for the file system's own records: a save truncated on a
+// disk without that room was left empty when its bytes then didn't fit.
+inline bool room_to_replace(uint64_t size, uint64_t available) {
+    constexpr uint64_t margin = 64 * 1024;
+    return available >= margin && available - margin >= size;
+}
+
+// Whether an NTSTATUS failed outright (severity "error"): a call that fails
+// at once queues no completion APC, as the I/O manager queues one only for
+// a request it accepted.
+inline bool failed_at_once(uint32_t status) { return (status >> 30) == 3; }
+
 inline bool flush(std::ostream& stream) {
     // A preceding read may have reached EOF; that is not a flush failure.
     if (stream.eof() && !stream.bad()) stream.clear();

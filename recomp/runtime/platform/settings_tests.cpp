@@ -15,6 +15,8 @@
 #include "file_store.hpp"
 #include "path.hpp"
 #include "settings.hpp"
+#include "ui/menu_scale.hpp"
+#include "window_place.hpp"
 
 using namespace qilin::platform;
 
@@ -358,6 +360,66 @@ int main() {
         // "a = b" alone: B's control takes A's button, as the menu would, so
         // no button is left unbound and none presses two controls.
         CHECK(notes.size() == 2 && bad.pad[kCtlA] == kCtlB && bad.pad[kCtlB] == kCtlA);
+    }
+    {
+        // The other INI convention's comments: a whole line, after a value
+        // and after a section's name; not in the keys' lists, where ';' is a
+        // key, nor inside a quoted device name.
+        std::vector<std::string> notes;
+        const Settings t = parse_settings("; a comment\n[display] ; the picture\nvsync = off ; no tearing\nsharpness = 40;x\n"
+                                          "[controls]\na = \";\", Space\n[sound]\ndevice = \"Desk ; Speakers\" ; ours\n",
+                                          notes);
+        CHECK(!t.vsync && t.keys[kCtlA].size() == 2 && t.keys[kCtlA][0] == ";" && t.sound_device == "Desk ; Speakers");
+        CHECK(notes.size() == 1);  // "40;x" (no space before the ';'): not a number
+        Settings named;
+        named.sound_device = "Desk ; Speakers";
+        CHECK(parse_settings(settings_text(named), notes).sound_device == "Desk ; Speakers");  // written quoted, read back whole
+    }
+    {
+        // Each page of the menu back to its defaults, and only its own.
+        Settings t = default_settings();
+        t.vsync = false, t.draw_distance = 4, t.anisotropy = 16, t.fullscreen = true, t.volume = 10, t.rumble = false, t.language = 3;
+        t.keys[kCtlA] = {"Q"};
+        bind_pad(t, kCtlA, kCtlB);
+        Settings d = t;
+        default_display(d);
+        CHECK(d.vsync && d.draw_distance == 1 && d.anisotropy == 1 && d.fullscreen && d.volume == 10 && !d.rumble);
+        d = t;
+        default_controls(d);
+        CHECK(d.rumble && d.keys[kCtlA] == default_settings().keys[kCtlA] && d.pad == default_pad_map() && !d.vsync && d.volume == 10);
+        d = t;
+        default_game(d);
+        CHECK(d.volume == 100 && d.language == 1 && !d.vsync && !d.rumble);
+        // The Original comparison draws as far as the console, and gives the distance back after.
+        set_original_display(t, true);
+        CHECK(t.draw_distance == 1);
+        set_original_display(t, false);
+        CHECK(t.draw_distance == 4);
+    }
+    {
+        // The menu's text: never wider than about 70 characters fit, never
+        // smaller than the system's own on a scaled display.
+        using qilin::ui::menu_scale;
+        CHECK(menu_scale(1280, 720, 1) == 1.25f);
+        CHECK(menu_scale(640, 1400, 1) <= 640.0f / 490.0f);  // tall and narrow: by its width
+        CHECK(menu_scale(1280, 720, 2) == 2.0f);             // a 200% display
+        CHECK(menu_scale(100, 100, 1) == 0.75f);
+    }
+    {
+        // The window's place: read back as written, refused when it can't be one,
+        // and moved onto a screen when its own has gone or changed.
+        const WindowPlace p{{100, 80, 800, 600}, true};
+        CHECK(parse_place(place_text(p)) == p);
+        CHECK(!parse_place("1 2 3 4 normal") && !parse_place("x") && !parse_place("0 0 800 600 sideways"));
+        const PlaceRect screens[] = {{0, 0, 1920, 1040}, {1920, 0, 1280, 984}};
+        CHECK(fit_place({100, 80, 800, 600}, screens) == (PlaceRect{100, 80, 800, 600}));     // whole on the first
+        CHECK(fit_place({1800, 80, 800, 600}, screens) == (PlaceRect{1800, 80, 800, 600}));   // across the two
+        const PlaceRect gone = fit_place({5000, 80, 800, 600}, screens);                      // its screen unplugged
+        CHECK(gone.x >= 0 && gone.x + gone.w <= 1920 && gone.y >= 0 && gone.w == 800);
+        const PlaceRect big = fit_place({1920, 0, 2560, 1440}, screens);                      // larger than its screen now
+        CHECK(big.x >= 1920 && big.x + big.w <= 3200 && big.h <= 984);
+        const PlaceRect up = fit_place({100, -500, 800, 600}, screens);                       // its title bar out of reach
+        CHECK(up.y >= 0);
     }
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

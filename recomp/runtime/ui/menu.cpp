@@ -17,6 +17,7 @@
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_vulkan.h"
 #include "input.hpp"
+#include "menu_scale.hpp"
 #include "path.hpp"
 #include "window.hpp"
 
@@ -34,16 +35,58 @@ std::string key_label(const std::string& scancode_name) {
     const SDL_Scancode scancode = SDL_GetScancodeFromName(scancode_name.c_str());
     if (scancode == SDL_SCANCODE_UNKNOWN) return scancode_name;
     const char* name = SDL_GetKeyName(SDL_GetKeyFromScancode(scancode, SDL_KMOD_NONE, false));
-    return name && *name ? std::string(name) : scancode_name;
+    if (!name || !*name) return scancode_name;
+    // A letter the menu's font doesn't have (a Russian or Greek layout's: all
+    // of them showed as "?", the same for every key): the key's place on a
+    // US keyboard instead.
+    if (ImGui::GetCurrentContext())
+        if (const auto& fonts = ImGui::GetIO().Fonts->Fonts; !fonts.empty()) {
+            const char* p = name;
+            while (const Uint32 c = SDL_StepUTF8(&p, nullptr))
+                if (c > 0xFFFF || !fonts[0]->IsGlyphInFont(ImWchar(c))) return scancode_name;
+        }
+    return name;
+}
+
+// The next item on the last one's line if `width` more fits there, else on
+// the next line (it ran off the right of a narrow window).
+void beside(float width) {
+    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width <= right) ImGui::SameLine();
+}
+float button_width(const char* label) { return ImGui::CalcTextSize(label, nullptr, true).x + 2 * ImGui::GetStyle().FramePadding.x; }
+// A radio button's or checkbox's: its square and its label.
+float box_width(const char* label) { return ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(label, nullptr, true).x; }
+
+// Greyed text, wrapped at the window's edge (TextDisabled ran off it).
+void dim(const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+}
+// The same about the item before, beside it where it fits.
+void dim_beside(const char* text) {
+    beside(ImGui::CalcTextSize(text).x);
+    dim(text);
+}
+void warn(const std::string& text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.85f, 0.4f, 1));
+    ImGui::TextWrapped("%s", text.c_str());
+    ImGui::PopStyleColor();
 }
 
 VkFormat g_format = VK_FORMAT_UNDEFINED;  // the window's, which ImGui's pipeline info points at while it lives
+ImGui_ImplVulkan_PipelineInfo g_main_pipeline{};  // as given at the start, made again for a new format
 
 void check_vk(VkResult r) {
     if (r != VK_SUCCESS) std::fprintf(stderr, "qilin: Vulkan error %d in the settings menu\n", int(r));
 }
 
+#if defined(__ANDROID__)
+constexpr const char* kHint = "Back (controller: Back + Start): settings";
+#else
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
+#endif
 
 struct Language {
     uint32_t value;
@@ -56,13 +99,18 @@ struct Language {
 constexpr Language kLanguages[] = {{1, "English"}, {3, "Deutsch"}, {4, "Fran\xc3\xa7" "ais"}, {5, "Espa\xc3\xb1ol"}, {6, "Italiano"}};
 
 void apply_menu_size(SDL_Window* window) {
-    int height = 0;
-    if (!SDL_GetWindowSize(window, nullptr, &height) || height <= 0) return;
-    const float scale = std::clamp(float(height) / 720.0f, 1.0f, 3.0f) * 1.25f;
+    int width = 0, height = 0;
+    if (!SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0) return;
+    // The display's own scale, less what the window's units already have of it (macOS, Wayland).
+    const float shown = SDL_GetWindowDisplayScale(window), density = SDL_GetWindowPixelDensity(window);
+    const float scale = menu_scale(float(width), float(height), shown > 0 && density > 0 ? shown / density : 1.0f);
     auto& current = ImGui::GetStyle();
     if (current.FontScaleMain == scale) return;
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
+    // The explanations beside the settings: ImGui's grey for them was hard to
+    // read over a bright picture showing through.
+    style.Colors[ImGuiCol_TextDisabled] = ImVec4(0.72f, 0.72f, 0.72f, 1.0f);
     style.ScaleAllSizes(scale);
     style.FontScaleMain = scale;
     current = style;
@@ -104,6 +152,7 @@ Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings
     info.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
     info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &g_format;
     info.CheckVkResultFn = check_vk;
+    g_main_pipeline = info.PipelineInfoMain;
     if (!ImGui_ImplVulkan_Init(&info)) return;
     vulkan_backend_ = true;
     ok_ = true;
@@ -120,6 +169,18 @@ Menu::~Menu() {
     if (sdl_backend_) ImGui_ImplSDL3_Shutdown();
     if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
 }
+
+namespace {
+// Android's Back, which the window keeps from ending the game (window.cpp):
+// it opens and closes the menu, as Esc does.
+bool android_back([[maybe_unused]] const SDL_Event& e) {
+#if defined(__ANDROID__)
+    return e.key.key == SDLK_AC_BACK;
+#else
+    return false;
+#endif
+}
+}  // namespace
 
 void Menu::changed() {
     if (apply_) apply_(s_);
@@ -224,7 +285,7 @@ bool Menu::handle(const SDL_Event& e) {
             // Give an active editor or popup the first chance to handle Escape.
             if (e.key.key == SDLK_ESCAPE && open_ &&
                 (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) break;
-            if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE)) {
+            if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE || android_back(e))) {
                 toggle();
                 return true;
             }
@@ -255,9 +316,7 @@ bool Menu::handle(const SDL_Event& e) {
     if (!open_) return false;
     // F11 and Alt+Enter switch full screen with the menu up too, as its
     // Full screen entry says (the window does it: window.cpp).
-    if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
-        (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT))))
-        return false;
+    if (platform::Window::fullscreen_keys(e)) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP:
@@ -279,6 +338,8 @@ void Menu::toggle() {
         return;
     }
     open_ = true;
+    nav_busy_ = true;  // (the press that opened it isn't also B or a shoulder button's)
+    window_.keep_pointer(true);  // (hidden over the game while the mouse rests: window.cpp)
     focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
     hint_until_ = 0;
     ImGui::GetIO().ClearEventsQueue();
@@ -293,7 +354,9 @@ void Menu::close() {
     if (!platform::save_settings(folder_, s_))
         settings_not_saved();
     if (open_) ImGui::SetWindowFocus(nullptr);
+    if (open_) platform::hold_until_released();  // the press that closed it isn't also the game's
     open_ = peek_ = false;
+    window_.keep_pointer(false);
     preview_input_.clear();
     capture_ = -1;
     note_.clear();
@@ -323,8 +386,26 @@ void Menu::tick() {
     // ImGui's textures, uploaded by the last frame's overlay at its present
     // (on the render thread), stay as they are until that's done.
     if (std::exchange(textures_waiting_, false)) renderer_.finish_overlay();
+    // The window's image format changed (another monitor, HDR switched): the
+    // menu's pipeline, made for the old one, is made again for it; drawn
+    // with the old, the menu showed nothing from then on. The last frame's
+    // overlay is done with it first.
+    if (const auto format = VkFormat(renderer_.window_format()); format != VK_FORMAT_UNDEFINED && format != g_format) {
+        renderer_.finish_overlay();
+        gfx::Overlay o;
+        if (renderer_.overlay(o)) vkDeviceWaitIdle(static_cast<VkDevice>(o.device));
+        g_format = format;
+        ImGui_ImplVulkan_PipelineInfo main = g_main_pipeline;
+        main.PipelineRenderingCreateInfo.pColorAttachmentFormats = &g_format;
+        ImGui_ImplVulkan_CreateMainPipeline(&main);
+    }
     ImGui_ImplVulkan_NewFrame();
     apply_menu_size(window_.sdl());
+    // The pointer is ImGui's to show while the menu is up; otherwise the
+    // window hides it once the mouse rests (the backend showed it again at
+    // every frame of the hint or the frame times).
+    if (open_ && !peek_) ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+    else ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     ImGui_ImplSDL3_NewFrame();
     if (!((SDL_GetWindowFlags(window_.sdl()) & SDL_WINDOW_INPUT_FOCUS)) || peek_ || preview_input_.waiting() ||
         (capture_ >= 0 && capture_pad_) || pad_quiet_)
@@ -412,7 +493,9 @@ void Menu::draw_frame_times() {
         ImGui::Text("worst %.1f ms", s.worst_ms);
         std::array<float, 240> samples;
         const auto recent = frame_times_.recent(samples);
-        ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, 50.0f, ImVec2(240.0f, 48.0f));
+        // (Sized with the text: a fixed 240 by 48 was a sliver beside it at 4K.)
+        ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, 50.0f,
+                         ImVec2(15.0f * ImGui::GetFontSize(), 3.0f * ImGui::GetFontSize()));
     }
     for (const std::string& line : frame_details_) ImGui::TextUnformatted(line.c_str());
     ImGui::End();
@@ -425,7 +508,10 @@ void Menu::draw_hint() {
     ImGui::Begin("##hint", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    // (A capture's or a file's path can be longer than the window is wide.)
+    ImGui::PushTextWrapPos(std::max(ImGui::GetFontSize() * 8, vp->WorkSize.x - 48));
     ImGui::TextUnformatted(SDL_GetTicks() < banner_until_ ? banner_.c_str() : kHint);
+    ImGui::PopTextWrapPos();
     ImGui::End();
 }
 
@@ -439,7 +525,9 @@ void Menu::draw_menu() {
     // (ToyCommander issue 11). So it is focused at the first frame of every visit.
     if (std::exchange(focus_next_, false)) ImGui::SetNextWindowFocus();
     ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextUnformatted("Barbie Horse Adventures: Wild Horse Rescue - settings (the game is paused)");
+    const bool gamepad = (ImGui::GetIO().BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
+    ImGui::TextWrapped(gamepad ? "Barbie Horse Adventures: Wild Horse Rescue - settings (the game is paused; shoulder buttons: pages, B: close)"
+                               : "Barbie Horse Adventures: Wild Horse Rescue - settings (the game is paused)");
     // Close and Quit, top right on every page, as in the other recomps.
     const ImGuiStyle& st = ImGui::GetStyle();
     const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x +
@@ -455,7 +543,9 @@ void Menu::draw_menu() {
     if (ImGui::Button("Quit the game")) ImGui::OpenPopup("Quit the game?");
     if (ImGui::BeginPopupModal("Quit the game?", nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        ImGui::PushTextWrapPos(std::min(ImGui::GetFontSize() * 45.0f, vp->WorkSize.x * 0.85f));
         ImGui::TextUnformatted("Quit Wild Horse Rescue? Progress since the game last saved is lost.");
+        ImGui::PopTextWrapPos();
         if (ImGui::Button("Keep playing") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
             ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
             ImGui::CloseCurrentPopup();
@@ -468,24 +558,47 @@ void Menu::draw_menu() {
         }
         ImGui::EndPopup();
     }
+    // A controller alone: B closes the menu, as Start does, and the shoulder
+    // buttons turn its pages (from a page's foot its tabs were dozens of
+    // presses up), when they aren't a popup's, a list's or a value's.
+    static constexpr std::pair<const char*, void (Menu::*)()> kPages[] = {
+        {"Controls", &Menu::controls_page}, {"Display", &Menu::display_page}, {"Game", &Menu::game_page}};
+    constexpr int kPageCount = int(std::size(kPages));
+    if (gamepad && !nav_busy_ && capture_ < 0) {
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) close_asked_ = true;
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) want_page_ = (page_ + 1) % kPageCount;
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) want_page_ = (page_ + kPageCount - 1) % kPageCount;
+    }
+    const int want = std::exchange(want_page_, -1);
     ImGui::Separator();
-    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.45f);
+    // The note's room, at the foot: beside the settings' top it was out of
+    // view from the rows it's about, and one line, cut off at the side.
+    const float note_height =
+        note_.empty() ? 0.0f : ImGui::CalcTextSize(note_.c_str(), nullptr, false, ImGui::GetContentRegionAvail().x).y + 2 * st.ItemSpacing.y;
     if (ImGui::BeginTabBar("pages")) {
-        if (ImGui::BeginTabItem("Controls")) {
-            controls_page();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Display")) {
-            display_page();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Game")) {
-            game_page();
+        for (int k = 0; k < kPageCount; ++k) {
+            if (!ImGui::BeginTabItem(kPages[k].first, nullptr, want == k ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None)) continue;
+            if (page_ != k) {
+                // What was said or waited for was the last page's: a key set
+                // from there was taken unseen by the next one pressed here.
+                page_ = k;
+                note_.clear();
+                capture_ = -1;
+            }
+            // Each page scrolls by itself, with a bar to say there's more and
+            // to drag (a touch screen has no wheel); Close stays in view.
+            if (ImGui::BeginChild(kPages[k].first, ImVec2(0, -note_height), ImGuiChildFlags_NavFlattened)) {
+                ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.45f);
+                (this->*kPages[k].second)();
+                ImGui::PopItemWidth();
+            }
+            ImGui::EndChild();
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
     }
-    ImGui::PopItemWidth();
+    if (!note_.empty()) warn(note_);
+    nav_busy_ = ImGui::IsAnyItemActive() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) || capture_ >= 0 || pad_quiet_;
     ImGui::End();
 }
 
@@ -507,8 +620,7 @@ void Menu::aspect_combo() {
             if (ImGui::Selectable(k.name, k.w == s_.aspect_w && k.h == s_.aspect_h)) s_.aspect_w = k.w, s_.aspect_h = k.h, changed();
         ImGui::EndCombo();
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("(wider: more at the sides)");
+    dim_beside("(wider: more at the sides)");
 
     // The render resolution, with the size it gives at the shape shown.
     const float aspect = renderer_.picture().aspect;
@@ -520,7 +632,9 @@ void Menu::aspect_combo() {
         return std::to_string(640 * sx) + "x" + std::to_string(480 * sy);
     };
     const std::string now = std::to_string(640 * renderer_.resolution_scale_x()) + "x" + std::to_string(480 * renderer_.resolution_scale_y());
-    const std::string names[5] = {"Auto (the window's size: " + now + ")", "1x, " + size_of(1) + " (the original)", "2x, " + size_of(2),
+    // (The size in use is auto's only while auto is chosen: with 2x chosen,
+    // auto's entry named 2x's size as the window's.)
+    const std::string names[5] = {s_.resolution ? std::string("Auto (the window's size)") : "Auto (the window's size: " + now + ")", "1x, " + size_of(1) + " (the original)", "2x, " + size_of(2),
                                   "3x, " + size_of(3), "4x, " + size_of(4)};
     {
         static const char* const kHud[] = {"At the screen's edges", "In the middle 4:3 (as on a 4:3 TV)", "Stretched (as the game draws it)"};
@@ -558,9 +672,9 @@ void Menu::display_page() {
     int scaling = int(s_.scaling);
     bool any = false;
     any |= ImGui::RadioButton("Whole multiples (sharpest)", &scaling, int(platform::Settings::Scaling::Integer));
-    ImGui::SameLine();
+    beside(box_width("Fit (keeps its shape)"));
     any |= ImGui::RadioButton("Fit (keeps its shape)", &scaling, int(platform::Settings::Scaling::Fit));
-    ImGui::SameLine();
+    beside(box_width("Fill the window"));
     any |= ImGui::RadioButton("Fill the window", &scaling, int(platform::Settings::Scaling::Stretch));
     if (any) s_.scaling = platform::Settings::Scaling(scaling), changed();
     if (ImGui::Checkbox("Smooth (bilinear; off: sharp pixels)", &s_.smooth)) changed();
@@ -575,27 +689,24 @@ void Menu::display_page() {
             if (s_.fsr3 != Fsr3::Off) s_.fsr3_mode = s_.fsr3;  // kept for the file while it's off
             changed();
         }
-        ImGui::SameLine();
-        ImGui::TextDisabled(aa >= 3   ? "(the 3D scene smoothed over frames, drawn smaller and upscaled)"
-                            : aa == 2 ? "(the 3D scene smoothed over frames)"
-                                      : "(smooths jagged edges; with a higher render resolution, smoother still)");
+        dim_beside(aa >= 3   ? "(the 3D scene smoothed over frames, drawn smaller and upscaled)"
+                   : aa == 2 ? "(the 3D scene smoothed over frames)"
+                             : "(smooths jagged edges; with a higher render resolution, smoother still)");
         if (s_.fsr3 != Fsr3::Off) {
             if (ImGui::Checkbox("FSR 3 frame generation", &s_.fsr3_fg)) changed();
-            ImGui::SameLine();
-            ImGui::TextDisabled("(a frame made between each two; best with vsync)");
+            dim_beside("(a frame made between each two; best with vsync)");
         }
     }
     if (ImGui::Checkbox("AMD FSR 1 upscaling", &s_.fsr)) changed();
-    ImGui::SameLine();
-    ImGui::TextDisabled(s_.scaling == platform::Settings::Scaling::Integer ? "(not at whole multiples)"
-                                                                           : "(where the picture is shown larger than it's drawn)");
+    dim_beside(s_.scaling == platform::Settings::Scaling::Integer ? "(not at whole multiples)"
+                                                                  : "(where the picture is shown larger than it's drawn)");
     if (s_.fsr || s_.fsr3 != platform::Settings::Fsr3::Off) {  // FSR 1's and FSR 3's
         int sharp = int(s_.sharpness);
         if (ImGui::SliderInt("FSR sharpness", &sharp, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.sharpness = uint32_t(sharp), changed();
     }
     int look = int(s_.look);
     any = ImGui::RadioButton("Plain", &look, int(platform::Settings::Look::Plain));
-    ImGui::SameLine();
+    beside(box_width("CRT television"));
     any |= ImGui::RadioButton("CRT television", &look, int(platform::Settings::Look::Crt));
     if (any) s_.look = platform::Settings::Look(look), changed();
     if (s_.look == platform::Settings::Look::Crt) {
@@ -612,8 +723,7 @@ void Menu::display_page() {
     if (ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency)) changed();
     if (ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay)) changed();
     if (ImGui::Button("Look at the picture")) peek_ = true;
-    ImGui::SameLine();
-    ImGui::TextDisabled("(any key or button comes back)");
+    dim_beside("(any key or button comes back)");
 
     ImGui::SeparatorText("HUD");
     {
@@ -626,13 +736,12 @@ void Menu::display_page() {
             if (ImGui::SliderInt("Horizontal inset", &x, 0, 25, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_x = uint32_t(x), changed();
             if (ImGui::SliderInt("Vertical inset", &y, 0, 25, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_y = uint32_t(y), changed();
         }
-        if (ImGui::Button("Reset to original")) {
+        if (ImGui::Button("HUD back to the original")) {
             s_.hud_placement = platform::Settings::HudPlacement::Original;
             s_.hud_inset_x = s_.hud_inset_y = 0;
             changed();
         }
-        ImGui::TextDisabled("Corner HUD groups move together; central messages stay centred.");
-        ImGui::TextDisabled("Placement updates when play resumes.");
+        dim("Corner HUD groups move together; central messages stay centred. Placement updates when play resumes.");
     }
 
     ImGui::SeparatorText("Enhancements");
@@ -650,31 +759,39 @@ void Menu::display_page() {
     }
     const uint32_t most = renderer_.max_anisotropy();
     if (most > 1) {
-        const std::string label = s_.anisotropy <= 1 ? std::string("Off (the console's)") : std::to_string(s_.anisotropy) + "x";
+        // (A setting past this GPU's most is used at that: 16x on an 8x GPU
+        // showed "16x" with no entry of the list chosen.)
+        const uint32_t chosen = std::min(s_.anisotropy, most);
+        const std::string label = chosen <= 1 ? std::string("Off (the console's)") : std::to_string(chosen) + "x";
         if (ImGui::BeginCombo("Anisotropic filtering", label.c_str())) {
             for (uint32_t level = 1; level <= most; level *= 2)
-                if (ImGui::Selectable(level == 1 ? "Off (the console's)" : (std::to_string(level) + "x").c_str(), s_.anisotropy == level))
+                if (ImGui::Selectable(level == 1 ? "Off (the console's)" : (std::to_string(level) + "x").c_str(), chosen == level))
                     s_.anisotropy = level, changed();
             ImGui::EndCombo();
         }
     } else {
-        ImGui::TextDisabled("Anisotropic filtering: this GPU doesn't have it.");
+        dim("Anisotropic filtering: this GPU doesn't have it.");
     }
     if (ImGui::Checkbox("Texture packs", &s_.texture_packs)) changed();
-    ImGui::SameLine();
+    beside(button_width("Reload"));
     if (ImGui::Button("Reload")) reload_textures_ = true;
-    ImGui::SameLine();
+    beside(box_width("Save the textures drawn"));
     if (ImGui::Checkbox("Save the textures drawn", &s_.dump_textures)) changed();
-    ImGui::TextDisabled("(textures/load and textures/dump in the data folder: <width>x<height>_<hash>.png)");
+    dim("(textures/load and textures/dump in the data folder: <width>x<height>_<hash>.png)");
     ImGui::SeparatorText("Graphics device");
-    ImGui::TextDisabled("In use: %s.", renderer_.device_name().c_str());
+    dim(("In use: " + renderer_.device_name() + ".").c_str());
+    ImGui::Separator();
+    if (confirmed_button("This page back to the defaults", "Every setting on this page but full screen goes back to its default.", "Reset")) {
+        platform::default_display(s_);
+        changed();
+    }
 }
 
 void Menu::controls_page() {
     ImGui::SeparatorText("Controllers");
     int n = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
-    if (n == 0) ImGui::TextDisabled("None connected: the keyboard plays controller 1.");
+    if (n == 0) dim("None connected: the keyboard plays controller 1.");
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetGamepadNameForID(ids[i]);
         ImGui::BulletText("%s", name ? name : "A controller");
@@ -688,14 +805,12 @@ void Menu::controls_page() {
     }
     int zone = int(s_.stick_deadzone);
     if (ImGui::SliderInt("Stick dead zone", &zone, 0, 50, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.stick_deadzone = uint32_t(zone), changed();
-    ImGui::SameLine();
-    ImGui::TextDisabled("(0: the game's own only)");
+    dim_beside("(0: the game's own only)");
     ImGui::SeparatorText("Keys and buttons");
     ImGui::TextWrapped("Controllers use the Xbox controller's layout (Black and White are the shoulder buttons). "
                        "The keyboard is controller 1; click a control's Add to give it a key, right-click a key to remove it. "
                        "Click a control's controller button, then press the button, trigger or stick direction to use instead "
                        "(the two exchange places).");
-    if (!note_.empty()) ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), "%s", note_.c_str());
     if (ImGui::BeginTable("keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
         const float width = ImGui::GetContentRegionAvail().x;
         ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthFixed, width * 0.25f);
@@ -746,14 +861,15 @@ void Menu::controls_page() {
         }
         ImGui::EndTable();
     }
-    if (ImGui::Button("Back to the defaults")) {
-        platform::default_keys(s_);
-        s_.pad = platform::default_pad_map();
+    // (Asked first: one press of it lost every key and button set by hand.)
+    if (confirmed_button("This page back to the defaults", "Every key, controller button, rumble and the dead zone go back to their defaults.",
+                         "Reset")) {
+        platform::default_controls(s_);
         capture_ = -1, capture_pad_ = false;  // a binding under way would land on top of the defaults
         note_.clear();
         changed();
     }
-    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen.");
+    dim("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen.");
 }
 
 void Menu::game_page() {
@@ -763,7 +879,7 @@ void Menu::game_page() {
     if (ImGui::Checkbox("Mute when another window has the focus", &s_.mute_unfocused)) changed();
     static const char* kChannels[] = {"The device's own (5.1 where it has six speakers)", "Stereo", "5.1"};
     int channels = s_.channels == 2 ? 1 : s_.channels == 6 ? 2 : 0;
-    if (ImGui::Combo("Sound output (from the next start)", &channels, kChannels, 3)) s_.channels = channels == 1 ? 2 : channels == 2 ? 6 : 0;
+    if (ImGui::Combo("Sound output (from the next start)", &channels, kChannels, 3)) s_.channels = channels == 1 ? 2 : channels == 2 ? 6 : 0, changed();
     // The playback device: the system's default (followed when it changes:
     // a controller with a headset socket, a streaming app or a monitor can
     // take the default over while the game runs), or one by name.
@@ -780,7 +896,7 @@ void Menu::game_page() {
         if (l.value == s_.language) current = l.name;
     if (ImGui::BeginCombo("Language (from the next start)", current)) {
         for (const Language& l : kLanguages)
-            if (ImGui::Selectable(l.name, l.value == s_.language)) s_.language = l.value;
+            if (ImGui::Selectable(l.name, l.value == s_.language)) s_.language = l.value, changed();
         ImGui::EndCombo();
     }
 
@@ -789,6 +905,30 @@ void Menu::game_page() {
                        QILIN_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT).");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(platform::settings_file(folder_)).c_str());
+    ImGui::Separator();
+    if (confirmed_button("This page back to the defaults", "The volume, the sound's output and device and the language go back to their defaults.",
+                         "Reset")) {
+        platform::default_game(s_);
+        changed();
+    }
+}
+
+// A button whose act is asked about first, in a popup beside it (Cancel
+// chosen at first, for a controller's next press): true once it's confirmed.
+bool Menu::confirmed_button(const char* label, const char* what, const char* yes) {
+    if (ImGui::Button(label)) ImGui::OpenPopup(label);
+    bool confirmed = false;
+    if (ImGui::BeginPopup(label)) {
+        ImGui::PushTextWrapPos(ImGui::GetMainViewport()->WorkSize.x * 0.7f);
+        ImGui::TextUnformatted(what);
+        ImGui::PopTextWrapPos();
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (ImGui::Button(yes)) confirmed = true, ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    return confirmed;
 }
 
 }  // namespace qilin::ui

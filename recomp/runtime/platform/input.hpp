@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -82,6 +83,15 @@ public:
     // the game last asked for, as its XInputSetState still holds it. Focus
     // lost and regained, and rumble turned off and on, do the same by themselves.
     void stop_rumble();
+    // SDL's rumble lasts at most about 65 s: a rumble the game set once and
+    // left (as XInput's motors run until changed) is asked for again before
+    // then (the window's pump calls this).
+    void keep_rumbling();
+    // Mappings for controllers SDL doesn't know as gamepads, from a file in
+    // the community's gamecontrollerdb.txt format (in the data folder); one
+    // already connected is taken up at the next events. How many are for
+    // this system, or -1 with none read (a missing file is no error).
+    int add_mappings(const std::filesystem::path& file);
     void resume_rumble();
     // The keyboard's keys for each control (SDL's key names).
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);
@@ -93,8 +103,15 @@ private:
         uint32_t id = 0;  // SDL_JoystickID, 0 for none
         ::SDL_Gamepad* pad = nullptr;
         uint16_t left = 0, right = 0;  // rumble asked for (the game's last, held while the motors are off)
+        uint16_t sent_left = 0, sent_right = 0;  // what SDL was last told
+        uint64_t sent_at = 0;  // SDL's milliseconds when it was told (0: the motors at rest)
     };
-    void apply_rumble(uint32_t port);  // the motors as asked, scaled, or off (settings, focus, paused)
+    // The motors as asked, scaled, or off (settings, focus, paused); `again`:
+    // sent even when it's what SDL was last told (keep_rumbling).
+    void apply_rumble(uint32_t port, bool again = false);
+    std::vector<uint32_t> unknown_;  // joysticks SDL has no gamepad mapping for, already said so in the log
+    void say_unknown(uint32_t id);
+    mutable std::atomic<bool> alt_enter_{false};  // the Enter down now was pressed with Alt (full screen's, not Start's)
     std::array<Port, kPorts> ports_{};
     bool started_ = false;
     bool rumble_on_ = true;
@@ -126,6 +143,12 @@ bool pad_control_for_axis(int sdl_axis, int value, Control* out);
 // A connected controller has a button down, or a trigger or stick pushed
 // beyond a quarter of its travel.
 bool gamepad_held();
+// Every button and trigger held now, on every port, reads as let go until
+// it is (the settings menu just closed by a press: Start, or A on Close,
+// was the game's too as it resumed, and paused it or chose in its menus).
+// Each on its own: one that never rests (a worn trigger) doesn't hold the
+// others back. The sticks are read as they are.
+void hold_until_released();
 
 // A key held as if on the keyboard (a test run's script presses the game's
 // keys this way): `name` is SDL's name for it ("Return", "Space", "W",

@@ -1,9 +1,12 @@
 #include "window.hpp"
 
+#include "file_store.hpp"
 #include "input.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
+#include <utility>
 #include <SDL3/SDL.h>
 
 #include <cstdio>
@@ -48,7 +51,28 @@ void fit_window_size(int& width, int& height, const SDL_Rect& usable) {
     width = std::max(1, int(width * fit));
     height = std::max(1, int(height * fit));
 }
+
+#if !defined(__ANDROID__)
+// The usable part of every screen, the main one first.
+std::vector<PlaceRect> usable_areas(std::vector<SDL_DisplayID>* which = nullptr) {
+    std::vector<PlaceRect> areas;
+    int n = 0;
+    const SDL_DisplayID main = SDL_GetPrimaryDisplay();
+    SDL_DisplayID* ids = SDL_GetDisplays(&n);
+    if (!ids) return areas;
+    std::stable_partition(ids, ids + n, [&](SDL_DisplayID id) { return id == main; });
+    for (int i = 0; i < n; ++i)
+        if (SDL_Rect r{}; SDL_GetDisplayUsableBounds(ids[i], &r) && r.w > 0 && r.h > 0) {
+            areas.push_back({r.x, r.y, r.w, r.h});
+            if (which) which->push_back(ids[i]);
+        }
+    SDL_free(ids);
+    return areas;
+}
 #endif
+#endif
+
+constexpr uint64_t kPointerRestMs = 3000;  // keep_pointer
 
 bool for_window(const SDL_Event& event, SDL_WindowID window) {
     if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST) return event.window.windowID == window;
@@ -73,6 +97,11 @@ bool start_video(std::string* error) {
     if (g_sdl_video) return true;
     SDL_SetMainReady();
     SDL_SetHint(SDL_HINT_APP_NAME, "Barbie Horse Adventures: Wild Horse Rescue");
+#if defined(__ANDROID__)
+    // The system's Back opens the settings menu (menu.cpp): it ended the
+    // game's activity, the whole game, with one touch.
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#endif
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
         *error = std::string("can't start SDL's video: ") + SDL_GetError();
         return false;
@@ -123,7 +152,7 @@ bool SDLCALL on_app_event(void*, SDL_Event* e) {
 }  // namespace
 
 std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width, uint32_t height, bool fullscreen,
-                                       std::string* error, bool hidden) {
+                                       std::string* error, bool hidden, const std::filesystem::path& place_file) {
 #if !defined(QILIN_IOS)
     if (!valid_window_size(width, height)) {
         if (error) *error = "invalid window dimensions";
@@ -136,7 +165,7 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
     // screen's own pixels; its surface from a Metal layer (create_surface).
     // The view is made here, on the main thread, as UIKit wants: the
     // renderer is made on the game's thread.
-    (void)width, (void)height, (void)fullscreen, (void)hidden;
+    (void)width, (void)height, (void)fullscreen, (void)hidden, (void)place_file;
     std::unique_ptr<Window> w(new Window);
     w->window_ = SDL_CreateWindow(title.c_str(), 0, 0, SDL_WINDOW_METAL | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
     if (!w->window_) {
@@ -158,12 +187,43 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
     SDL_Rect usable{};
     if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable)) fit_window_size(w0, h0, usable);
     std::unique_ptr<Window> w(new Window);
-    w->window_ = SDL_CreateWindow(title.c_str(), w0, h0, flags);
+    // Where the player left it (window_place.hpp), as far as the screens
+    // there are now allow; full screen on the screen it was on.
+    int x0 = int(SDL_WINDOWPOS_UNDEFINED), y0 = x0;
+#if defined(__ANDROID__)
+    (void)place_file;  // (the whole screen, always)
+#else
+    if (!hidden && !place_file.empty()) {
+        w->place_file_ = place_file;
+        std::string text;
+        std::error_code ec;
+        const auto areas = usable_areas();
+        if (std::filesystem::exists(place_file, ec) && read_file(place_file, text))
+            if (const auto saved = parse_place(text); saved && !areas.empty()) {
+                const PlaceRect r = fit_place(saved->rect, areas);
+                x0 = r.x, y0 = r.y, w0 = r.w, h0 = r.h;
+                if (saved->maximized && !fullscreen) flags |= SDL_WINDOW_MAXIMIZED;
+                w->place_ = {r, saved->maximized};
+                w->place_kept_ = true;
+            }
+        if (!w->place_kept_ && !areas.empty()) w->place_.rect = centred({0, 0, w0, h0}, areas[0]);  // where it opens by itself, about
+    }
+#endif
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title.c_str());
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, x0);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, y0);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, w0);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, h0);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, Sint64(flags));
+    w->window_ = SDL_CreateWindowWithProperties(props);
+    SDL_DestroyProperties(props);
     if (!w->window_) {
         *error = std::string("can't open a window: ") + SDL_GetError();
         return nullptr;
     }
     SDL_SetWindowMinimumSize(w->window_, 160, 120);
+    w->pointer_until_ = SDL_GetTicks() + kPointerRestMs;
     return w;
 #endif
 }
@@ -278,12 +338,62 @@ bool Window::take_fullscreen_switch(bool* on) {
     return true;
 }
 
+bool Window::fullscreen_keys(const SDL_Event& e) {
+    return e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
+           (e.key.key == SDLK_F11 || ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT)));
+}
+
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+// The window's place, written half a second after the player has last moved it
+// (so a run that ends in any way has kept it), and only when it changed: a
+// window left where it opened writes nothing. Maximised or full screen, the
+// place it goes back to is kept, brought over to the screen it is on now.
+void Window::note_place() {
+    if (place_file_.empty()) return;
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(window_);
+    if (flags & SDL_WINDOW_MINIMIZED) return;
+    WindowPlace now = place_;
+    if (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED)) {
+        // (Full screen keeps what it was before: a window maximised then, or not.)
+        if (!(flags & SDL_WINDOW_FULLSCREEN)) now.maximized = true;
+        const SDL_DisplayID on = SDL_GetDisplayForWindow(window_);
+        if (on != place_display_) {
+            place_display_ = on;
+            std::vector<SDL_DisplayID> ids;
+            const auto areas = usable_areas(&ids);
+            const int kept = screen_of(now.rect, areas);
+            for (size_t i = 0; i < ids.size(); ++i)
+                if (ids[i] == on && int(i) != kept && now.rect.w > 0 && now.rect.h > 0) now.rect = centred(now.rect, areas[i]);
+        }
+    } else {
+        now.maximized = false;
+        if (!SDL_GetWindowPosition(window_, &now.rect.x, &now.rect.y) || !SDL_GetWindowSize(window_, &now.rect.w, &now.rect.h)) return;
+        place_display_ = 0;
+    }
+    const uint64_t t = SDL_GetTicks();
+    if (seen_ != now) seen_ = now, seen_at_ = t;
+    if (t - seen_at_ < 500 || place_ == now) return;
+    place_ = now;
+    // The first look with nothing kept is where the window opened by itself.
+    const bool opened = !std::exchange(place_kept_, true) && !(flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED));
+    if (!opened && !atomic_write(place_file_, place_text(now)) && !place_failed_) {
+        place_failed_ = true;
+        std::printf("qilin_run: the window's place can't be kept in the data folder: the next start opens it as before\n");
+        std::fflush(stdout);
+    }
+}
+#endif
+
 void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hook) {
     const SDL_WindowID window_id = SDL_GetWindowID(window_);
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         if (!for_window(e, window_id)) continue;
         if (input) input->on_event(e);  // controller changes and our window's focus
+        // (A move of nothing comes with the window's own changes, not the mouse's.)
+        if ((e.type == SDL_EVENT_MOUSE_MOTION && (e.motion.xrel != 0 || e.motion.yrel != 0)) || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+            e.type == SDL_EVENT_MOUSE_WHEEL)
+            pointer_until_ = SDL_GetTicks() + kPointerRestMs;
         const bool handled = hook && hook(e);
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             quit_ = true;
@@ -308,9 +418,9 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
             break;
 #if !defined(QILIN_IOS)
         case SDL_EVENT_KEY_DOWN:
-            if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
+            if (fullscreen_keys(e)) {
                 const bool requested = !fullscreen();
-                if (SDL_SetWindowFullscreen(window_, requested)) {
+                if (set_fullscreen(requested)) {  // (refused: said in the log)
                     fullscreen_asked_ = requested;
                     fullscreen_switched_ = true;
                 }
@@ -320,6 +430,29 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         default: break;
         }
     }
+    if (input) input->keep_rumbling();
+#if !defined(QILIN_IOS)
+    // (SDL hides it only over this window.)
+    const bool pointer = keep_pointer_ || SDL_GetTicks() < pointer_until_ || !(SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS);
+    if (pointer != SDL_CursorVisible()) pointer ? SDL_ShowCursor() : SDL_HideCursor();
+#endif
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    note_place();
+    // A window opened behind another (Windows refuses the focus to a program
+    // started while the player types elsewhere) gets no event saying so, and
+    // a controller played it all the same. Only where the system always
+    // says who has the focus; it comes with an event like any other.
+    if (input && !std::exchange(focus_checked_, true)) {
+        const char* driver = SDL_GetCurrentVideoDriver();
+        const bool tells = driver && (!std::strcmp(driver, "windows") || !std::strcmp(driver, "cocoa"));
+        if (tells && !(SDL_GetWindowFlags(window_) & (SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_HIDDEN))) {
+            SDL_Event lost{};
+            lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+            lost.window.windowID = window_id;
+            input->on_event(lost);
+        }
+    }
+#endif
 }
 
 }  // namespace qilin::platform

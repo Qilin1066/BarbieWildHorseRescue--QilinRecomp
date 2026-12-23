@@ -80,6 +80,19 @@ uint32_t tls_size(const rt::Mem& m, uint32_t dir) {
     return ((ld(dir + 16) - ld(dir) + ld(dir + 4) + 15) & ~15u) + 4;
 }
 
+// For a crash's report (host::g_lifted_function_at): the lifted function
+// starting nearest at or before a host code address. Past 256 KB it's some
+// other code, linked after the game's. No locks, no allocation: a fault
+// handler calls it.
+uint32_t lifted_function_at(uintptr_t pc, uintptr_t* offset) {
+    uintptr_t best = 0;
+    uint32_t function = 0;
+    for (size_t k = 0; k < gen::kFunctionCount; ++k)
+        if (const auto at = reinterpret_cast<uintptr_t>(gen::kFunctions[k].fn); at <= pc && at > best) best = at, function = gen::kFunctions[k].addr;
+    *offset = pc - best;
+    return best && pc - best < 0x40000 ? function : 0;
+}
+
 }  // namespace
 
 // Its arguments are UTF-8 everywhere (command_line.hpp: on Windows, read
@@ -113,6 +126,7 @@ int main(int argc, char** argv) {
 #if !defined(QILIN_IOS)
     host::report_crashes();  // (the iPad has its own: platform/ios.cpp)
 #endif
+    host::g_lifted_function_at = lifted_function_at;
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count();
     argv = command_line.values();
@@ -472,7 +486,8 @@ int main(int argc, char** argv) {
         static std::unique_ptr<platform::Window> window;
         if (!headless) {
             std::string why;
-            window = platform::Window::create(std::string(game::kTitle).c_str(), uint32_t(std::lround(480.0f * aspect)), 480, fullscreen, &why);
+            window = platform::Window::create(std::string(game::kTitle).c_str(), uint32_t(std::lround(480.0f * aspect)), 480, fullscreen, &why,
+                                              false, data_folder / "window.txt");  // where the player left it (window_place.hpp)
             // Without one there's no input, menu or way to close it: the game
             // ran on unseen, with sound, until ended in the task manager. A
             // run that stops by itself (--frames) goes on as --headless does.
@@ -490,6 +505,8 @@ int main(int argc, char** argv) {
         if (window) {
             input = std::make_unique<platform::Input>();
             input->start();
+            host::at_stop([] { input->stop_rumble(); });  // a stop at an error stops the motors too
+            input->add_mappings(data_folder / "gamecontrollerdb.txt");  // the player's own, for controllers SDL doesn't know
             input->set_keys(settings.keys);
             input->set_pad(settings.pad);
             input->set_rumble(settings.rumble);

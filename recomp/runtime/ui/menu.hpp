@@ -79,6 +79,7 @@ private:
     void aspect_combo();
     void game_page();
     void changed();
+    bool confirmed_button(const char* label, const char* what, const char* yes);
 
     platform::Window& window_;
     gfx::Renderer& renderer_;
@@ -91,6 +92,8 @@ private:
     // Alt+Enter, the menu) is kept, a --fullscreen start alone isn't.
     bool window_full_ = false;
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
+    int page_ = 0, want_page_ = -1;  // the page shown, and one a shoulder button asked for
+    bool nav_busy_ = false;  // a list, a value, a popup or a binding has the controller: B and the shoulders are theirs
     bool textures_waiting_ = false;  // the last frame's overlay uploads ImGui's textures: the next waits for it
     uint64_t hint_until_ = 0;
     FrameTimes frame_times_;

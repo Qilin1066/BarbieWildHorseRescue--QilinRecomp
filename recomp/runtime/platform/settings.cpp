@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <ranges>
 #include <sstream>
 #include <vector>
 
@@ -114,6 +115,19 @@ size_t separator(std::string_view s, char delimiter) {
     return std::string_view::npos;
 }
 
+// A comment in the other INI convention after a section or a value: a ';'
+// with a space or tab before it ("vsync = on ; no tearing"), outside quotes.
+// Not for the keys' lists, where ';' is a key's name.
+std::string without_semicolon_comment(const std::string& s) {
+    bool quoted = false;
+    for (size_t at = 0; at < s.size(); ++at) {
+        if (quoted && s[at] == '\\' && at + 1 < s.size()) ++at;
+        else if (s[at] == '"') quoted = !quoted;
+        else if (!quoted && s[at] == ';' && at && (s[at - 1] == ' ' || s[at - 1] == '\t')) return trim(s.substr(0, at));
+    }
+    return s;
+}
+
 bool read_string(const std::string& text, std::string& result) {
     if (!text.starts_with('"')) {
         result = text;
@@ -144,7 +158,7 @@ bool read_string(const std::string& text, std::string& result) {
 }
 
 std::string write_string(const std::string& text) {
-    if (text.find_first_of("#,\"\r\n") == std::string::npos && trim(text) == text) return text;
+    if (text.find_first_of("#,;\"\r\n") == std::string::npos && trim(text) == text) return text;
     std::string encoded(1, '"');
     for (char ch : text) {
         switch (ch) {
@@ -212,6 +226,56 @@ void default_keys(Settings& s) {
     for (uint32_t c = 0; c < kControlCount; ++c) s.keys[c] = info(Control(c)).keys;
 }
 
+void default_controls(Settings& s) {
+    const Settings d;
+    default_keys(s);
+    s.pad = d.pad;
+    s.rumble = d.rumble;
+    s.rumble_strength = d.rumble_strength;
+    s.stick_deadzone = d.stick_deadzone;
+}
+
+void default_display(Settings& s) {
+    const Settings d;
+    // (Not full screen: that's the window's, switched as the system allows.)
+    set_original_display(s, false);
+    s.scaling = d.scaling;
+    s.smooth = d.smooth;
+    s.fsr = d.fsr;
+    s.sharpness = d.sharpness;
+    s.smaa = d.smaa;
+    s.fsr3 = d.fsr3;
+    s.fsr3_mode = d.fsr3_mode;
+    s.fsr3_fg = d.fsr3_fg;
+    s.look = d.look;
+    s.scanlines = d.scanlines;
+    s.mask = d.mask;
+    s.vsync = d.vsync;
+    s.frame_rate = d.frame_rate;
+    s.low_latency = d.low_latency;
+    s.performance_overlay = d.performance_overlay;
+    s.draw_distance = d.draw_distance;
+    s.anisotropy = d.anisotropy;
+    s.texture_packs = d.texture_packs;
+    s.dump_textures = d.dump_textures;
+    s.aspect_w = d.aspect_w;
+    s.aspect_h = d.aspect_h;
+    s.resolution = d.resolution;
+    s.hud = d.hud;
+    s.hud_placement = d.hud_placement;
+    s.hud_inset_x = d.hud_inset_x;
+    s.hud_inset_y = d.hud_inset_y;
+}
+
+void default_game(Settings& s) {
+    const Settings d;
+    s.volume = d.volume;
+    s.mute_unfocused = d.mute_unfocused;
+    s.channels = d.channels;
+    s.sound_device = d.sound_device;
+    s.language = d.language;
+}
+
 void bind_pad(Settings& s, Control c, Control from) {
     if (c >= kControlCount || from >= kControlCount) return;
     const Control before = s.pad[c];
@@ -267,6 +331,7 @@ void set_original_display(Settings& s, bool original) {
         s.aspect_w = 4;
         s.aspect_h = 3;
         s.resolution = 1;
+        s.draw_distance = 1;  // the console's: the comparison showed the far scenery the console never drew
         s.hud_placement = Settings::HudPlacement::Original;
         return;
     }
@@ -283,6 +348,7 @@ void set_original_display(Settings& s, bool original) {
     s.aspect_w = enhanced->aspect_w;
     s.aspect_h = enhanced->aspect_h;
     s.resolution = enhanced->resolution;
+    s.draw_distance = enhanced->draw_distance;
     s.hud_placement = enhanced->hud_placement;
 }
 
@@ -418,10 +484,18 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
     Settings::Fsr3 fsr3_mode = Settings::Fsr3::Native;
     for (int n = 1; std::getline(in, line); ++n) {
         line = trim(line.substr(0, separator(line, '#')));
-        if (line.empty()) continue;
-        if (line.front() == '[' && line.back() == ']') {
-            section = lower(trim(line.substr(1, line.size() - 2)));
-            continue;
+        // Empty, or a whole-line comment in the other INI convention (';'),
+        // which a hand edit may use: neither is a setting.
+        if (line.empty() || line.front() == ';') continue;
+        if (line.front() == '[') {
+            // ("[display] ; the picture" was "not a setting", and what
+            // followed was read in the section before.)
+            const size_t end = line.find(']');
+            const std::string rest = end == std::string::npos ? std::string("?") : trim(line.substr(end + 1));
+            if (rest.empty() || rest.front() == ';') {
+                section = lower(trim(line.substr(1, end - 1)));
+                continue;
+            }
         }
         const size_t eq = line.find('=');
         auto warn = [&](const std::string& why) { warnings.push_back("line " + std::to_string(n) + ": " + why + " (ignored)"); };
@@ -431,7 +505,11 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         }
         // Names and words are read whatever their case ("VSync = On", as a
         // hand edit may have it); the keyboard keys and the sound device keep theirs.
-        const std::string key = lower(trim(line.substr(0, eq))), v = trim(line.substr(eq + 1)), lv = lower(v);
+        const std::string key = lower(trim(line.substr(0, eq))), written = trim(line.substr(eq + 1));
+        const bool key_list = section == "controls" && std::ranges::any_of(std::views::iota(0u, uint32_t(kControlCount)), [&](uint32_t c) {
+                                  return key == control_name(Control(c));
+                              });
+        const std::string v = key_list ? written : without_semicolon_comment(written), lv = lower(v);
         bool ok = true;
         if (section == "display") {
             if (key == "fullscreen") ok = read_bool(lv, &s.fullscreen);
