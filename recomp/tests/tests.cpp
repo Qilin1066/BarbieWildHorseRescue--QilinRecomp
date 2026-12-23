@@ -3,6 +3,7 @@
 // No game files required (runs in CI).
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -523,8 +524,19 @@ void test_identify() {
     CHECK(id(dir, "Barbie Horse Adventures: Wild Horse Rescue (USA)").code == 0);
     CHECK(id(dir, "Barbie Horse Adventures: Wild Horse Rescue (Europe)").code == 2);
     CHECK(id(dir / "missing").code == 2);
+    // A folder of the extracted disc: the one it is in is the disc's.
     i = id(dir / "packages");
+    CHECK(i.code == 2 && i.message.starts_with("There's no default.xbe in this folder, but the folder it is in has one: choose that folder, ") &&
+          i.message.ends_with("disc."));
+    fs::create_directories(top / "nothing" / "here");
+    i = id(top / "nothing" / "here");
     CHECK(i.code == 2 && i.message.starts_with("There's no default.xbe in this folder.") && i.message.contains("extract-xiso"));
+    // A file still packed, alone in the folder or chosen itself: what it is.
+    std::ofstream(top / "nothing" / "Wild Horse Rescue.zip", std::ios::binary) << "PK\x03\x04 and the rest of the archive";
+    i = id(top / "nothing");
+    CHECK(i.code == 2 && i.message.starts_with("There's no default.xbe in this folder. The file Wild Horse Rescue.zip in it is a zip archive: unpack it"));
+    CHECK(id(top / "nothing" / "Wild Horse Rescue.zip").message.starts_with("This file is a zip archive: unpack it"));
+    fs::remove_all(top / "nothing", ec);
     // The folder above the extracted disc: told which folder to choose.
     i = id(top);
     CHECK(i.code == 2 && i.message == "There's no default.xbe in this folder, but the folder disc inside it has one: choose that folder.");
@@ -570,6 +582,38 @@ void test_identify() {
     put(mine / "Part.iso", make_disc_with(right, {"Packages"}));
     i = id(mine / "Part.iso", {}, true);
     CHECK(i.code == 2 && i.message.contains("no Video folder"));
+    fs::remove(mine / "Part.iso", ec);
+    // The same image split in two (as for a FAT32 disk), whichever part is
+    // chosen; a part that isn't there is named; two whole images whose names
+    // only look like parts stay two images.
+    {
+        const auto whole = make_disc_with(right, {"Packages", "Video"});
+        const std::span<const uint8_t> bytes(whole);
+        const size_t cut = 40 * 2048 + 3;  // inside default.xbe
+        for (const auto& [one, two_name] : {std::pair{"Game.1.iso", "Game.2.iso"}, std::pair{"Game.xiso.001", "Game.xiso.002"}}) {
+            const fs::path split = top / "split";
+            fs::create_directories(split);
+            put(split / one, bytes.first(cut));
+            i = id(split / one, {}, true);
+            CHECK(i.code == 2 && i.message.contains("cut short") && i.message.contains(std::string(two_name) + " isn't beside the others"));
+            put(split / two_name, bytes.subspan(cut));
+            CHECK(id(split / one, {}, true).code == 0);
+            CHECK(id(split / two_name, {}, true).code == 0);
+            CHECK(is_disc_image(utf8_path(split / two_name)));
+            i = id(split, {}, true);
+            CHECK(i.code == 2 && i.message.contains(std::string("the disc image ") + one + ", not the extracted disc"));
+            const auto loaded = load_game_executable(utf8_path(split / two_name));
+            CHECK(loaded && *loaded == right);
+            fs::remove_all(split, ec);
+        }
+        const fs::path versions = top / "versions";
+        fs::create_directories(versions);
+        put(versions / "Game v1.1.iso", bytes);
+        put(versions / "Game v1.2.iso", make_disc_with(other_game, {"Packages", "Video"}));
+        CHECK(id(versions / "Game v1.1.iso", {}, true).code == 0);
+        CHECK(id(versions / "Game v1.2.iso", {}, true).code == 3);
+        fs::remove_all(versions, ec);
+    }
     // Another game extracted: said to be the extracted disc.
     const fs::path other_dir = top / "other-dir";
     fs::create_directories(other_dir / "Packages");
@@ -692,6 +736,20 @@ void test_xiso() {
         CHECK(!Xiso::open(reader(junk), junk.size()));
         std::vector<uint8_t> tiny(100, 0);
         CHECK(!Xiso::open(reader(tiny), tiny.size()));
+        // Other formats, by their signatures: named, with what to do.
+        const auto refused = [](const std::vector<uint8_t>& bytes) {
+            const auto r = Xiso::open(reader(bytes), bytes.size());
+            return r ? std::string("opened") : r.error();
+        };
+        CHECK(refused({}).contains("an empty file"));
+        CHECK(refused({'P', 'K', 3, 4, 0, 0}).contains("zip archive"));
+        CHECK(refused({'C', 'I', 'S', 'O', 0, 0}).contains("(CSO): convert it back to an .iso"));
+        CHECK(refused({'X', 'B', 'E', 'H'}).contains("an Xbox program, not a disc"));
+        std::vector<uint8_t> video(40 * 2048, 0);
+        std::memcpy(&video[16 * 2048 + 1], "CD001", 5);
+        CHECK(refused(video).contains("video part"));
+        std::memcpy(&video[16 * 2048 + 8], "PLAYSTATION", 11);
+        CHECK(refused(video).contains("a PlayStation disc image"));
     }
     // The closing signature missing.
     img[32 * 2048 + 2047] ^= 1;
@@ -745,6 +803,13 @@ void test_xiso() {
         std::memcpy(&img[33 * 2048 + 8], &too_big, 4);
         auto r = Xiso::open(reader(img), img.size());
         CHECK(!r && r.error().contains("default.xbe"));
+        // Not far past the end: the copy stopped early, and how much is there.
+        r = Xiso::open(reader(good), 37 * 2048);
+        CHECK(!r && r.error().contains("audio/Track01.wma") && r.error().contains("cut short, only 75776 bytes of at least 75779 bytes"));
+        const uint32_t beyond = 0xF0000000;  // no disc is that large
+        std::memcpy(&img[33 * 2048 + 4], &beyond, 4);
+        r = Xiso::open(reader(img), img.size());
+        CHECK(!r && r.error().contains("the image is damaged") && !r.error().contains("cut short"));
         img = good;
     }
     // A tree that loops: the right child of "media.dat" is an entry already walked.
@@ -1345,6 +1410,34 @@ int main(int argc, char** argv) {
         CHECK(fist32(0x037F, 3e9) == 0x80000000u);
         CHECK(rt::fist16(0x037F, 2.5) == 2 && rt::fist16(0x077F, -2.5) == uint16_t(-3));
         CHECK(rt::fist16(0x037F, 32768.0) == 0x8000u && rt::fist16(0x037F, -32769.0) == 0x8000u);
+        // The integer stores' fast paths (to nearest and towards zero, by the
+        // host's own conversions) give exactly what the rounding definition
+        // does, the indefinite at and past each range's edges included.
+        {
+            const double edges[] = {0.0, -0.0, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 0.49999999999999994, 32767.4, 32767.5, -32768.5,
+                                    -32768.49, 2147483647.0, 2147483647.4, 2147483647.5, 2147483648.0, -2147483648.0,
+                                    -2147483648.4, -2147483648.5, -2147483649.0, 9223372036854774784.0, 9223372036854775808.0,
+                                    -9223372036854775808.0, -9223372036854777856.0, 1e300, -1e300, INFINITY, -INFINITY, NAN,
+                                    4503599627370495.5, -4503599627370495.5, 1e-310};
+            int bad = 0;
+            for (const uint32_t cw : {0x027Fu, 0x0E7Fu, 0x037Fu, 0x0F7Fu}) {
+                for (const double a : edges) {
+                    const double r = rt::x87_round(cw, a);
+                    const uint16_t w16 = r >= -32768.0 && r <= 32767.0 ? uint16_t(int16_t(r)) : uint16_t(0x8000u);
+                    const uint32_t w32 = r >= -2147483648.0 && r <= 2147483647.0 ? uint32_t(int32_t(r)) : 0x80000000u;
+                    const uint64_t w64 = r >= -9223372036854775808.0 && r < 9223372036854775808.0 ? uint64_t(int64_t(r))
+                                                                                                    : 0x8000000000000000ull;
+                    bad += rt::fist16(cw, a) != w16;
+                    bad += rt::fist32(cw, a) != w32;
+                    bad += rt::fist64(cw, a) != w64;
+                }
+            }
+            CHECK(bad == 0);
+            for (const float v : {0.5f, 1.5f, -2.5f, 2147483520.0f, 2147483648.0f, -2147483648.0f, -2147483904.0f, float(INFINITY), float(NAN)}) {
+                const uint32_t want = v >= -2147483648.0f && v < 2147483648.0f ? uint32_t(int32_t(std::nearbyint(v))) : 0x80000000u;
+                CHECK(rt::cvt_f32_i32(v) == want);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- lifter

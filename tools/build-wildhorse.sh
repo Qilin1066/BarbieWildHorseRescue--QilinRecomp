@@ -4,10 +4,11 @@
 # then the game. Run it again after a `git pull`: only what changed is
 # rebuilt (the lift leaves unchanged files alone).
 #
-#   tools/build-wildhorse.sh [disc-folder] [--run]
+#   tools/build-wildhorse.sh [disc] [--run]
 #
-# disc-folder is your extracted disc: the folder holding default.xbe,
-# Packages and Video. With none it uses the one it used last
+# disc is your extracted disc, the folder holding default.xbe, Packages and
+# Video (or that default.xbe), or its disc image (.iso, .xiso or a split
+# image's .001), which is extracted to build-game/disc. With none it uses the one it used last
 # (build-game/disc-folder.txt). The lifted code goes to build-game/gen,
 # which git ignores: it's made from your disc and never leaves your
 # computer. Needs CMake 3.25 and GCC 14 or Clang 19 (Xcode 16 on macOS);
@@ -22,9 +23,19 @@ for arg in "$@"; do
     case "$arg" in
         --run) run=1 ;;
         -h|--help)
-            echo "usage: tools/build-wildhorse.sh [disc-folder] [--run]"
+            echo "usage: tools/build-wildhorse.sh [disc-folder or image] [--run]"
             exit 0 ;;
-        *) disc=$arg ;;
+        -*)
+            # A mistyped option (--rnu) was taken for the disc folder, and
+            # the error then blamed the disc.
+            echo "unknown option $arg (usage: tools/build-wildhorse.sh [disc-folder or image] [--run])" >&2
+            exit 2 ;;
+        *)
+            if [ -n "$disc" ]; then
+                echo "one disc only: \"$disc\" and \"$arg\" (a path with spaces in its name needs quotes)" >&2
+                exit 2
+            fi
+            disc=$arg ;;
     esac
 done
 
@@ -32,7 +43,7 @@ if [ -z "$disc" ] && [ -f "$build/disc-folder.txt" ]; then
     disc=$(cat "$build/disc-folder.txt")
 fi
 if [ -z "$disc" ]; then
-    echo "usage: tools/build-wildhorse.sh <disc-folder> [--run]   (your extracted disc: the folder holding default.xbe)" >&2
+    echo "usage: tools/build-wildhorse.sh <disc> [--run]   (your extracted disc, the folder holding default.xbe, or its .iso)" >&2
     exit 2
 fi
 # In any case, as qilin and the game read it: an extraction may change the
@@ -45,34 +56,57 @@ has_entry() {
     done
     return 1
 }
-if [ ! -d "$disc" ]; then
-    echo "$disc isn't a folder: give the folder you extracted your disc into (it holds default.xbe, Packages and Video)" >&2
-    exit 1
+image=
+if [ -f "$disc" ]; then
+    case $(basename "$disc" | tr '[:upper:]' '[:lower:]') in
+        *.iso|*.xiso|*.001) image=$(cd "$(dirname "$disc")" && pwd)/$(basename "$disc") ;;
+        default.xbe) disc=$(dirname "$disc") ;;
+    esac
 fi
-for needed in default.xbe Packages Video; do
-    if ! has_entry "$(printf '%s' "$needed" | tr '[:upper:]' '[:lower:]')"; then
-        echo "$disc has no $needed: extract the whole disc image (for example with extract-xiso or xdvdfs) and give the folder that holds default.xbe" >&2
+if [ -z "$image" ]; then
+    if [ ! -d "$disc" ]; then
+        echo "$disc isn't a folder or a disc image (.iso, .xiso, .001): give the folder you extracted your disc into (it holds default.xbe, Packages and Video)" >&2
         exit 1
     fi
-done
-disc=$(cd "$disc" && pwd)
+    for needed in default.xbe Packages Video; do
+        if ! has_entry "$(printf '%s' "$needed" | tr '[:upper:]' '[:lower:]')"; then
+            echo "$disc has no $needed: extract the whole disc image (for example with extract-xiso or xdvdfs) and give the folder that holds default.xbe" >&2
+            exit 1
+        fi
+    done
+    disc=$(cd "$disc" && pwd)
+fi
 
 step() { printf '\n== %s\n' "$1"; }
 mkdir -p "$build/gen"
 step "Configuring"
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DQILIN_GEN_DIR="$build/gen"
-printf '%s\n' "$disc" > "$build/disc-folder.txt"
+[ -n "$image" ] || printf '%s\n' "$disc" > "$build/disc-folder.txt"
 step "Building the recompiler"
 cmake --build "$build" --target qilin --parallel
-step "Checking default.xbe"
-if ! info=$("$build/qilin" info "$disc" --any-build 2>&1); then
-    printf '%s\n' "$info" >&2
-    echo "qilin couldn't read $disc's default.xbe (above): extract it from your disc again" >&2
+step "Checking the disc"
+# identify says what is wrong with a copy (another release, a missing
+# folder, an image cut short) in the player's words.
+identity=$("$build/qilin" identify "${image:-$disc}" --json --allow-disc-image) && status=0 || status=$?
+if [ "$status" != 0 ]; then
+    message=$(printf '%s\n' "$identity" | sed -n 's/.*"message": "\(.*\)"}$/\1/p' | sed 's/\\"/"/g; s/\\\\/\\/g')
+    [ -n "$message" ] || message="${image:-$disc} can't be used (qilin identify: $identity)"
+    echo "$message" >&2
+    echo "This port needs Barbie Horse Adventures: Wild Horse Rescue, the USA release (VU-042)." >&2
     exit 1
 fi
-if ! printf '%s\n' "$info" | grep -q "build: the supported build"; then
-    echo "$disc's default.xbe isn't the supported build: this port needs Barbie Horse Adventures: Wild Horse Rescue, the USA release" >&2
-    exit 1
+if [ -n "$image" ]; then
+    # Extracted once: again only for another image, or after an extraction
+    # that didn't finish (the stamp is written after it).
+    disc="$build/disc"
+    stamp=$(ls -ln "$image")
+    if [ ! -s "$disc/default.xbe" ] || [ "$(cat "$build/disc-image.txt" 2>/dev/null)" != "$stamp" ]; then
+        step "Extracting the disc image (a minute or two)"
+        rm -f "$build/disc-image.txt"
+        "$build/qilin" extract "$image" --out "$disc"
+        printf '%s\n' "$stamp" > "$build/disc-image.txt"
+    fi
+    printf '%s\n' "$disc" > "$build/disc-folder.txt"
 fi
 step "Recompiling default.xbe into C++"
 "$build/qilin" lift "$disc" --out "$build/gen"

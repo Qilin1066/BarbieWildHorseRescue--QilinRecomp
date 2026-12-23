@@ -485,7 +485,7 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
     auto lift_one = [&](uint32_t a, const Function& fn) {
         ++total;
         Lifter::Refs ref;
-        auto r = lifter.lift(fn, &ref);
+        auto r = lifter.lift(fn, &ref, false);  // (its text isn't kept)
         if (!r) {
             failures += r.error().message() + '\n';
             buckets[r.error().category()]++;

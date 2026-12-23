@@ -10,7 +10,8 @@
 # 17.10 or newer (with "Desktop development with C++") and finds its CMake
 # and Git itself, from any window. With no -Disc it uses the folder it used
 # last (build-game\disc-folder.txt), else asks with a folder picker: the
-# extracted disc, the folder holding default.xbe. -Run starts the game after;
+# extracted disc, the folder holding default.xbe, or its disc image (.iso,
+# .xiso or a split image's .001), extracted to build-game\disc. -Run starts the game after;
 # -Pull fetches the latest code first; -Play starts it straight away if it's
 # already built. The game's messages go to build-game\run.log.
 param(
@@ -36,6 +37,43 @@ function Read-GameSelection([string]$path) {
         return ([string](Get-Content -LiteralPath $path -Raw)).Trim()
     }
     return ""
+}
+
+# One file by two paths: the same path, or (a project folder reached through
+# a link) a file with the same times.
+function Test-SameFile([string]$a, [string]$b) {
+    if ($a.Replace('\', '/') -eq $b.Replace('\', '/')) { return $true }
+    if (-not (Test-Path -LiteralPath $a -PathType Leaf) -or -not (Test-Path -LiteralPath $b -PathType Leaf)) { return $false }
+    $x = Get-Item -LiteralPath $a -Force
+    $y = Get-Item -LiteralPath $b -Force
+    return $x.CreationTimeUtc -eq $y.CreationTimeUtc -and $x.LastWriteTimeUtc -eq $y.LastWriteTimeUtc
+}
+
+# Why a build folder's CMakeCache.txt can't be used any more, or nothing:
+# CMake refuses one whose project folder was moved or renamed, or whose
+# Visual Studio was removed since.
+function Get-StaleCacheReason([string]$folder, [string]$project) {
+    $cache = Join-Path $folder "CMakeCache.txt"
+    if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) { return "" }
+    $said = @{}
+    foreach ($line in (Get-Content -LiteralPath $cache -Encoding UTF8)) {
+        if ($line -match '^(CMAKE_HOME_DIRECTORY|CMAKE_CACHEFILE_DIR|CMAKE_GENERATOR_INSTANCE):INTERNAL=(.+)$') { $said[$Matches[1]] = $Matches[2] }
+    }
+    foreach ($place in @(@("CMAKE_HOME_DIRECTORY", $project, "CMakeLists.txt"), @("CMAKE_CACHEFILE_DIR", $folder, "CMakeCache.txt"))) {
+        $was = $said[$place[0]]
+        if ($was -and -not (Test-SameFile "$was/$($place[2])" "$($place[1])/$($place[2])")) { return "the project folder was moved (it was built at $was)" }
+    }
+    $instance = $said["CMAKE_GENERATOR_INSTANCE"]
+    if ($instance -and -not (Test-Path -LiteralPath $instance)) { return "the Visual Studio it was made with ($instance) isn't there any more" }
+    return ""
+}
+
+# Runs a program for its exit code ($LASTEXITCODE) and returns what it said.
+# Windows PowerShell makes an error of each line written to a redirected
+# error stream, which "Stop" would end the script with.
+function Invoke-Quietly([string]$program, [string[]]$arguments) {
+    $ErrorActionPreference = "Continue"
+    return ((& $program @arguments 2>&1 | ForEach-Object { "$_" }) -join "`n").Trim()
 }
 
 $log = Join-Path $build "run.log"
@@ -130,6 +168,14 @@ if ($onWindows) {
 
 if ($Pull) {
     Write-Host "== Getting the latest code" -ForegroundColor Cyan
+    # Each reason a pull can't be done, said as it is.
+    $said = Invoke-Quietly "git" @("-C", $root, "rev-parse", "--is-inside-work-tree")
+    if ($LASTEXITCODE -ne 0 -and $said -match "dubious ownership") {
+        throw "Git won't use this folder, because another Windows account owns it. To allow it, run: git config --global --add safe.directory `"$($root.Replace('\', '/'))`""
+    }
+    if ($LASTEXITCODE -ne 0) { throw "this folder isn't a git clone (a downloaded .zip, say), so it can't update itself: get the project with 'git clone https://github.com/Qilin1066/BarbieWildHorseRescue--QilinRecomp', or download the latest again." }
+    Invoke-Quietly "git" @("-C", $root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}") | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "this clone's branch follows no branch on GitHub, so there's nothing to pull: 'git checkout main' first." }
     & git -C $root pull --ff-only
     if ($LASTEXITCODE -ne 0) { throw "git pull failed (exit code $LASTEXITCODE). If you changed files in the project folder, that's why." }
 }
@@ -138,12 +184,20 @@ if ($Pull) {
 if (-not $Disc -and -not $ChooseDisc) { $Disc = (Read-GameSelection $discFile) }
 # The whole disc, as the game needs it: a folder with only default.xbe
 # would build for many minutes and then stop at the game's first package.
+function Test-DiscImage([string]$path) {
+    (Test-Path -LiteralPath $path -PathType Leaf) -and ($path -match '\.(iso|xiso|001)$')
+}
 function Get-MissingDiscPart([string]$folder) {
+    if (Test-DiscImage $folder) { return "" }   # (checked by qilin identify once qilin is built)
     if (-not (Test-Path -LiteralPath (Join-Path $folder "default.xbe") -PathType Leaf)) { return "default.xbe" }
     foreach ($part in @("Packages", "Video")) {
         if (-not (Test-Path -LiteralPath (Join-Path $folder $part) -PathType Container)) { return "the $part folder" }
     }
     return ""
+}
+# default.xbe itself, given for its folder.
+if ($Disc -and [IO.Path]::GetFileName($Disc) -eq "default.xbe" -and (Test-Path -LiteralPath $Disc -PathType Leaf)) {
+    $Disc = [IO.Path]::GetDirectoryName((Resolve-Path -LiteralPath $Disc).ProviderPath)
 }
 while (-not $Disc -or (Get-MissingDiscPart $Disc)) {
     if ($Disc) { Write-Host "$Disc has no $(Get-MissingDiscPart $Disc): choose the folder you extracted the whole disc into (it holds default.xbe, Packages and Video)." -ForegroundColor Yellow }
@@ -156,11 +210,29 @@ while (-not $Disc -or (Get-MissingDiscPart $Disc)) {
     $Disc = $dialog.SelectedPath
 }
 $Disc = (Resolve-Path -LiteralPath $Disc).ProviderPath
+# Whole: without the backslash at a folder's end, which Windows PowerShell
+# gives a program escaping its closing quote ("D:\My Disc\" ran into the
+# next argument).
+if (-not $Disc.TrimEnd([char]'\', [char]'/').EndsWith(":")) { $Disc = $Disc.TrimEnd([char]'\', [char]'/') }
+$image = if (Test-DiscImage $Disc) { $Disc } else { "" }
+if ($image) { $Disc = Join-Path $build "disc" }
 $xbe = Join-Path $Disc "default.xbe"
 # Remembered now, as tools/build-wildhorse.sh does: a build that fails
 # later doesn't ask for the disc again next time.
 [System.IO.Directory]::CreateDirectory($build) | Out-Null
 Set-Content -LiteralPath $discFile -Value $Disc -Encoding UTF8
+
+$stale = Get-StaleCacheReason $build $root
+if ($stale) {
+    Write-Host "Setting the build up again: $stale." -ForegroundColor Yellow
+    # CMake's own files only: the recompiled code and the chosen disc stay.
+    $old = @((Join-Path $build "CMakeCache.txt"), (Join-Path $build "CMakeFiles"))
+    $old += @(Get-ChildItem -LiteralPath (Join-Path $build "_deps") -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "*-subbuild" } | ForEach-Object { $_.FullName })
+    foreach ($path in $old) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
+}
 
 # The recompiler first, then the lift, then the game from the lifted code.
 $configure = @("-S", $root, "-B", $build, "-DQILIN_GEN_DIR=$gen")
@@ -172,10 +244,36 @@ if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.t
 }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 [System.IO.Directory]::CreateDirectory($gen) | Out-Null
-Invoke-Step "Configuring" "cmake" $configure
+try {
+    Invoke-Step "Configuring" "cmake" $configure
+} catch {
+    throw "$_. The first build downloads SDL and other parts from GitHub: if the messages above speak of a download, check the internet connection, then start this again."
+}
 Invoke-Step "Building the recompiler" "cmake" @("--build", $build, "--config", "Release", "--target", "qilin", "--parallel")
 $qilin = Find-Built "qilin"
 if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }
+if ($image) {
+    # What is wrong with the image (another release, cut short, not an Xbox
+    # disc) in the player's words, before minutes of extraction.
+    $ErrorActionPreference = "Continue"
+    $identity = & $qilin identify $image --json --allow-disc-image 2>$null
+    $status = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($status -ne 0) {
+        $message = try { ($identity | ConvertFrom-Json).message } catch { "$identity" }
+        throw "$image can't be used: $message"
+    }
+    # Extracted once: again only for another image, or after an extraction
+    # that didn't finish (the stamp is written after it).
+    $stampFile = Join-Path $build "disc-image.txt"
+    $item = Get-Item -LiteralPath $image
+    $stamp = "$($item.FullName)|$($item.Length)|$($item.LastWriteTimeUtc.Ticks)"
+    if (-not (Test-Path -LiteralPath $xbe -PathType Leaf) -or (Read-GameSelection $stampFile) -ne $stamp) {
+        if (Test-Path -LiteralPath $stampFile) { Remove-Item -LiteralPath $stampFile -Force }
+        Invoke-Step "Extracting the disc image (a minute or two)" $qilin @("extract", $image, "--out", $Disc)
+        Set-Content -LiteralPath $stampFile -Value $stamp -Encoding UTF8
+    }
+}
 Invoke-Step "Recompiling default.xbe into C++" $qilin @("lift", $xbe, "--out", $gen)
 # As tools/build-wildhorse.sh: a function that didn't lift would stop the
 # game when it's reached, long after the build.

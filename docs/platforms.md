@@ -13,7 +13,7 @@ The files are named `Wild Horse Rescue` (as the clone's `Play Wild Horse Rescue.
 
 ## What the player gives it
 
-The desktop launcher takes an Xbox disc image (`.iso` or `.xiso`) or an extracted disc folder with `default.xbe` and the `Packages` and `Video` folders. For an image, the launcher uses `qilin extract` to unpack it into the data folder's `discs/` directory on first use. The game reads its files from the extracted folder.
+The desktop launcher takes an Xbox disc image (`.iso` or `.xiso`, or a split image's parts, `NAME.1.iso` or `NAME.001`, from any of which the rest are found) or an extracted disc folder with `default.xbe` and the `Packages` and `Video` folders. For an image, the launcher uses `qilin extract` to unpack it into the data folder's `discs/` directory on first use. The game reads its files from the extracted folder.
 
 The launcher uses `qilin identify --allow-disc-image` to check the selected disc. The source command `qilin identify <folder> --json` also checks an extracted folder.
 
@@ -24,7 +24,7 @@ The launcher uses `qilin identify --allow-disc-image` to check the selected disc
 | 3 | the USA release's certificate on another SHA-256 | that `default.xbe` has been changed (patched) or damaged, with both SHA-256s: extract it from the disc again |
 | 3 | the same title ID with the European release's regions (4) | another release, known by its certificate but not checked: its SHA-256, timestamp, title ID and regions, that it can't be built yet, and to report it (`"build"` names it, `"checked": false`) |
 | 3 | the same title ID, a release this port doesn't know | another release of the game: its regions, ID, build date and version, and the one needed |
-| 2 | a `--build` this recompiler doesn't know; no such folder; the right disc's image, chosen itself or lying in the folder, without `--allow-disc-image`; with it, an image without the `Packages` or `Video` folder; another file; no `default.xbe` (any case), with the folder inside that has one if there is; an XBE that doesn't parse; no `Packages` or `Video` folder (any case) | what's wrong and how to extract the disc |
+| 2 | a `--build` this recompiler doesn't know; no such folder; the right disc's image, chosen itself or lying in the folder, without `--allow-disc-image`; with it, an image without the `Packages` or `Video` folder; another file; no `default.xbe` (any case), with the folder inside that has one if there is; an XBE that doesn't parse; no `Packages` or `Video` folder (any case); a folder inside the extracted disc (the one it is in named); an archive or another format (zip, 7z, RAR, gzip, CSO, CCI, CHD, another console's disc, a plain DVD's video part) chosen or alone in the folder; an image cut short or a split image's missing part | what's wrong and how to extract the disc |
 
 `title`, `id` (the certificate's title ID, as "VU-042") and `version` (the certificate's version: 5 on the USA disc) describe what was chosen. Nothing is written; only `default.xbe` is read, or a candidate image's file system.
 

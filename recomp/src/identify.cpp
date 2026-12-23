@@ -133,6 +133,7 @@ Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<c
     std::error_code ec;
     std::optional<std::string> image, inner;
     fs::path image_path;
+    std::vector<std::pair<std::string, std::string>> packed;  // a file in another format, and what it is
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = utf8_path(it->path().filename());
         std::error_code entry_ec;
@@ -143,9 +144,12 @@ Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<c
             }
         } else if (!image && it->is_regular_file(entry_ec)) {
             const std::string ext = lower(utf8_path(it->path().extension()));
-            if ((ext == ".iso" || ext == ".xiso") && Xiso::has_volume_descriptor(it->path())) {
+            if ((ext == ".iso" || ext == ".xiso" || ext == ".001") && Xiso::has_volume_descriptor(it->path())) {
                 image = name;
                 image_path = it->path();
+            } else if (constexpr std::array<std::string_view, 10> kPacked{".iso", ".xiso", ".zip", ".7z", ".rar", ".gz", ".cso", ".ciso", ".cci", ".chd"};
+                       std::ranges::contains(kPacked, ext) && Xiso::first_part(it->path()) == it->path()) {
+                if (std::string what = Xiso::other_format(it->path()); !what.empty()) packed.emplace_back(name, std::move(what));
             }
         }
     }
@@ -167,6 +171,18 @@ Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<c
             return *found;
         }
         return answer(2, std::format("{} {}", holds, kExtract));
+    }
+    // A folder of the extracted disc (its Video folder, say): the one above is the disc's.
+    if (const fs::path whole = fs::absolute(folder, ec).lexically_normal(); !ec) {
+        const fs::path above = (whole.has_filename() ? whole : whole.parent_path()).parent_path();
+        const auto xbe = above.empty() || above == whole ? std::expected<fs::path, std::string>{} : find_extracted_xbe(above);
+        if (xbe && !xbe->empty())
+            return answer(2, std::format("There's no default.xbe in this folder, but the folder it is in has one: choose that folder, {}.",
+                                         utf8_path(above)));
+    }
+    if (!packed.empty()) {
+        const auto& [name, what] = std::ranges::min(packed);
+        return answer(2, std::format("There's no default.xbe in this folder. The file {} in it is {}.", name, what));
     }
     return answer(2, "There's no default.xbe in this folder. " + std::string(kExtract));
 }
@@ -286,9 +302,10 @@ Identity identify_xbe(std::span<const uint8_t> bytes, std::string_view missing_f
     return i;
 }
 
-Identity identify(const fs::path& input, std::string_view want, const SupportedBuild& build, bool allow_disc_image,
+Identity identify(const fs::path& chosen, std::string_view want, const SupportedBuild& build, bool allow_disc_image,
                   std::span<const game::BuildDescription> releases) {
     if (!want.empty() && want != build.title) return answer(2, "This recompiler knows no build called " + std::string(want) + ".");
+    const fs::path input = Xiso::first_part(chosen);  // (any part of a split image names it)
     std::error_code ec;
     const fs::file_status status = fs::status(input, ec);
     if (ec || !fs::exists(status)) return answer(2, "Can't find " + utf8_path(input) + ": the folder may have been moved, renamed or removed.");
@@ -308,7 +325,7 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
                 if (allow_disc_image) {
                     // The launcher extracts it (`qilin extract`), then checks the folder.
                     const auto disc = Xiso::open(utf8_path(input));
-                    if (!disc) return answer(2, "Can't open this Xbox disc image: " + disc.error());
+                    if (!disc) return answer(2, "Can't open this Xbox disc image: " + disc.error() + ".");
                     const auto* executable = disc->find("default.xbe");
                     if (!executable || executable->directory) return answer(2, "This Xbox disc image has no default.xbe at its root.");
                     if (executable->size > kMaxExecutableBytes) return answer(2, "This disc's default.xbe exceeds 64 MB.");
@@ -339,6 +356,7 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
                 }
                 return answer(2, "This is the disc image, not a folder: " + extract);
             }
+            if (const std::string what = Xiso::other_format(input); !what.empty()) return answer(2, std::format("This file is {}.", what));
             return answer(2, "This is a file, not a folder. Choose the folder you extracted your disc into, the one holding default.xbe.");
         }
         xbe_path = input;

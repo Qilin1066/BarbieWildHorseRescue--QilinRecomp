@@ -101,7 +101,7 @@ if (-not $Game -or -not (Test-Path -LiteralPath $Game)) {
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
     $dialog.Title = "Choose your copy of Barbie Horse Adventures: Wild Horse Rescue (a disc image, or default.xbe in an extracted disc's folder)"
-    $dialog.Filter = "Xbox game (*.iso;*.xiso;*.xbe)|*.iso;*.xiso;*.xbe|All files (*.*)|*.*"
+    $dialog.Filter = "Xbox game (*.iso;*.xiso;*.001;*.xbe)|*.iso;*.xiso;*.001;*.xbe|All files (*.*)|*.*"
     if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) {
         Write-Host "Nothing chosen: nothing analysed."
         exit 0
@@ -111,6 +111,10 @@ if (-not $Game -or -not (Test-Path -LiteralPath $Game)) {
 # Remembered as a full path: a relative one given with -Game was later read
 # against the project folder (the .bat runs from there), not where it was typed.
 $Game = (Resolve-Path -LiteralPath $Game).ProviderPath
+# Whole: without the backslash at a folder's end, which Windows PowerShell
+# gives a program escaping its closing quote ("D:\My Disc\" ran into the
+# next argument).
+if (-not $Game.TrimEnd([char]'\', [char]'/').EndsWith(":")) { $Game = $Game.TrimEnd([char]'\', [char]'/') }
 
 $configure = @("-S", $root, "-B", $build)
 if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) {
@@ -135,6 +139,9 @@ if (-not $isFolder -and $Game -notmatch '\.xbe$') {
     Save-Output "What the disc holds" $qilin @("disc", $Game) (Join-Path $out "disc.txt")
     Invoke-Step "Extracting default.xbe" $qilin @("extract", $Game, "--out", (Join-Path $out "extracted"), "--only", "default.xbe")
 }
+# qilin writes UTF-8: without this, names outside the console's code page
+# came out garbled in the results.
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { Write-Verbose "no console: $_" }
 $any = @(if ($AnyBuild) { "--any-build" })
 if (-not $AnyBuild) {
     # Not the supported build (exit code 4): say how to read it anyway.
