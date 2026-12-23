@@ -57,6 +57,14 @@ int main() {
     d.swaps = 1;
     REQUIRE(stream(live_at, 256));
     REQUIRE(d.runs_admitted == 1 && d.runs_turned_away == 2);
+    {
+        // From the arena, the guest's positions come with it (issue_draw
+        // places flat draws by them: the floats left in `attr` are another draw's).
+        host::Vertices vertices;
+        REQUIRE(host::stream_from_arena(c, d, slots, 0, live_at, live_at, 16, 256, vertices));
+        REQUIRE(vertices.arena[0] != gfx::DrawCmd::kNoArena && vertices.positions == ram.get() + live_at);
+        REQUIRE(vertices.position_stride == 16 && vertices.position_format == 0x42);
+    }
     // Fill the real arena with distinct cached runs, as dynamic meshes do,
     // each seen once in an earlier frame; and small runs, seen once too.
     // 1,024 vertices each, overlapping in guest memory: more than the
@@ -93,6 +101,61 @@ int main() {
     ++d.swaps;
     REQUIRE(stream(small_at, 16));
     REQUIRE(stream(live_at, 256));
-    std::puts("Vertex arena: runs admitted on a later frame; full: bounded sweeps, live runs retained, deferred space reused");
+    // Textures not drawn for long are dropped once their memory may hold
+    // something else, or were read through a palette, and any after two
+    // minutes; the others stay.
+    {
+        d.track.page_gen.assign(size_t(c.mem_size >> host::kTrackPageBits), 0);
+        const auto add = [&](uint64_t key, uint32_t used, uint32_t seen, bool palettized) {
+            host::Device::CachedTexture& e = host::cached_texture(d, key);
+            gfx::TextureData t;
+            t.width = t.height = 4, t.rgba.assign(64, 0x80);
+            e.id = d.renderer->give_texture(0, std::move(t));
+            e.texels.assign(64, 0x80);
+            e.data = uint32_t(0xD00000 + key * 0x1000), e.used = used, e.seen = seen, e.palettized = palettized;
+            return e.id != 0;
+        };
+        d.swaps = 5000;
+        REQUIRE(add(1, 0, d.track.gen, false) && add(2, 0, 0, false) && add(3, 4900, d.track.gen, false) && add(4, 0, d.track.gen, true));
+        const uint64_t dropped = d.textures_dropped;
+        host::sweep_textures(d);
+        REQUIRE(d.textures.contains(1) && !d.textures.contains(2) && d.textures.contains(3) && !d.textures.contains(4));
+        REQUIRE(d.textures_dropped == dropped + 1 && host::cached_texture(d, 2).id == 0);  // made anew, not found through the small cache
+        d.textures.erase(2);
+        d.swaps = 8000;  // two minutes and more since 1 was drawn
+        host::sweep_textures(d);
+        REQUIRE(!d.textures.contains(1) && d.textures.contains(3));
+        // A destroy ends another thread's writes to the memory: it's the
+        // freed memory's from then on, until a resource there is locked.
+        host::track_write(d, 0xE00000, 0x2000, false, true);
+        REQUIRE(!d.track.foreign.empty());
+        host::track_write(d, 0xE00000, 0x2000, true, false);
+        REQUIRE(d.track.foreign.empty() && !d.track.freed.empty());
+        host::track_write(d, 0xE00000, 0x2000, false, false);
+        REQUIRE(d.track.freed.empty());
+    }
+    // A replacement larger than its texture ends at the same size as it, and
+    // D3DTSS_MAXMIPLEVEL names the same size.
+    {
+        const uint32_t was = host::g_texture_state;
+        host::g_texture_state = 0x800;
+        std::memset(ram.get() + 0x800, 0, 128);
+        for (const uint32_t state : {0u, 1u, 2u}) ram[0x800 + 4 * state] = 1;
+        for (const uint32_t state : {3u, 4u, 5u}) ram[0x800 + 4 * state] = 2;
+        host::Device::CachedTexture t;
+        REQUIRE(host::stage_sampler(c, "test", 0, t, 3).max_level == 2);
+        t.level_shift = 3;
+        REQUIRE(host::stage_sampler(c, "test", 0, t, 3).max_level == 5);
+        ram[0x800 + 4 * 7] = 1;  // MAXMIPLEVEL 1: the game's 128x128 of 256x256
+        REQUIRE(host::stage_sampler(c, "test", 0, t, 3).min_level == 4);
+        ram[0x800 + 4 * 7] = 0xFF, ram[0x800 + 4 * 7 + 3] = 0xFF;  // a value past every level: the last
+        REQUIRE(host::stage_sampler(c, "test", 0, t, 3).min_level == 5);
+        ram[0x800 + 4 * 7] = 0, ram[0x800 + 4 * 7 + 3] = 0;
+        t.level_shift = -4;
+        REQUIRE(host::stage_sampler(c, "test", 0, t, 3).max_level == 0);
+        host::g_texture_state = was;
+    }
+    REQUIRE(d.renderer->validation_errors() == 0);
+    std::puts("Vertex arena: runs admitted on a later frame; full: bounded sweeps, live runs retained, deferred space reused; idle textures swept");
     return 0;
 }

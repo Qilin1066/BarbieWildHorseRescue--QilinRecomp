@@ -236,6 +236,10 @@ public:
     // The window's Vulkan objects for a UI drawn over it; false without a
     // window (or before the first frame shown).
     virtual bool overlay(Overlay& out) const = 0;
+    // The window's image format now (a VkFormat; 0 before the first): it can
+    // change with the screen, and an overlay made for another isn't drawn
+    // until it is made again. Any thread.
+    virtual uint32_t window_format() const { return 0; }
     // Called with the command buffer (a VkCommandBuffer) inside the pass that
     // draws the frame into the window, after the frame; empty for none.
     virtual void set_overlay(std::function<void(void* command_buffer)> draw) = 0;
@@ -293,6 +297,15 @@ public:
     // one of another shape is made again under the same id (what the caller
     // does with a refusal: destroy it, make a new one).
     virtual bool update_texture(uint32_t id, const TextureData& data) = 0;
+    // The two together, the texels given away: into texture `id` where it
+    // takes them, else (another shape, or `id` 0) a new texture in its
+    // place, `id` destroyed. The texture's id now, 0 where it can't be made.
+    // Through make_threaded they are handed over without a copy.
+    virtual uint32_t give_texture(uint32_t id, TextureData&& data) {
+        if (id && update_texture(id, data)) return id;
+        if (id) destroy_texture(id);
+        return create_texture(data);
+    }
     virtual void destroy_texture(uint32_t id) = 0;
 
     // The vertex arena: GPU-visible memory for vertex data that stays the

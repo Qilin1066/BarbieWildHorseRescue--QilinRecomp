@@ -17,6 +17,7 @@
 #endif
 
 #include "capture.hpp"
+#include "device_rules.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
 #include "spirv.hpp"
@@ -633,6 +634,62 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         }
     }
 
+    // The window's image format: UNORM in the sRGB colour space before an sRGB
+    // one, HDR's only where there's nothing else, the one in use while it's offered.
+    {
+        constexpr auto kSrgb = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        constexpr auto kHdr = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+        const auto any = [](VkFormat) { return true; };
+        const VkSurfaceFormatKHR none{VK_FORMAT_UNDEFINED, kSrgb};
+        const VkSurfaceFormatKHR hdr{VK_FORMAT_A2B10G10R10_UNORM_PACK32, kHdr}, srgb{VK_FORMAT_B8G8R8A8_SRGB, kSrgb},
+            rgba{VK_FORMAT_R8G8B8A8_UNORM, kSrgb}, bgra{VK_FORMAT_B8G8R8A8_UNORM, kSrgb}, ten{VK_FORMAT_A2B10G10R10_UNORM_PACK32, kSrgb};
+        const auto picks = [&](std::vector<VkSurfaceFormatKHR> offered, VkSurfaceFormatKHR current, VkSurfaceFormatKHR want) {
+            const auto got = gfx::choose_surface_format(offered, current, any);
+            return got && got->format == want.format && got->colorSpace == want.colorSpace;
+        };
+        CHECK(picks({hdr, srgb, rgba, bgra}, none, bgra));
+        CHECK(picks({hdr, srgb, bgra, rgba}, rgba, rgba));  // kept
+        CHECK(picks({hdr, srgb, bgra}, rgba, bgra));        // gone: chosen again
+        CHECK(picks({hdr, srgb, ten}, none, ten));
+        CHECK(picks({hdr, srgb}, none, srgb));
+        CHECK(picks({hdr}, none, hdr));
+        CHECK(!gfx::choose_surface_format(std::vector<VkSurfaceFormatKHR>{bgra}, none, [](VkFormat) { return false; }));
+        CHECK(!gfx::choose_surface_format(std::vector<VkSurfaceFormatKHR>{none}, none, any));  // (a surface's "any format" entry isn't one)
+        CHECK(gfx::encodes_srgb(srgb.format) && !gfx::encodes_srgb(bgra.format));
+    }
+    // A pipeline library's saved state: what a draw can have, nothing past Vulkan's values.
+    {
+        const std::array<uint8_t, 10> good{3, 1, 0xF, 6, 7, 1, 0, 0, 4, 1};
+        CHECK(gfx::library_state_valid(good, 0xFFFF, 0));
+        const std::array<uint8_t, 10> past{5, 2, 16, 15, 15, 15, 15, 5, 5, 2};
+        for (size_t k = 0; k < good.size(); ++k) {
+            auto bad = good;
+            bad[k] = past[k];
+            CHECK(!gfx::library_state_valid(bad, 0xFFFF, 0));
+        }
+        CHECK(!gfx::library_state_valid(good, 0x10000, 0) && !gfx::library_state_valid(good, 1, 0x10000));
+    }
+    // Out of the device's memory: the other types tried in order, those the
+    // resource allows with what the CPU needs of them, none needing a feature.
+    {
+        VkPhysicalDeviceMemoryProperties m{};
+        m.memoryTypeCount = 5;
+        m.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        m.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+        m.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        m.memoryTypes[3].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        m.memoryTypes[4].propertyFlags = 0;
+        std::vector<uint32_t> tried;
+        const auto refuse = [&](uint32_t type) { tried.push_back(type); return VK_ERROR_OUT_OF_DEVICE_MEMORY; };
+        CHECK(gfx::fallback_memory(m, 0x1F, 0, 0, refuse) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        CHECK((tried == std::vector<uint32_t>{2, 3, 4}));
+        tried.clear();
+        CHECK(gfx::fallback_memory(m, 0x17, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 3, refuse) ==
+              VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        CHECK(tried.empty());  // 3 tried already, the others without coherence or not allowed
+        CHECK(gfx::fallback_memory(m, 0x1F, 0, 0, [](uint32_t type) { return type == 3 ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY; }) == VK_SUCCESS);
+    }
+
     // A combiner setup (one stage: r0 = t0 * v0, final r0 with alpha test), as SPIR-V.
     {
         gfx::nv2a::CombinerSetup cs{};
@@ -677,6 +734,21 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             CHECK(kills(killing) == kills(spv) + 1 && k.hash() != cs.hash());
             k.alpha_kill = 2;  // stage 1: no texture mode
             CHECK(kills(gfx::nv2a::combiners(k)) == kills(spv));
+        }
+        // CLIPPLANE in stage 0 with stage 1 sampling: the discard comes after
+        // the sample, whose level of detail needs its whole quad.
+        {
+            gfx::nv2a::CombinerSetup k = cs;
+            k.texture_modes = 5u | 1u << 5;
+            k.texture_dims[0] = 0, k.texture_dims[1] = 2;
+            const auto code = gfx::nv2a::combiners(k);
+            size_t sampled = 0, first_kill = 0;
+            for (size_t at = 5; at < code.size() && code[at] >> 16; at += code[at] >> 16) {
+                const uint32_t opcode = code[at] & 0xFFFF;
+                if (opcode == 87 || opcode == 91) sampled = at;  // OpImageSample(Proj)ImplicitLod
+                if (opcode == 252 && !first_kill) first_kill = at;
+            }
+            CHECK(sampled && first_kill > sampled);
         }
         if (const char* dir = std::getenv("QILIN_SPV_DIR"))
             if (std::FILE* f = std::fopen((std::string(dir) + "/test_ps.spv").c_str(), "wb")) {
@@ -1469,8 +1541,18 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             gfx::TextureData colour = next;
             colour.rgba[kind == 3 ? 2 : 1] ^= 1;
             CHECK(r->update_texture(packed, colour) == threaded);  // (through the render thread made again instead)
+            // Given with its texels (give_texture): into the image where it
+            // takes them, else made again; the picture the same either way.
+            gfx::TextureData given = next_rgba;
+            CHECK(r->give_texture(rgba, std::move(given)) == rgba);
+            std::vector<uint8_t> want[3];
+            for (int how = 0; how < 3; ++how) want[how] = drawn(rgba, how);
+            gfx::TextureData smaller = next;
+            const uint32_t remade = r->give_texture(rgba, std::move(smaller));
+            CHECK(remade != 0 && (remade == rgba) == threaded);
+            for (int how = 0; how < 3; ++how) CHECK(drawn(remade, how) == want[how]);
+            CHECK(r->give_texture(remade, gfx::TextureData{}) == 0);  // no texels: gone
             r->destroy_texture(packed);
-            r->destroy_texture(rgba);
         }
         std::puts("grey, grey and alpha, alpha, and red and green textures kept packed: drawn exactly as RGBA8");
     }
