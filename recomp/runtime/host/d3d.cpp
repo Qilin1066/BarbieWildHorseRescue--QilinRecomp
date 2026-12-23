@@ -562,6 +562,9 @@ void run_vblanks(rt::Context& c, Device& d, uint32_t until, bool swap_done) {
 void debug_memory(rt::Context& c, const Device& d) {
     static const char* dump = std::getenv("QILIN_DUMP_RAM");
     static const char* poke = std::getenv("QILIN_POKE");
+    // Set but empty (a script's `QILIN_POKE=` for "none") is no poke, as an
+    // empty QILIN_DUMP_RAM or QILIN_WATCH is nothing: it stopped the run.
+    if (poke && !*poke) poke = nullptr;
     // QILIN_WATCH=[ms:]AT:ADDR[,ADDR...] (hexadecimal addresses): from then
     // on, the game's functions that write each word are logged (what writes
     // a value a RAM dump found; guest_ram.cpp's watch_guest_word).
@@ -617,7 +620,15 @@ void debug_memory(rt::Context& c, const Device& d) {
         if (!p) unmodelled("QILIN_POKE", "a value without frame:");
         for (++p; *p;) {
             char* end = nullptr;
-            const uint32_t addr = uint32_t(std::strtoul(p, &end, 16));
+            // *PTR+OFF=value: the word at PTR (a static pointer) plus OFF,
+            // for heap data whose address moves with the frame rate (the
+            // heap is laid out by the frames run before).
+            const bool through = *p == '*';
+            uint32_t addr = uint32_t(std::strtoul(p + (through ? 1 : 0), &end, 16));
+            if (through) {
+                if (*end != '+') unmodelled("QILIN_POKE", "*pointer without +offset");
+                addr = rt::ld32(mem(c), addr, 0) + uint32_t(std::strtoul(end + 1, &end, 16));
+            }
             if (*end != '=') unmodelled("QILIN_POKE", "an entry without addr=value");
             const uint32_t value = uint32_t(std::strtoul(end + 1, &end, 16));
             rt::st32(mem(c), addr, value, 0);

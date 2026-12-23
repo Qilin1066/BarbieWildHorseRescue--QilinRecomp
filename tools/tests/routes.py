@@ -1,22 +1,28 @@
-"""Scripted regression routes through the game (needs the extracted disc).
+"""Scripted regression routes through the game (needs the disc: its image or extracted folder).
 
 Each route is a press script in milliseconds of the run's clock (qilin_run's
 ms: scripts, --virtual-time), so it lands at the same moments at any frame
 rate: the yard (title, New Adventure, the dressing room, the stables,
 Blossom, riding into the yard), a trail (the yard, then the trail unlocked
 and its trigger widened with QILIN_POKE, as docs/runtime.md says, and ridden
-on; the trigger's words are in the heap, where they were at 60 and 120 Hz but
-not in a 144 Hz run, which stays in the yard), and the mini-games' first, The Races. A run writes its frames by the
-clock (--dump-ms) and its log into OUT/<route>-<hz>hz-<aspect>/.
+on; the trigger's words are in the heap, at another address at each frame
+rate, so they are reached through the static pointer at 0x2675F4 and the
+route runs at any rate), saving (the yard, then the pause menu's Save game
+into the first slot and back to the yard; the save's files must be written)
+and loading it (Load Adventure from the title with the save route's saves,
+into the yard), and the mini-games' first, The Races. A run writes its
+frames by the clock (--dump-ms) and its log into
+OUT/<route>-<hz>hz-<aspect>/.
 
   python tools/tests/routes.py --qilin-run build/Release/qilin_run.exe \\
-      --disc <extracted disc> --out runs [--route yard|trail|races ...]
+      --disc <disc image or folder> --out runs [--route yard|trail|save|load|races ...]
       [--refresh 60 --refresh 144] [--aspect 4:3 --aspect 32:9]
       [--baseline runs-before] [--threshold 6]
 
 Checks, each a failure when it doesn't hold:
   * the run ends by --until-ms, with no stop ("qilin: stopped") and every
     scripted press made;
+  * the save route's files are in the data folder, the save not empty;
   * at every refresh rate after the first, no two frames in a row differ
     from the first rate's at the same moments by more than --rate-threshold
     (mean absolute difference per channel, 0-255; 40 by default): what the
@@ -48,7 +54,13 @@ ROUTES = {
     "yard": {"press": YARD + ",104000:lu/2500", "until": 110000},
     # Forest Trail 1 (level 2): unlocked, its trigger over the yard, "explore?" answered.
     "trail": {"press": YARD + ",108125:lu/333,113964:a/167,125776:lu/25020,152469:a/100,155806:lu+a/3337",
-              "poke": "ms:107283:266008=1,18D18D4=5368D4A5,18D18D8=49742400", "until": 160000},
+              "poke": "ms:107283:266008=1,*2675F4+DD4=5368D4A5,*2675F4+DD8=49742400", "until": 160000},
+    # The pause menu's Save game, the first slot, "Create ... save?" Save, Continue.
+    "save": {"press": YARD + ",104000:start/167,106000:down/100,107500:a/167,110000:a/167,112500:a/167,115000:a/167",
+             "until": 118000, "saves": True},
+    # Load Adventure, the first slot (the save route's), Continue: the yard.
+    "load": {"press": "51171:start/167,53000:down/100,54500:a/167,57000:a/167,59500:a/167", "until": 70000,
+             "from": "save"},
     # Mini-Games, The Races: through its menus, then ridden with the stick held and A tapped.
     "races": {"press": "51171:start/167,55338:down/100,56172:down/100,57840:a/167,62010:start/167,67017:a/167,"
                        "72021:a/167,77025:a/167,82029:a/167,87033:a/167,90369:lu/60000,"
@@ -128,6 +140,12 @@ def run(args, route, hz, aspect):
     shutil.rmtree(out, ignore_errors=True)
     (out / "frames").mkdir(parents=True)
     (out / "data").mkdir()
+    if spec.get("from"):
+        # The save route's saves at this rate and shape (run first by main).
+        source = pathlib.Path(args.out) / f"{spec['from']}-{hz}hz-{aspect.replace(':', 'x')}" / "data" / "partition1"
+        if not source.is_dir():
+            return out, [f"no saves from the {spec['from']} route at {source}"]
+        shutil.copytree(source, out / "data" / "partition1")
     (out / "data" / "wildhorserescue.ini").write_text(SETTINGS.format(aspect=aspect), encoding="utf-8")
     env = dict(os.environ)
     env.pop("QILIN_POKE", None)
@@ -147,6 +165,10 @@ def run(args, route, hz, aspect):
     for line in text.splitlines():
         if line.startswith("qilin: stopped"):
             problems.append(line)
+    if spec.get("saves"):
+        saves = list((out / "data" / "partition1" / "UDATA" / "5655002a").glob("*/save.dat"))
+        if len(saves) != 1 or saves[0].stat().st_size == 0:
+            problems.append(f"{len(saves)} saves written (one expected)")
     pressed = len(re.findall(r"^qilin_run: port 1 press ", text, re.M))
     if pressed != spec["press"].count(",") + 1:
         problems.append(f"{pressed} of {spec['press'].count(',') + 1} presses made")
@@ -156,7 +178,7 @@ def run(args, route, hz, aspect):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--qilin-run", required=True)
-    p.add_argument("--disc", required=True, help="the extracted disc (its folder)")
+    p.add_argument("--disc", required=True, help="the extracted disc (its folder) or a disc image")
     p.add_argument("--out", required=True)
     p.add_argument("--route", action="append", choices=sorted(ROUTES))
     p.add_argument("--refresh", action="append", type=int, help="display rates (Hz); the first is the reference")
@@ -167,11 +189,16 @@ def main():
     p.add_argument("--rate-threshold", type=float, default=40.0)
     p.add_argument("--timeout", type=int, default=3600)
     args = p.parse_args()
-    if not pathlib.Path(args.disc).is_dir():
-        print(f"routes.py: no extracted disc at {args.disc}: skipped")
+    if not pathlib.Path(args.disc).exists():
+        print(f"routes.py: no disc at {args.disc}: skipped")
         return 77
     failed = False
-    for route in args.route or ["yard"]:
+    routes = args.route or ["yard"]
+    # A route that starts from another's saves runs after it.
+    for route in list(routes):
+        if ROUTES[route].get("from") and ROUTES[route]["from"] not in routes:
+            routes.insert(routes.index(route), ROUTES[route]["from"])
+    for route in routes:
         for aspect in args.aspect or ["4:3"]:
             reference = None
             for hz in args.refresh or [60]:

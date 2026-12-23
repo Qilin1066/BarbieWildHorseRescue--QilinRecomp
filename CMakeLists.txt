@@ -537,21 +537,17 @@ if(QILIN_GEN_DIR)
     qilin_runner(qilin_run ${QILIN_GEN_SOURCES})
     target_include_directories(qilin_run PRIVATE "${QILIN_GEN_DIR}")
     # Scripted routes through the game (tools/tests/routes.py): the yard, a
-    # trail and The Races, at 60 and 144 Hz (the trail 120), 4:3 and 32:9; each frame at a
+    # trail, saving and loading, and The Races, at 60 and 144 Hz, 4:3 and 32:9; each frame at a
     # moment the same at both rates. Long (minutes each) and only with the
-    # extracted disc named: -DQILIN_ROUTES_DISC=<folder>.
-    set(QILIN_ROUTES_DISC "" CACHE PATH "extracted disc for the scripted route tests (tools/tests/routes.py); empty: none")
+    # disc named: -DQILIN_ROUTES_DISC=<image or extracted folder>.
+    set(QILIN_ROUTES_DISC "" CACHE PATH "disc image or extracted disc for the scripted route tests (tools/tests/routes.py); empty: none")
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(QILIN_ROUTES_DISC AND Python3_Interpreter_FOUND)
-        # The trail's poked trigger holds at 60 and 120 Hz (routes.py).
-        foreach(route yard trail races)
-            set(fast 144)
-            if(route STREQUAL "trail")
-                set(fast 120)
-            endif()
+        # load runs the save route first (its saves).
+        foreach(route yard trail load races)
             add_test(NAME qilin_route_${route} COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/routes.py
                      --qilin-run $<TARGET_FILE:qilin_run> --disc ${QILIN_ROUTES_DISC} --out ${CMAKE_BINARY_DIR}/routes
-                     --route ${route} --refresh 60 --refresh ${fast} --aspect 4:3 --aspect 32:9)
+                     --route ${route} --refresh 60 --refresh 144 --aspect 4:3 --aspect 32:9)
             set_tests_properties(qilin_route_${route} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 7200 LABELS routes)
         endforeach()
     endif()
