@@ -151,6 +151,16 @@ struct D3dConfig {
     uint64_t dump_every = 1;  // with dump_dir, only every this many frames (--dump-every)
     uint64_t max_frames = 0;  // stop after this many frames, 0 for never (--frames)
     int gpu = -1;             // Vulkan device index, -1 for the best one (--gpu)
+    // Scripted runs at other frame rates (--refresh, --dump-ms, --until-ms):
+    // the display's refresh rate where there is no window to ask, or in
+    // virtual time (which otherwise paces by the console's 60 Hz), the frame
+    // rate setting then applied at it; frames written by the run's clock
+    // (frame_tNNNNNNNms.png, the first shown at or after each multiple, so
+    // runs at different rates compare picture for picture); and a stop by
+    // the clock. 0: none.
+    float refresh_hz = 0;
+    uint64_t dump_ms = 0;
+    uint64_t until_ms = 0;
     std::string pipeline_cache;  // the renderer's compiled pipelines between runs, in the data directory
     platform::Window* window = nullptr;  // where frames are shown; none with --headless
     platform::Input* input = nullptr;    // controllers, whose events the window's pump passes on
@@ -181,6 +191,14 @@ void set_game_aspect(const rt::Mem& m, float aspect, bool running);
 void set_game_draw_distance(const rt::Mem& m, uint32_t multiplier, bool running);
 // After the engine builds its projection (game_hooks.cpp): widens it.
 void projection_built(rt::Context& c);
+// The most frames a second the game's own main loop may make (game_hooks.cpp
+// writes it into the loop's limit each frame): 60, the game's own, at the
+// Original and 60 frame rates; with the display's or unlimited, none (1000:
+// the runtime's pacing decides). And the game's last time step (1 at 60
+// frames a second), for the frame rate counter; 0 before the first frame.
+float game_frame_limit();
+void set_game_step(float step);
+float game_step();
 // The volume of what's played (0 to 1), and pausing the sound with the game
 // (the settings menu): nothing is mixed and the audio clock stands still.
 void set_output_volume(float volume);
@@ -262,6 +280,9 @@ uint64_t scripted_connection_id(uint32_t port);
 // Direct3D layer counts each with frame_shown().
 uint64_t frames_shown();
 void frame_shown();
+// Milliseconds of the run's clock since a script first polled a controller
+// (what an ms: script counts), or -1 before then or with no script.
+int64_t script_elapsed_ms();
 // The calling thread's CPU time in ms (its work, not its waits).
 double thread_cpu_ms();
 // The kernel replacements, registered at kernel_addr(ordinal) (kernel.cpp).
@@ -359,6 +380,11 @@ void free_guest_pages(uint32_t at, uint32_t size);
 // runtime, naming the address and saying it is read-only data. False with
 // the reason in *error.
 bool protect_guest_pages(uint32_t at, uint32_t size, std::string* error);
+// A debugging aid (QILIN_WATCH): the word at `at` watched, its host page made
+// read-only. On Windows each of the game's functions that writes it is
+// logged once, the run going on; elsewhere the first write to its page
+// stops the run, naming the address and the function. Up to eight words.
+bool watch_guest_word(uint32_t at, std::string* error);
 
 // ---- Device registers lifted code reads or writes (rt::mmio_read32 and
 // rt::mmio_write32). An unregistered register stops the runtime, named.

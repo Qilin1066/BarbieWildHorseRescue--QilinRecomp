@@ -1,6 +1,8 @@
 // Native code the lifted game runs before or after some of its own
 // functions (game.hpp's conventions, before_entry and after_return): where an
 // enhancement adjusts what the game's code passes or computed.
+#include <bit>
+
 #include "host.hpp"
 
 namespace qilin::host {
@@ -33,6 +35,44 @@ void package_begins(rt::Context& c) {
     rt::st32(m, c.esp + 4, string_table(console_language()), 0);
 }
 
+// 0x33720, the game's frame (thiscall, from its main loop at 0x34622): it
+// waits, sleeping, while the frames a second since the last are over the
+// limit at +0x6C (60.0, set at 0x33458), then keeps the step, 60 over that
+// rate, at +0x70 (1 at 60 frames a second, 0.5 at 120) for the updates. The
+// limit held the game at 60 frames a second at any display rate; it is set
+// here by the frame rate setting (game_frame_limit), each frame, so the
+// setting can change while the game runs. A limit that is neither the
+// game's own nor ours (another use of the object) is left alone.
+uint32_t g_game = 0;  // the game's object, 0x33720's this: its step at +0x70
+
+void frame_begins(rt::Context& c) {
+    const rt::Mem m{c.mem, c.mem_size};
+    const uint32_t game = g_game = c.ecx;
+    const auto as_float = [](uint32_t bits) { return std::bit_cast<float>(bits); };
+    const float limit = as_float(rt::ld32(m, game + 0x6C, 0));
+    if (limit != 60.0f && limit != 1000.0f) return;
+    rt::st32(m, game + 0x6C, std::bit_cast<uint32_t>(game_frame_limit()), 0);
+    const float step = as_float(rt::ld32(m, game + 0x70, 0));
+    if (step > 0.0f && step < 1000.0f) set_game_step(step);
+}
+
+// 0xF7150, the engine's controller update (cdecl, its frame's seconds as
+// its argument): each button's held and released times (+0x2C and +0x30 of
+// its record) grow by that each frame. Every caller passes 1/60 (0x30570
+// from the game's frame, 0x2C9A4, 0x30A8B, 0x114F6A), so above 60 frames a
+// second a hold counted as twice as long at 120 Hz. The step of the frame
+// (the game's object's, set before its update calls this) gives the
+// frame's real share, at most 1/60: at or below 60 frames a second, as on
+// the console, the argument is left as it is.
+void input_update(rt::Context& c) {
+    const rt::Mem m{c.mem, c.mem_size};
+    constexpr uint32_t kSixtieth = 0x3C888889u;  // 1/60 as a float
+    if (!g_game || rt::ld32(m, c.esp + 4, 0) != kSixtieth) return;
+    const float step = std::bit_cast<float>(rt::ld32(m, g_game + 0x70, 0));
+    if (!(step > 0.0f && step < 1.0f)) return;
+    rt::st32(m, c.esp + 4, std::bit_cast<uint32_t>(step * std::bit_cast<float>(kSixtieth)), 0);
+}
+
 }  // namespace
 }  // namespace qilin::host
 
@@ -48,6 +88,10 @@ void after_return(Context& c, uint32_t fn) {
 
 void before_entry(Context& c, uint32_t fn) {
     static const uint32_t package = host::build_address("package begins");
+    static const uint32_t frame = host::build_address("frame begins");
+    static const uint32_t input = host::build_address("controllers read");
+    if (fn == frame) return host::frame_begins(c);
+    if (fn == input) return host::input_update(c);
     if (fn == package) return host::package_begins(c);
     trap(fn, "a function marked before_entry that has no hook (host/game_hooks.cpp)");
 }

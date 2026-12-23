@@ -429,6 +429,8 @@ struct Device {
     TexturePacks packs;  // replacements and dumps (texture_packs.hpp; the settings' texture_packs and dump_textures)
 };
 Device* g_device = nullptr;
+std::atomic<float> g_game_step{0.0f};
+std::atomic<float> g_game_frame_limit{60.0f};
 void apply_settings(Device& d, const platform::Settings& s);
 // A trace of what the game draws, for finding rendering bugs (docs/graphics.md):
 // QILIN_TRACE_DRAWS=N[,M] logs every clear, draw and copy of frames N to M
@@ -540,30 +542,78 @@ void run_vblanks(rt::Context& c, Device& d, uint32_t until, bool swap_done) {
     }
 }
 
-// The game times its frames itself: its end of frame (0xF1E60, after Swap)
-// reads the time-stamp counter (0xF60F0) and turns the ticks since the
-// last frame into seconds (0xF6120, by the clock rate it measured against
-// QueryPerformanceCounter at start-up, 0xF6010), and its updates scale by
-// that step. So there is nothing to replace: at any frame rate the game moves
-// by the time that passed, as the runtime's rdtsc follows the host's clock.
+// The game times its frames itself: its main loop's frame (0x33720) reads
+// the time-stamp counter (0xF60F0) and turns the ticks since the last frame
+// into frames a second (0xF6120, by the clock rate it measured against
+// QueryPerformanceCounter at start-up, 0xF6010); its updates scale by the
+// step, 60 over that rate. But the loop first waits, sleeping, while that
+// rate is over its limit at +0x6C, 60: above 60 Hz the game still made only
+// 60 frames a second. game_hooks.cpp sets the limit by the frame rate
+// setting at each frame (game_frame_limit).
 // Debugging aids for exploring the game in scripted runs (docs/runtime.md):
 // QILIN_DUMP_RAM=frame,file writes guest memory to a file at that frame
 // (to find where the game keeps something by comparing two dumps), and
 // QILIN_POKE=frame:addr=value[,addr=value...] (hexadecimal, 32-bit words)
 // writes guest memory once at that frame (to unlock a place the script
-// can't reach yet). Neither is set in normal use.
+// can't reach yet); QILIN_POKE=ms:T:addr=value[,...] at T ms of the
+// script's clock instead (from the first controller poll, as an ms: press
+// script counts), the same moment at any frame rate. Neither is set in
+// normal use.
 void debug_memory(rt::Context& c, const Device& d) {
     static const char* dump = std::getenv("QILIN_DUMP_RAM");
     static const char* poke = std::getenv("QILIN_POKE");
-    if (dump && d.frames_shown == std::strtoull(dump, nullptr, 10)) {
-        const char* comma = std::strchr(dump, ',');
-        if (!comma) unmodelled("QILIN_DUMP_RAM", "a value without ,file");
-        FILE* f = std::fopen(comma + 1, "wb");
-        if (!f || std::fwrite(c.mem, 1, c.mem_size, f) != c.mem_size) unmodelled("QILIN_DUMP_RAM", strf("writing %s", comma + 1));
-        std::fclose(f);
+    // QILIN_WATCH=[ms:]AT:ADDR[,ADDR...] (hexadecimal addresses): from then
+    // on, the game's functions that write each word are logged (what writes
+    // a value a RAM dump found; guest_ram.cpp's watch_guest_word).
+    static const char* watch = std::getenv("QILIN_WATCH");
+    if (watch && *watch) {
+        const bool by_ms = std::strncmp(watch, "ms:", 3) == 0;
+        const char* entry = watch + (by_ms ? 3 : 0);
+        const uint64_t at = std::strtoull(entry, nullptr, 10);
+        const int64_t script_ms = by_ms ? host::script_elapsed_ms() : -1;
+        if (by_ms ? script_ms >= 0 && uint64_t(script_ms) >= at : d.frames_shown >= at) {
+            const char* colon = std::strchr(entry, ':');
+            if (!colon) unmodelled("QILIN_WATCH", "a value without :address");
+            for (const char* p = colon + 1; *p;) {
+                char* end = nullptr;
+                std::string why;
+                if (!host::watch_guest_word(uint32_t(std::strtoul(p, &end, 16)), &why)) unmodelled("QILIN_WATCH", why);
+                p = *end == ',' ? end + 1 : end;
+                if (*end && *end != ',') unmodelled("QILIN_WATCH", "addresses not separated by commas");
+            }
+            watch = nullptr;
+        }
     }
-    if (poke && d.frames_shown >= std::strtoull(poke, nullptr, 10)) {
-        const char* p = std::strchr(poke, ':');
+    // QILIN_DUMP_RAM=[ms:]AT,FILE[;AT,FILE...]: several dumps (two at the same
+    // moments of runs at two frame rates find what moves by the frame).
+    if (dump && *dump) {
+        const bool by_ms = std::strncmp(dump, "ms:", 3) == 0;
+        const char* entry = dump + (by_ms ? 3 : 0);
+        const uint64_t at = std::strtoull(entry, nullptr, 10);
+        const int64_t script_ms = by_ms ? host::script_elapsed_ms() : -1;
+        if (by_ms ? script_ms >= 0 && uint64_t(script_ms) >= at : d.frames_shown >= at) {
+            const char* comma = std::strchr(entry, ',');
+            if (!comma) unmodelled("QILIN_DUMP_RAM", "a value without ,file");
+            const char* semi = std::strchr(comma, ';');
+            const std::string file(comma + 1, semi ? size_t(semi - comma - 1) : std::strlen(comma + 1));
+            FILE* f = std::fopen(file.c_str(), "wb");
+            // RAM: the guest's view is 4 GB, mostly unmapped (a write of it
+            // all failed at the first hole and stopped the run).
+            const size_t bytes = std::min<size_t>(c.mem_size, host::memory_map().ram_size);
+            const bool written = f && std::fwrite(c.mem, 1, bytes, f) == bytes;
+            if (f) std::fclose(f);
+            if (!written) unmodelled("QILIN_DUMP_RAM", strf("writing %s", file.c_str()));
+            // The next entry, keeping the ms: form.
+            static std::string rest;
+            rest = semi ? (by_ms ? "ms:" : "") + std::string(semi + 1) : std::string();
+            dump = rest.c_str();
+        }
+    }
+    const bool poke_ms = poke && std::strncmp(poke, "ms:", 3) == 0;
+    const uint64_t poke_at = poke ? std::strtoull(poke + (poke_ms ? 3 : 0), nullptr, 10) : 0;
+    const int64_t script_ms = poke_ms ? host::script_elapsed_ms() : -1;
+    if (poke && (poke_ms ? script_ms >= 0 && uint64_t(script_ms) >= poke_at : d.frames_shown >= poke_at)) {
+        const char* p = std::strchr(poke + (poke_ms ? 3 : 0), ':');
         if (!p) unmodelled("QILIN_POKE", "a value without frame:");
         for (++p; *p;) {
             char* end = nullptr;
@@ -629,11 +679,14 @@ void frame_pacing(rt::Context& c, Device& d) {
         run_vblanks(c, d, target, true);
         return;
     }
-    float hz = d.config.window ? d.config.window->refresh_rate() : 0.0f;
+    float hz = d.config.refresh_hz > 0 ? d.config.refresh_hz : d.config.window ? d.config.window->refresh_rate() : 0.0f;
     if (hz < 24.0f || hz > 1000.0f) hz = float(kVblankHz);
     if (d.frame_rate == Rate::Sixty) hz = std::min(hz, float(kVblankHz));
     const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / hz));
-    const auto now = Clock::now();
+    // The runtime's clock: in virtual time the host's would put the frame's
+    // time in another clock than the wait's (the frames came as fast as the
+    // host made them, 2 ms of virtual time apart).
+    const auto now = host::clock::now();
     bool by_display = false;
     // A frame with time to spare waits for its time, the guest's other
     // threads running meanwhile. One that's late gives way for up to kYield
@@ -659,9 +712,9 @@ void frame_pacing(rt::Context& c, Device& d) {
             if (d.next_frame < now - period || d.next_frame > now + 2 * period) d.next_frame = now;  // fell behind, or a new start
             wake = std::max(wake, d.next_frame);
             if (!host::clock::is_virtual()) give_way(d.next_frame);
-            else if (wake > Clock::now()) host::sched::sleep_until(wake);
+            else if (wake > host::clock::now()) host::sched::sleep_until(wake);
         } else if (host::clock::is_virtual()) {
-            if (wake > Clock::now()) host::sched::sleep_until(wake);
+            if (wake > host::clock::now()) host::sched::sleep_until(wake);
         } else {
             // Unlimited: the others have up to kYield, but only while one of
             // them is ready (GBTGhoulies: a sleep of kYield, ending on the
@@ -693,7 +746,7 @@ void deliver_frame(Device& d) {
     const uint64_t n = ++d.frames_shown;
     frame_shown();
     static const char* trace_dir = std::getenv("QILIN_TRACE_DUMP");
-    if ((!d.config.dump_dir.empty() && n % d.config.dump_every == 0) || (trace_dir && trace_draws(d) && std::exchange(g_trace_matched, false))) {
+    if ((!d.config.dump_dir.empty() && !d.config.dump_ms && n % d.config.dump_every == 0) || (trace_dir && trace_draws(d) && std::exchange(g_trace_matched, false))) {
         gfx::Image im = d.renderer->read_front_buffer();
         for (size_t i = 0; i < im.rgba.size(); i += 4) {  // as the TV gets it: through the gamma ramp, alpha unused
             for (int k = 0; k < 3; ++k) im.rgba[i + k] = d.gamma[k][im.rgba[i + k]];
@@ -717,6 +770,32 @@ void deliver_frame(Device& d) {
                 im.rgba[i + 3] = 255;
             }
             gfx::write_png_later(dir + strf(pass ? "/full_%05llu.png" : "/frame_%05llu.png", (unsigned long long)n), std::move(im));
+        }
+    }
+    // --dump-ms and --until-ms: by the run's clock from the first frame.
+    if (d.config.dump_ms || d.config.until_ms) {
+        static const auto first = host::clock::now();
+        static uint64_t next_dump = 0;
+        const uint64_t ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(host::clock::now() - first).count());
+        if (d.config.dump_ms && !d.config.dump_dir.empty() && ms >= next_dump) {
+            const uint64_t slot = ms / d.config.dump_ms * d.config.dump_ms;
+            next_dump = slot + d.config.dump_ms;
+            // At the render resolution and the picture's shape, as the
+            // player sees it (the HUD's placement on a wide one shows).
+            gfx::Image im = d.renderer->read_front_buffer_full();
+            for (size_t i = 0; i < im.rgba.size(); i += 4) {
+                for (int k = 0; k < 3; ++k) im.rgba[i + k] = d.gamma[k][im.rgba[i + k]];
+                im.rgba[i + 3] = 255;
+            }
+            gfx::write_png_later(d.config.dump_dir + strf("/frame_t%07llums.png", (unsigned long long)slot), std::move(im));
+        }
+        if (d.config.until_ms && ms >= d.config.until_ms && !g_stop_asked) {
+            std::fflush(stderr);
+            std::printf("qilin_run: %llu frames presented in %llu ms; stopping as asked (--until-ms)\n", (unsigned long long)n,
+                        (unsigned long long)ms);
+            std::fflush(stdout);
+            stop_run(d);
+            return;
         }
     }
     if (d.config.max_frames && n >= d.config.max_frames && !g_stop_asked) {
@@ -1678,8 +1757,13 @@ void apply_settings(Device& d, const platform::Settings& s) {
     p.mask = float(s.mask) / 100.0f;
     p.vsync = s.vsync;
     p.low_latency = s.low_latency;
-    // Virtual time paces frames by the console's vblanks only.
-    d.frame_rate = host::clock::is_virtual() ? platform::Settings::FrameRate::Original : s.frame_rate;
+    // Virtual time paces frames by the console's vblanks, unless the run
+    // gives a display rate (--refresh): then by the setting at that rate.
+    d.frame_rate = host::clock::is_virtual() && !(d.config.refresh_hz > 0) ? platform::Settings::FrameRate::Original : s.frame_rate;
+    {
+        using Rate = platform::Settings::FrameRate;
+        g_game_frame_limit.store(d.frame_rate == Rate::Original || d.frame_rate == Rate::Sixty ? 60.0f : 1000.0f, std::memory_order_relaxed);
+    }
     p.aspect = d.aspect ? d.aspect : 16.0f / 9.0f;  // a new shape comes with the game's next frame (update_aspect)
     show_picture(d);
     d.renderer->set_anisotropy(s.anisotropy);
@@ -1939,11 +2023,12 @@ void swap(rt::Context& c) {
                                : d.frame_rate == Rate::Sixty  ? "60"
                                : d.frame_rate == Rate::Display ? "the display's"
                                                                : "unlimited";
-            const float hz = d.config.window ? d.config.window->refresh_rate() : 0.0f;
+            const float hz = d.config.refresh_hz > 0 ? d.config.refresh_hz : d.config.window ? d.config.window->refresh_rate() : 0.0f;
             std::vector<std::string> details;
             details.push_back(hz > 0 ? strf("target: %s  (display %.0f Hz)", rate, double(hz)) : strf("target: %s", rate));
             details.push_back(strf("vsync %s%s", d.picture.vsync ? "on" : "off", d.picture.vsync && d.picture.low_latency ? ", low latency" : ""));
-            // (The sister game shows its time step here; this game's isn't located yet.)
+            // The game's time step (game_hooks.cpp), 1 a frame at 60 frames a second.
+            if (const float step = host::game_step(); step > 0) details.push_back(strf("game step %.3f (%.0f a second)", double(step), 60.0 / double(step)));
             d.menu->frame_shown(std::chrono::duration<double, std::milli>(now - d.last_shown).count(), std::move(details));
         }
         d.last_shown = now;
@@ -6197,6 +6282,10 @@ D3dConfig& config_storage() {
 
 
 const D3dConfig& d3d_config() { return config_storage(); }
+
+float game_frame_limit() { return g_game_frame_limit.load(std::memory_order_relaxed); }
+void set_game_step(float step) { g_game_step.store(step, std::memory_order_relaxed); }
+float game_step() { return g_game_step.load(std::memory_order_relaxed); }
 
 void shutdown_d3d() {
     // The device belongs to the process through g_device, a raw pointer that

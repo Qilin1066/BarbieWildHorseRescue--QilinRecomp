@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdio>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -20,6 +21,8 @@ namespace {
 
 struct Press {
     uint64_t from = 0, until = 0;
+    std::string text;   // as the script gives it, for the run's log
+    bool told = false;  // its start written to the log
     uint16_t buttons = 0;
     uint8_t analog = 0;  // bit n: analog button n fully pressed
     int16_t thumbs[4] = {};  // full deflections: left x, y, right x, y (y positive up)
@@ -32,6 +35,9 @@ struct Script {
 };
 std::array<Script, platform::Input::kPorts> g_scripts;
 std::mutex g_scripts_mutex;
+// The first poll of any scripted port: what QILIN_POKE's ms: form and the
+// log's times count from.
+std::optional<clock::Clock::time_point> g_first_poll;
 
 }  // namespace
 
@@ -40,15 +46,21 @@ platform::PadState with_script(uint32_t port, platform::PadState s) {
     if (port >= g_scripts.size() || g_scripts[port].presses.empty()) return s;
     Script& script = g_scripts[port];
     s.connected = true;
-    uint64_t now = frames_shown();
-    if (script.milliseconds) {
-        const auto tick = clock::now();
-        auto& epoch = script.epoch;
-        if (!epoch) epoch = tick;
-        now = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(tick - *epoch).count());
-    }
-    for (const Press& p : script.presses)
+    const uint64_t frame = frames_shown();
+    const auto tick = clock::now();
+    if (!g_first_poll) g_first_poll = tick;
+    auto& epoch = script.epoch;
+    if (!epoch) epoch = tick;
+    const uint64_t ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(tick - *epoch).count());
+    const uint64_t now = script.milliseconds ? ms : frame;
+    for (Press& p : script.presses)
         if (now >= p.from && now < p.until) {
+            // Each press's start in the log, by frame and by the script's
+            // clock both: a frame script's presses rewritten as an ms:
+            // script land at the same moments at any frame rate.
+            if (!std::exchange(p.told, true))
+                std::printf("qilin_run: port %u press %s at frame %llu, %llu ms\n", port + 1, p.text.c_str(), (unsigned long long)frame,
+                            (unsigned long long)ms);
             s.buttons |= p.buttons;
             for (uint32_t i = 0; i < 8; ++i)
                 if (p.analog & (1u << i)) s.analog[i] = 255;
@@ -56,6 +68,12 @@ platform::PadState with_script(uint32_t port, platform::PadState s) {
                 if (p.thumbs[i]) s.thumbs[i] = p.thumbs[i];
         }
     return s;
+}
+
+int64_t script_elapsed_ms() {
+    const std::lock_guard lock(g_scripts_mutex);
+    if (!g_first_poll) return -1;
+    return int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - *g_first_poll).count());
 }
 
 uint64_t scripted_connection_id(uint32_t port) {
@@ -137,7 +155,8 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port) 
             return fail(strf("\"%.*s\" presses nothing", int(item.size()), item.data()));
         }
         p.until = p.from + hold;
-        out.push_back(p);
+        p.text = std::string(item);
+        out.push_back(std::move(p));
     }
     const std::lock_guard lock(g_scripts_mutex);
     const Script& previous = g_scripts[port];

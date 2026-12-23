@@ -28,6 +28,7 @@
 #include <ctime>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "host.hpp"
@@ -316,6 +317,22 @@ struct ReadOnly {
 };
 ReadOnly g_read_only[8];
 int g_read_only_count = 0;
+// The words QILIN_WATCH watches (watch_guest_word), their pages made
+// read-only. On Windows a write elsewhere in such a page is let through (the
+// page writable for one instruction, the trap flag set, then read-only
+// again); a write to a watched word is logged with the game's function that
+// made it, once for each word and function, and let through the same way.
+// Elsewhere the first write to a watched page stops the run, named.
+struct Watch {
+    uint32_t word, page;
+};
+Watch g_watches[8];
+std::atomic<int> g_watch_count{0};
+bool watched_page(uint32_t guest) {
+    for (int k = 0, n = g_watch_count.load(); k < n; ++k)
+        if (guest - g_watches[k].page < host_page()) return true;
+    return false;
+}
 
 // The stop for an access to guest memory that isn't mapped: written with
 // nothing but write(2)-like calls, as it runs in a fault handler. At or
@@ -336,8 +353,10 @@ int g_read_only_count = 0;
     char written_ro[] =
         "qilin: stopped: the game wrote to read-only data at 00000000 (an XBE section that isn't writable: qilin lift read "
         "constants from it, so lifted code and memory would disagree)\n";
-    char* const line = past_4g ? wrapped : read_only ? written_ro : plain;
-    const size_t n = past_4g ? sizeof wrapped - 1 : read_only ? sizeof written_ro - 1 : sizeof plain - 1;
+    char watched_write[] = "qilin: stopped: a write at 00000000, in the page QILIN_WATCH watches\n";
+    const bool watched = !past_4g && watched_page(guest);
+    char* const line = past_4g ? wrapped : watched ? watched_write : read_only ? written_ro : plain;
+    const size_t n = past_4g ? sizeof wrapped - 1 : watched ? sizeof watched_write - 1 : read_only ? sizeof written_ro - 1 : sizeof plain - 1;
     char* digits = std::strchr(line, '0');  // the eight digits
     for (int k = 7; k >= 0; --k) digits[7 - k] = "0123456789ABCDEF"[(guest >> (4 * k)) & 0xF];
     // The build's line first (build_line.hpp), with its end.
@@ -369,9 +388,60 @@ int g_read_only_count = 0;
 
 bool in_reservation(uintptr_t a) { return g_base && a >= uintptr_t(g_base) && a - uintptr_t(g_base) < kReservation; }
 
+uintptr_t image_offset(uintptr_t pc);
+
 #if defined(_WIN32)
+thread_local uint8_t* t_watch_rearm = nullptr;  // the watched page to make read-only again after one instruction
 LONG CALLBACK on_fault(EXCEPTION_POINTERS* e) {
     const EXCEPTION_RECORD* r = e->ExceptionRecord;
+    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && t_watch_rearm) {
+        DWORD was = 0;
+        VirtualProtect(std::exchange(t_watch_rearm, nullptr), host_page(), PAGE_READONLY, &was);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 && r->ExceptionInformation[0] == 1 &&
+        in_reservation(uintptr_t(r->ExceptionInformation[1]))) {
+        const uintptr_t at = uintptr_t(r->ExceptionInformation[1]);
+        const uint32_t guest = uint32_t(at - uintptr_t(g_base));
+        if (at - uintptr_t(g_base) < k4G && watched_page(guest)) {
+            for (int k = 0, n = g_watch_count.load(); k < n; ++k) {
+                if (guest + 4 <= g_watches[k].word || guest >= g_watches[k].word + 4) continue;
+                uintptr_t past = 0;
+                const uintptr_t pc = uintptr_t(r->ExceptionAddress);
+                const uint32_t fn = g_lifted_function_at ? g_lifted_function_at(pc, &past) : 0;
+                static std::pair<uint32_t, uint32_t> told[64];
+                static int told_count = 0;
+                const std::pair<uint32_t, uint32_t> key{g_watches[k].word, fn};
+                if (std::find(told, told + told_count, key) == told + told_count) {
+                    if (told_count < int(std::size(told))) told[told_count++] = key;
+                    // And what called it: the words on the guest's stack that
+                    // could be return addresses into the XBE's code (the
+                    // stack as of its last call: a few may be stale).
+                    char callers[160] = "";
+                    if (const rt::Context* ctx = current_context()) {
+                        size_t used = 0;
+                        for (uint32_t a = ctx->esp, found = 0; found < 6 && a - ctx->esp < 0x200 && uint64_t(a) + 4 <= rt::g_ram_size; a += 4) {
+                            uint32_t v = 0;
+                            std::memcpy(&v, g_base + a, 4);
+                            if (v < 0x11000 || v >= 0x200000) continue;
+                            used += size_t(std::snprintf(callers + used, sizeof callers - used, " %08X", v));
+                            ++found;
+                        }
+                    }
+                    std::fprintf(stderr,
+                                 "qilin: QILIN_WATCH: %08X written by the game's function %08X (+0x%llX), the program +0x%llX; on the stack:%s\n",
+                                 g_watches[k].word, fn, (unsigned long long)past, (unsigned long long)image_offset(pc), callers);
+                }
+            }
+            uint8_t* page = g_base + (guest & ~uint32_t(host_page() - 1));
+            DWORD was = 0;
+            if (VirtualProtect(page, host_page(), PAGE_READWRITE, &was)) {
+                t_watch_rearm = page;
+                e->ContextRecord->EFlags |= 0x100;  // the trap flag: back here after the write
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+    }
     if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 && in_reservation(uintptr_t(r->ExceptionInformation[1])))
         stop_at(uintptr_t(r->ExceptionInformation[1]), uintptr_t(r->ExceptionAddress));
     return EXCEPTION_CONTINUE_SEARCH;
@@ -603,6 +673,23 @@ bool protect_guest_pages(uint32_t at, uint32_t size, std::string* error) {
     if (!host_read_only(g_base + lo, hi - lo, error)) return false;
     if (g_read_only_count < int(std::size(g_read_only))) g_read_only[g_read_only_count++] = {uint32_t(lo), uint32_t(hi)};
     return lo >= kWrap || host_read_only(g_base + k4G + lo, std::min<size_t>(hi, kWrap) - lo, error);
+}
+
+bool watch_guest_word(uint32_t at, std::string* error) {
+    const size_t page = host_page();
+    const uint32_t lo = uint32_t(at & ~(page - 1));
+    if (!g_base || uint64_t(lo) + page > rt::g_ram_size) {
+        *error = "not inside guest RAM";
+        return false;
+    }
+    const int n = g_watch_count.load();
+    if (n >= int(std::size(g_watches))) {
+        *error = "more than eight words";
+        return false;
+    }
+    g_watches[n] = {at, lo};
+    g_watch_count = n + 1;
+    return host_read_only(g_base + lo, page, error);
 }
 
 // The calling thread's CPU time, in milliseconds: its work, not its waits.

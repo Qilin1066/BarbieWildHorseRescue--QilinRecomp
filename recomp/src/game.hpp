@@ -179,7 +179,11 @@ inline Conventions conventions() {
     // before the game's language is set (0x321C0, from 0xE9BCE), which this
     // US build always sets to US English: the settings' language goes in.
     c.after_return = {0xF2E60};
-    c.before_entry = {0x321C0};
+    // And before each of the game's frames (0x33720, from its main loop):
+    // its own limit of 60 frames a second set by the frame rate setting; and
+    // before the engine's controller update (0xF7150), passed 1/60 a frame
+    // at any frame rate: the frame's own time.
+    c.before_entry = {0x321C0, 0x33720, 0xF7150};
     return c;
 }
 
@@ -240,6 +244,8 @@ inline const std::vector<RuntimeAddress> kRuntimeAddresses = {
     {"XInitDevices jump", 0x20421F},    // xinput.cpp: a jump to XInitDevices, which the engine calls
     {"projection built", 0xF2E60},      // game_hooks.cpp: after_return
     {"package begins", 0x321C0},        // game_hooks.cpp: before_entry
+    {"frame begins", 0x33720},          // game_hooks.cpp: before_entry
+    {"controllers read", 0xF7150},      // game_hooks.cpp: before_entry
 };
 
 // XDK functions the symbol database doesn't name, identified by reading

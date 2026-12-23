@@ -165,7 +165,8 @@ int main(int argc, char** argv) {
             continue;
         }
         constexpr std::array valued = {"--ram-mb", "--game-dir", "--data-dir", "--dump-audio", "--audio-channels", "--press",
-                                       "--press-port", "--dump-frames", "--dump-every", "--frames", "--gpu"};
+                                       "--press-port", "--dump-frames", "--dump-every", "--frames", "--gpu", "--refresh", "--dump-ms",
+                                       "--until-ms"};
         constexpr std::array switches = {"--mute", "--headless", "--virtual-time", "--fullscreen", "--any-build"};
         if (a.starts_with('-') && !std::ranges::contains(valued, a) && !std::ranges::contains(switches, a)) {
             std::fprintf(stderr, "qilin_run: unknown option %s\n", argv[k]);
@@ -250,6 +251,23 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "qilin_run: --frames takes a positive whole number\n");
                 return 2;
             }
+        } else if (a == "--refresh" && k + 1 < argc) {
+            uint32_t hz = 0;
+            if (!number(argv[++k], hz) || hz < 24 || hz > 1000) {
+                std::fprintf(stderr, "qilin_run: --refresh takes a refresh rate from 24 to 1000 Hz\n");
+                return 2;
+            }
+            d3d.refresh_hz = float(hz);
+        } else if (a == "--dump-ms" && k + 1 < argc) {
+            if (!number(argv[++k], d3d.dump_ms) || !d3d.dump_ms) {
+                std::fprintf(stderr, "qilin_run: --dump-ms takes a positive whole number of milliseconds\n");
+                return 2;
+            }
+        } else if (a == "--until-ms" && k + 1 < argc) {
+            if (!number(argv[++k], d3d.until_ms) || !d3d.until_ms) {
+                std::fprintf(stderr, "qilin_run: --until-ms takes a positive whole number of milliseconds\n");
+                return 2;
+            }
         } else if (a == "--gpu" && k + 1 < argc) {
             if (!number(argv[++k], d3d.gpu) || d3d.gpu < 0) {
                 std::fprintf(stderr, "qilin_run: --gpu takes a device index (0 or more)\n");
@@ -269,10 +287,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "qilin_run: --dump-every goes with --dump-frames DIR\n");
         return 2;
     }
+    if (d3d.dump_ms && (d3d.dump_dir.empty() || d3d.dump_every > 1)) {
+        std::fprintf(stderr, "qilin_run: --dump-ms goes with --dump-frames DIR, without --dump-every\n");
+        return 2;
+    }
     if (!path) {
         std::fprintf(stderr,
                      "usage: qilin_run [--ram-mb N] [--game-dir DIR] [--data-dir DIR] [--dump-audio FILE.wav] [--mute] [--audio-channels 2|6]\n"
                      "                 [--headless] [--fullscreen] [--dump-frames DIR [--dump-every N]] [--frames N] [--press SCRIPT] [--press-port N SCRIPT] [--virtual-time] [--gpu N] [--any-build] <game>\n"
+                     "                 [--refresh HZ] [--dump-ms MS] [--until-ms MS]\n"
                      "  <game>           an extracted disc's folder, or its default.xbe\n"
                      "  --ram-mb N       guest RAM in MB (%u by default, as the retail Xbox)\n"
                      "  --game-dir DIR   the extracted disc (default: default.xbe's directory)\n"
@@ -290,6 +313,12 @@ int main(int argc, char** argv) {
                      "  --press-port N SCRIPT  the same for controller port N (1 to 4)\n"
                      "  --virtual-time   time moves as the game runs, not by the host's clock: a run goes the same way\n"
                      "                   every time, however fast the host (for --press scripts; no sound device)\n"
+                     "  --refresh HZ     the display's refresh rate (24 to 1000) where there is no window, and in virtual time,\n"
+                     "                   which then paces by the frame rate setting at it (else the console's 60 Hz)\n"
+                     "  --dump-ms MS     with --dump-frames, the first frame shown at or after each MS of the run's clock,\n"
+                     "                   as frame_tNNNNNNNms.png at the render resolution: runs at different frame rates compare\n"
+                     "                   picture for picture\n"
+                     "  --until-ms MS    stop after MS of the run's clock (from the first frame)\n"
                      "  --gpu N          the Vulkan device to draw with, by index (default: the best)\n"
                      "  --any-build      run an executable that is not the supported build\n",
                      host::kRetailRamMb, qilin::utf8_path(platform::default_data_folder()).c_str());
