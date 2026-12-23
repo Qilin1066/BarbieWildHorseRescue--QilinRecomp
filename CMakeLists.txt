@@ -536,6 +536,25 @@ if(QILIN_GEN_DIR)
     file(GLOB QILIN_GEN_SOURCES CONFIGURE_DEPENDS "${QILIN_GEN_DIR}/*.cpp")
     qilin_runner(qilin_run ${QILIN_GEN_SOURCES})
     target_include_directories(qilin_run PRIVATE "${QILIN_GEN_DIR}")
+    # Scripted routes through the game (tools/tests/routes.py): the yard, a
+    # trail and The Races, at 60 and 144 Hz (the trail 120), 4:3 and 32:9; each frame at a
+    # moment the same at both rates. Long (minutes each) and only with the
+    # extracted disc named: -DQILIN_ROUTES_DISC=<folder>.
+    set(QILIN_ROUTES_DISC "" CACHE PATH "extracted disc for the scripted route tests (tools/tests/routes.py); empty: none")
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(QILIN_ROUTES_DISC AND Python3_Interpreter_FOUND)
+        # The trail's poked trigger holds at 60 and 120 Hz (routes.py).
+        foreach(route yard trail races)
+            set(fast 144)
+            if(route STREQUAL "trail")
+                set(fast 120)
+            endif()
+            add_test(NAME qilin_route_${route} COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/routes.py
+                     --qilin-run $<TARGET_FILE:qilin_run> --disc ${QILIN_ROUTES_DISC} --out ${CMAKE_BINARY_DIR}/routes
+                     --route ${route} --refresh 60 --refresh ${fast} --aspect 4:3 --aspect 32:9)
+            set_tests_properties(qilin_route_${route} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 7200 LABELS routes)
+        endforeach()
+    endif()
 endif()
 
 # ---- The player kit: everything qilin_run needs but the code lifted from default.xbe ----
@@ -721,3 +740,10 @@ set_tests_properties(qilin_run_twice PROPERTIES PASS_REGULAR_EXPRESSION "--frame
 set_tests_properties(qilin_run_two_scripts PROPERTIES PASS_REGULAR_EXPRESSION "two scripts for controller port 1" TIMEOUT 60)
 set_tests_properties(qilin_run_frames_zero PROPERTIES PASS_REGULAR_EXPRESSION "--frames takes a positive whole number" TIMEOUT 60)
 set_tests_properties(qilin_run_dump_every_alone PROPERTIES PASS_REGULAR_EXPRESSION "--dump-every goes with --dump-frames" TIMEOUT 60)
+# The options for runs at other frame rates (--refresh, --dump-ms, --until-ms), refused out of range or alone.
+add_test(NAME qilin_run_refresh_range COMMAND qilin_program_hello --any-build --refresh 5 ${qilin_hello_disc})
+add_test(NAME qilin_run_dump_ms_alone COMMAND qilin_program_hello --any-build --dump-ms 100 ${qilin_hello_disc})
+add_test(NAME qilin_run_until_ms_zero COMMAND qilin_program_hello --any-build --until-ms 0 ${qilin_hello_disc})
+set_tests_properties(qilin_run_refresh_range PROPERTIES PASS_REGULAR_EXPRESSION "--refresh takes a refresh rate from 24 to 1000" TIMEOUT 60)
+set_tests_properties(qilin_run_dump_ms_alone PROPERTIES PASS_REGULAR_EXPRESSION "--dump-ms goes with --dump-frames" TIMEOUT 60)
+set_tests_properties(qilin_run_until_ms_zero PROPERTIES PASS_REGULAR_EXPRESSION "--until-ms takes a positive whole number" TIMEOUT 60)
