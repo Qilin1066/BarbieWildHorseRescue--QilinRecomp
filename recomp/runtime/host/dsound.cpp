@@ -168,6 +168,7 @@ struct DirectSound {
     std::thread mixer;
     std::atomic<bool> quit{false};
     float volume = 1.0f;                                 // the settings' volume, on what goes to the device
+    audio::OutputGain gain;                              // what applies it, without a step
     float peak = 0;                                      // the mix's loudest sample since the sound log last looked
     bool paused = false;                                 // the settings menu is up: nothing mixed, the clock stopped
     std::chrono::steady_clock::time_point paused_at;
@@ -377,17 +378,18 @@ void mix_block(DirectSound& d, uint32_t n) {
         d.wav.reset();
     }
     for (float x : d.stereo) d.peak = std::max(d.peak, std::fabs(x));
-    const float v = d.volume;
+    // The settings' volume ramps to a new level (OutputGain): a slider's
+    // steps, muting in the background and the menu's pause each clicked.
     if (d.out && d.out->channels() == 6) {
         d.speakers.resize(size_t(n) * 6);
         for (uint32_t i = 0; i < n; ++i) {
             float* o = &d.speakers[size_t(i) * 6];
-            o[0] = fl[i] * v, o[1] = fr[i] * v, o[2] = fc[i] * v, o[3] = lfe[i] * v, o[4] = bl[i] * v, o[5] = br[i] * v;
+            o[0] = fl[i], o[1] = fr[i], o[2] = fc[i], o[3] = lfe[i], o[4] = bl[i], o[5] = br[i];
         }
+        d.gain.process(d.speakers.data(), n, 6, d.volume);
         d.out->push(d.speakers.data(), n);
     } else if (d.out) {
-        if (v != 1.0f)
-            for (float& x : d.stereo) x *= v;
+        d.gain.process(d.stereo.data(), n, 2, d.volume);
         d.out->push(d.stereo.data(), n);
     }
 }
@@ -925,12 +927,21 @@ Hrtf hrtf_of(rt::Context& c, uint32_t azimuth, uint32_t elevation, bool disabled
 // 1 d2; 2 d3, d4; 3 d5, d6; 4 d7, d8; 5 d9; 6 the head-related filter's two
 // angles; 7 the 3D filter's coefficients). The head-related filter comes
 // from the original's lookup, called before the mixer's lock is taken.
-void apply_voice_data(rt::Context& c, uint32_t a, uint32_t p, bool disabled, const char* fn) {
+// From a commit (block: the voice's 3D block it ran for) the buffer may have
+// been released by another of the game's threads while the calculator ran,
+// as guest code, without the lock, and its block handed to another buffer
+// since: then the data is for nothing and is dropped. (It stopped the runtime
+// as "a buffer the runtime didn't create".)
+void apply_voice_data(rt::Context& c, uint32_t a, uint32_t p, bool disabled, const char* fn, uint32_t block = 0) {
     const uint32_t flags = ld(c, p);
     std::optional<Hrtf> hrtf;
     if (flags & 0x40) hrtf = hrtf_of(c, ld(c, p + 0x28), ld(c, p + 0x2C), disabled);
     Lock lock_(ds().m);
     catch_up(c);
+    if (block) {
+        const auto it = ds().buffers.find(a);
+        if (it == ds().buffers.end() || it->second->block3d != block) return;
+    }
     Buffer& b = buffer(c, a, fn);
     if (flags & 0xFF) {
         static constexpr uint8_t kFirst[8] = {1, 2, 3, 5, 7, 9, 10, 12}, kCount[8] = {1, 1, 2, 2, 2, 1, 2, 2};
@@ -988,7 +999,7 @@ void commit_3d(rt::Context& c, uint32_t a, uint32_t blk) {
     c.eax = saved[0], c.ecx = saved[1], c.edx = saved[2], c.ebx = saved[3];
     st(c, blk, 0);
     st(c, blk + 0x7C, 0);
-    apply_voice_data(c, a, data, ld(c, blk + 0x40) == 2, "CommitDeferredSettings");
+    apply_voice_data(c, a, data, ld(c, blk + 0x40) == 2, "CommitDeferredSettings", blk);
     st(c, data, 0);
 }
 
@@ -1786,11 +1797,26 @@ void pause_audio(bool paused) {
         catch_up_locked();
         d.paused_at = host::clock::now();
         d.paused = true;
+        // Down to silence over a few milliseconds, not cut off mid-wave.
+        if (d.out)
+            if (const std::vector<float>& tail = d.gain.stop(); tail.size() == size_t(audio::OutputGain::kRamp) * d.out->channels())
+                d.out->push(tail.data(), audio::OutputGain::kRamp);
     } else {
         d.epoch += host::clock::now() - d.paused_at;
         d.paused = false;
         if (d.out) d.out->prime();
     }
+}
+
+// The sound's device or layout changed in the settings menu: opened again at
+// once (under the mixer's lock: a block is mixed whole for one layout).
+void set_audio_device(const std::string& device) {
+    Lock lock_(ds().m);
+    if (ds().out) ds().out->select_device(device);
+}
+void set_audio_channels(uint32_t channels) {
+    Lock lock_(ds().m);
+    if (ds().out) ds().out->select_channels(channels);
 }
 
 void pump_audio(rt::Context& c) {

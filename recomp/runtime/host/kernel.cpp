@@ -4,6 +4,7 @@
 // own data structures, so lifted code that looks inside them (the C runtime's
 // locks, XAPI's thread data) sees what it would on the Xbox.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -20,6 +21,7 @@
 #include "host.hpp"
 #include "sched.hpp"
 #include "strf.hpp"
+#include "time.hpp"
 
 namespace qilin::host {
 namespace {
@@ -390,38 +392,64 @@ uint32_t g_language = 1;  // XC_LANGUAGE_ENGLISH; the settings' [console] langua
 // for a 16:9 screen (squeezed into its 640×480 frame, as on a 16:9 TV).
 bool g_widescreen = false;
 Setting kSettings[] = {
-    {0x002, 0, "time zone bias"},        {0x007, 1, "language: English"},
+    {0x007, 1, "language: English"},
     {0x008, 0x00400000, "video: 60 Hz"}, {0x009, 0, "audio: stereo"},
     {0x00A, 0, "parental control, games"}, {0x00B, 0, "parental control password"},
     {0x00C, 0, "parental control, movies"}, {0x011, 0, "misc flags: no auto power-down"},
     {0x012, 1, "DVD region 1"},          {0x103, 0x00400100, "AV region: NTSC-M"},
     {0x104, 1, "game region: North America"},
 };
-// The time zone's bias, in minutes (UTC is local time plus the bias), as
-// the host's is now: XAPI turns the system time (UTC) into local time with
-// it, as the dates the game shows its saves with. It was always 0, so they
-// read in UTC. Daylight saving is today's, kept for the run (no change
-// dates given: XAPI then applies none). With virtual time 0, as the clock's
-// start is fixed.
-int32_t time_zone_bias() {
-    if (clock::is_virtual()) return 0;
-    const std::time_t now = std::time(nullptr);
-    std::tm local{}, utc{};
+// The seconds east of UTC the host's local time is at Unix time `t`: the
+// local calendar fields read back as if they were UTC (no tm_gmtoff on
+// Windows), so daylight saving at that moment is in it.
+int32_t local_offset_at(int64_t t) {
+    const std::time_t at = std::time_t(t);
+    std::tm local{};
 #ifdef _WIN32
-    if (localtime_s(&local, &now) || gmtime_s(&utc, &now)) return 0;
+    if (localtime_s(&local, &at)) return 0;
 #else
-    if (!localtime_r(&now, &local) || !gmtime_r(&now, &utc)) return 0;
+    if (!localtime_r(&at, &local)) return 0;
 #endif
-    utc.tm_isdst = local.tm_isdst;  // both read back as local time: their difference is the offset
-    const std::time_t local_back = std::mktime(&local), utc_back = std::mktime(&utc);
-    if (local_back == std::time_t(-1) || utc_back == std::time_t(-1)) return 0;
-    return -int32_t(std::lround(std::difftime(local_back, utc_back) / 60.0));
+    using namespace std::chrono;
+    const sys_days day{year(local.tm_year + 1900) / month(unsigned(local.tm_mon + 1)) / std::chrono::day(unsigned(local.tm_mday))};
+    const int64_t wall = int64_t(day.time_since_epoch().count()) * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec;
+    return int32_t(wall - t);
+}
+// The player's time zone, from their system, as the console's own settings
+// would have it, its daylight saving rules included: XAPI turns the system
+// time (UTC) into local time with it, as the dates the game shows its saves
+// with. Asked once: the rules cover the clocks changing while the game
+// runs. With virtual time the console's factory zone, UTC, as the clock's
+// start is fixed.
+const time::Zone& player_zone() {
+    static const time::Zone zone = [] {
+        if (clock::is_virtual()) return time::Zone{};
+        return time::zone_from_offsets(local_offset_at, int64_t(std::time(nullptr)));
+    }();
+    return zone;
+}
+// XC_TIMEZONE_BIAS to XC_TIMEZONE_DLT_BIAS (settings 0-6) and where the user
+// section holds each: the bias, then the standard time's name, date and
+// bias, and the daylight time's. The names are four characters, the dates
+// month, week, weekday and hour. (Setting 2, the standard time's date, was
+// answered with the bias, and setting 0, the bias, stopped the game.)
+constexpr uint32_t kZoneOffsets[7] = {0x04, 0x08, 0x18, 0x28, 0x0C, 0x1C, 0x2C};
+std::array<uint32_t, 7> zone_settings() {
+    const time::Zone& z = player_zone();
+    const auto name = [](const char (&text)[5]) {
+        return uint32_t(uint8_t(text[0])) | uint32_t(uint8_t(text[1])) << 8 | uint32_t(uint8_t(text[2])) << 16 | uint32_t(uint8_t(text[3])) << 24;
+    };
+    const auto date = [](const time::ZoneDate& d) {
+        return uint32_t(d.month) | uint32_t(d.week) << 8 | uint32_t(d.weekday) << 16 | uint32_t(d.hour) << 24;
+    };
+    const bool changes = z.standard.month && z.daylight.month;
+    return {uint32_t(z.bias), name("STD\0"), changes ? date(z.standard) : 0u, uint32_t(z.standard_bias),
+            name("DST\0"), changes ? date(z.daylight) : 0u, uint32_t(z.daylight_bias)};
 }
 
 void ex_query_non_volatile_setting(rt::Context& c) {
     const uint32_t index = arg(c, 0), ptype = arg(c, 1), value = arg(c, 2), len = arg(c, 3), plen = arg(c, 4);
     const auto it = std::ranges::find(kSettings, index, &Setting::index);
-    if (index == 0x002 && it != std::end(kSettings)) it->value = uint32_t(time_zone_bias());
     if (index == 0x009 && it != std::end(kSettings)) it->value = g_audio_flags;
     if (index == 0x007 && it != std::end(kSettings)) it->value = g_language;
     if (index == 0x008 && it != std::end(kSettings)) it->value = g_widescreen ? 0x00410000u : 0x00400000u;
@@ -431,9 +459,8 @@ void ex_query_non_volatile_setting(rt::Context& c) {
         // it): checksum, time zone bias, standard and daylight names, their
         // change dates and biases, language, video and audio flags, parental
         // controls, and the network settings, 0x60 bytes. Built from the same
-        // values the single settings return; the time zone is the host's
-        // bias with no daylight saving dates, and what has no single
-        // setting is zero.
+        // values the single settings return; the time zone is the player's
+        // (player_zone), and what has no single setting is zero.
         constexpr uint32_t kUserSection = 0x60;
         if (len < kUserSection) {
             ret(c, 0xC0000023, 20);  // STATUS_BUFFER_TOO_SMALL
@@ -444,7 +471,8 @@ void ex_query_non_volatile_setting(rt::Context& c) {
             return s != std::end(kSettings) ? s->value : 0u;
         };
         for (uint32_t k = 0; k < kUserSection; k += 4) st(c, value + k, 0);
-        st(c, value + 0x04, uint32_t(time_zone_bias()));
+        const auto zone = zone_settings();
+        for (size_t k = 0; k < zone.size(); ++k) st(c, value + kZoneOffsets[k], zone[k]);
         st(c, value + 0x30, g_language);
         st(c, value + 0x34, g_widescreen ? 0x00410000u : 0x00400000u);
         st(c, value + 0x38, g_audio_flags);
@@ -458,7 +486,8 @@ void ex_query_non_volatile_setting(rt::Context& c) {
         ret(c, kStatusSuccess, 20);
         return;
     }
-    if (it == std::end(kSettings)) {
+    const bool zone_setting = index < std::size(kZoneOffsets);
+    if (it == std::end(kSettings) && !zone_setting) {
         static std::string why;
         why = strf("ExQueryNonVolatileSetting: setting %#x isn't modelled yet", index);
         rt::trap(kernel_addr(24), why.c_str());
@@ -467,8 +496,9 @@ void ex_query_non_volatile_setting(rt::Context& c) {
         ret(c, 0xC0000023, 20);  // STATUS_BUFFER_TOO_SMALL
         return;
     }
-    if (ptype) st(c, ptype, 4);  // REG_DWORD
-    st(c, value, it->value);
+    const bool number = !zone_setting || index == 0 || index == 3 || index == 6;
+    if (ptype) st(c, ptype, number ? 4 : 3);  // REG_DWORD; the zone's names and dates REG_BINARY
+    st(c, value, zone_setting ? zone_settings()[index] : it->value);
     if (plen) st(c, plen, 4);
     ret(c, kStatusSuccess, 20);
 }
