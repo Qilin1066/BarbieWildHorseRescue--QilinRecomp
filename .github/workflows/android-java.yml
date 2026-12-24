@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   java:
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -65,7 +65,7 @@ jobs:
   # The start-up and the runtime, built with the NDK the APK is built with and
   # linked with a stand-in for the game's code into the library the app loads (CMakeLists.txt's wildhorse_kit_link_check).
   native:
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
