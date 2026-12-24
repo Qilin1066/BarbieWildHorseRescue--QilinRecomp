@@ -54,6 +54,9 @@ def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
                 if path.is_file():
                     archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
         archive.write(build / "kit/libwildhorse_kit.a", "runtime.a")
+        # What the game's objects are made with, besides the lifted code and include/: another one, and the app
+        # compiles them all again (Compiles.common).
+        archive.writestr("compiler-id", f"zig {spec['zig']}, NDK 29.0.14206865, {abi}\n")
         # The self-test's stand-in for the generated code (DeviceBuild.selfTest).
         archive.write(Path(__file__).with_name("link_check.cpp"), "selftest/link_check.cpp")
         archive.write(clang / f"lib/linux/libclang_rt.builtins-{spec['clang_arch']}-android.a", "builtins.a")

@@ -8,6 +8,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Saves: an earlier state of a save can be put back from the settings menu (Game, "Saves"), from the history kept beside it; it happens at the next start, and the save as it is now is kept too.
 - Saves: a copy for the save history that a power cut left unfinished is no longer lost when it can't be published at once.
 - Android: "Back up saves" and "Restore saves" in the app write the saves to a zip where you choose, and read one.
+- Android: a build goes on while you use another app or the screen is off, says when it is done, can be stopped, and goes on where it was; after an update of the app only what changed is compiled. A compiler Android ends for want of memory is run again alone.
+- Android: the free space a copy or a build needs is checked before it begins; files from cloud folders are waited for, and one that comes through cut short is named; the app says why the game ended, which Vulkan version the device has, and has an icon.
+- Disc input: what is wrong with a disc is said in the launcher's other languages too, and two extracted discs in one folder are both named.
+- Windows: the game opens files deeper than 260 characters where Windows' long paths are on.
 - Pause: the game can pause by itself when you leave its window or controller 1 goes away (Game page, off by default), and pauses when the computer has slept (on by default).
 - Controllers: Back and Start together open the settings menu without the game seeing either press; Start or Back alone reaches the game up to 0.15 seconds later than before.
 - Controls: a key or button tapped between two frames on a slow computer is no longer missed.

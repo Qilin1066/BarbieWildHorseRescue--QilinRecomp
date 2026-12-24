@@ -2,10 +2,13 @@ package io.github.qilin1066.wildhorserescue;
 
 import android.app.ActivityManager;
 import android.content.Context;
+import android.os.storage.StorageManager;
 import android.util.Log;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -19,14 +22,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorCompletionService;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -36,6 +35,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class DeviceBuild {
+    private static final String FULL = "No space left on device";
+    private static final int BUILD_SPACE_MB = 2048;  // games.sh's build_space_mb
+
     // The CPU the app's libraries were installed for: ARM64 on a phone, x86_64 in CI's emulator
     // (the self-test APK). Everything the build compiles and links is for that CPU. Read from where
     // the system put the libraries (lib/arm64 or lib/x86_64), not from os.arch, which is the
@@ -117,6 +119,7 @@ final class DeviceBuild {
         try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(
                 context.getAssets().open("device-kit.zip")))) {
             for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Stopped.");
                 Path output = kit.resolve(entry.getName()).normalize();
                 if (!output.startsWith(kit) || output.equals(marker) || output.equals(kit))
                     throw new IOException("Invalid path in the compiler kit");
@@ -161,6 +164,9 @@ final class DeviceBuild {
         }
         try {
             int code = child.waitFor();
+            if (code == 128 + 9) throw new Compiles.KilledException();
+            // (The compiler says why in the log only: a full device looked like a fault in the game.)
+            if (code != 0 && logTail(context).contains(FULL)) throw new IOException(FULL);
             if (code != 0) throw new IOException(stage + " failed (" + code + "). See the build log.");
         } catch (InterruptedException e) {
             child.destroyForcibly();
@@ -175,6 +181,43 @@ final class DeviceBuild {
             }
             Thread.currentThread().interrupt();
             throw e;
+        }
+    }
+
+    private static String logTail(Context context) {
+        try (RandomAccessFile file = new RandomAccessFile(log(context), "r")) {
+            byte[] end = new byte[(int) Math.min(file.length(), 16384)];
+            file.seek(file.length() - end.length);
+            file.readFully(end);
+            return new String(end, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
+    // Other apps' caches count as free in Android's settings, but are removed only for an app that asks: a device
+    // with room by its own count was refused, or was full halfway.
+    static long freeSpace(Context context, File folder) {
+        long now = folder.getUsableSpace();
+        try {
+            StorageManager storage = context.getSystemService(StorageManager.class);
+            return Math.max(now, storage.getAllocatableBytes(storage.getUuidForPath(folder)));
+        } catch (IOException | RuntimeException e) {
+            Log.w("QilinImport", "Android doesn't say how much can be freed", e);
+            return now;
+        }
+    }
+
+    // Said before gigabytes are copied or an hour's work is begun, not when the device is full.
+    static void needSpace(Context context, File folder, long bytes, String what) throws IOException {
+        String missing = Compiles.shortfall(what, bytes, freeSpace(context, folder));
+        if (!missing.isEmpty()) throw new IOException(missing);
+        if (folder.getUsableSpace() >= bytes) return;
+        try {
+            StorageManager storage = context.getSystemService(StorageManager.class);
+            storage.allocateBytes(storage.getUuidForPath(folder), bytes);
+        } catch (IOException | RuntimeException e) {
+            Log.w("QilinImport", "Android didn't make room", e);  // the copy itself says if the device fills
         }
     }
 
@@ -253,6 +296,33 @@ final class DeviceBuild {
 
     interface ImportCopy {
         void copy(File temporary) throws IOException, InterruptedException;
+    }
+
+    // What an import or a build that Android ended with the app left behind: a disc image's copy alone is gigabytes,
+    // and stayed until the next image was imported.
+    private static List<Path> leftovers(Context context, File original) throws IOException {
+        Path root = work(context);
+        String other = imageSelection(context).startsWith("1:") ? "0:" : "1:";
+        List<Path> all = new ArrayList<>(List.of(root.resolve("job"), root.resolve("selftest"), root.resolve("image-selection.pending"),
+            imagePath(original, other)));
+        for (String place : List.of("0:", "1:"))
+            for (String name : List.of("disc.importing", "disc.importing.iso")) all.add(imagePath(original, place).resolveSibling(name));
+        all.removeIf(file -> Files.notExists(file, LinkOption.NOFOLLOW_LINKS));
+        return all;
+    }
+
+    static boolean hasLeftovers(Context context, File original) {
+        try {
+            return !leftovers(context, original).isEmpty();
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    static void removeLeftovers(Context context, File original) throws IOException, InterruptedException {
+        withBuildLock(work(context), () -> {
+            for (Path file : leftovers(context, original)) clearTree(file);
+        });
     }
 
     static void importImage(Context context, File original, String stagingName, ImportCopy copy)
@@ -336,8 +406,8 @@ final class DeviceBuild {
         }
     }
 
-    // How many files to compile at once: one takes up to 800 MB (games.sh's compile_memory_mb), and two of the
-    // processor's cores stay free for the system.
+    // How many files to compile at once: most take less than 800 MB (one that Android ends for want of memory is
+    // made again alone, Compiles.run), and two of the processor's cores stay free for the system.
     private static int compileJobs(Context context, int files) {
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
         context.getSystemService(ActivityManager.class).getMemoryInfo(memory);
@@ -345,69 +415,39 @@ final class DeviceBuild {
         return (int) Math.max(1, Math.min(room, files));
     }
 
-    // Runs every compile, several at once; the first that fails stops the rest.
-    private static void compileAll(Context context, Path stage, List<List<String>> compiles, Consumer<String> progress)
-            throws IOException, InterruptedException {
-        ExecutorService pool = Executors.newFixedThreadPool(compileJobs(context, compiles.size()));
-        try {
-            ExecutorCompletionService<Void> finished = new ExecutorCompletionService<>(pool);
-            for (List<String> compile : compiles) {
-                finished.submit(() -> {
-                    run(context, stage, "Native compilation", compile);
-                    return null;
-                });
-            }
-            for (int done = 0; done < compiles.size(); ++done) {
-                progress.accept("Compiling: " + done + " of " + compiles.size() + " files done…");
-                try {
-                    finished.take().get();
-                } catch (ExecutionException e) {
-                    Throwable cause = e.getCause();
-                    if (cause instanceof IOException) throw (IOException) cause;
-                    if (cause instanceof InterruptedException) throw (InterruptedException) cause;
-                    throw new IOException("Native compilation failed: " + cause, cause);
-                }
-            }
-        } finally {
-            // The compilers still running stop (run() ends them) before the folder they write to goes.
-            pool.shutdownNow();
-            boolean interrupted = false;
-            while (!pool.isTerminated()) {
-                try {
-                    pool.awaitTermination(1, TimeUnit.MINUTES);
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
-            }
-            if (interrupted) Thread.currentThread().interrupt();
-        }
+    private static List<String> compileCommand(Context context, Path kit, Path generated, Path source, Path object) {
+        final String abi = triple(context), platform = abi + "33";
+        Path include = kit.resolve("sysroot/usr/include");
+        List<String> compile = new ArrayList<>(List.of(tool(context, "qilin_clang").getPath(), "clang", "--target=" + platform,
+            "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc",
+            "-isystem", include.resolve("c++/v1").toString(),
+            "-isystem", kit.resolve("clang/include").toString(),
+            "-isystem", include.resolve(abi).toString(), "-isystem", include.toString(),
+            "-I", kit.resolve("include").toString(), "-I", generated.toString()));
+        compile.addAll(DeviceRecipe.compilerFlags());
+        compile.addAll(List.of("-c", source.toString(), "-o", object.toString()));
+        return compile;
     }
 
     // The sources compiled and linked with the runtime into libmain.so in the stage folder: the same
-    // steps for the game's generated code and for the self-test.
-    private static Path compileAndLink(Context context, Path kit, Path stage, Path generated, List<Path> sources,
+    // steps for the game's generated code and for the self-test. The objects are kept in `kept`.
+    private static Path compileAndLink(Context context, Path kit, Path stage, Path generated, List<Path> sources, Path kept,
             Consumer<String> progress) throws IOException, InterruptedException {
         String clang = tool(context, "qilin_clang").getPath();
-        final String abi = triple(context), platform = abi + "33";
+        final String abi = triple(context);
         final boolean x86 = x86_64(context);
-        Path include = kit.resolve("sysroot/usr/include");
-        List<String> objects = new ArrayList<>();
-        List<List<String>> compiles = new ArrayList<>();
-        for (int i = 0; i < sources.size(); ++i) {
-            Path source = sources.get(i);
-            String object = stage.resolve("chunk-" + i + ".o").toString();
-            List<String> compile = new ArrayList<>(List.of(clang, "clang", "--target=" + platform,
-                "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc",
-                "-isystem", include.resolve("c++/v1").toString(),
-                "-isystem", kit.resolve("clang/include").toString(),
-                "-isystem", include.resolve(abi).toString(), "-isystem", include.toString(),
-                "-I", kit.resolve("include").toString(), "-I", generated.toString()));
-            compile.addAll(DeviceRecipe.compilerFlags());
-            compile.addAll(List.of("-c", source.toString(), "-o", object));
-            compiles.add(compile);
-            objects.add(object);
+        Path compiler = kit.resolve("compiler-id"), none = new File("").toPath();  // (package-android.py's)
+        List<String> flags = compileCommand(context, none, none, none, none);
+        MessageDigest common = Compiles.common(presentFile(compiler) ? readText(compiler) : kitId(context),
+            flags.subList(1, flags.size()), List.of(kit.resolve("include"), generated));
+        Files.createDirectories(kept);
+        List<Compiles.Compile> compiles = new ArrayList<>();
+        for (Path source : sources) {
+            Path made = stage.resolve("chunk-" + compiles.size() + ".o");
+            compiles.add(new Compiles.Compile(compileCommand(context, kit, generated, source, made), made,
+                kept.resolve(Compiles.objectName(common, source))));
         }
-        compileAll(context, stage, compiles, progress);
+        Compiles.run(command -> run(context, stage, "Native compilation", command), compiles, compileJobs(context, compiles.size()), progress);
         progress.accept("Linking the game runtime…");
         Path abiLib = kit.resolve("sysroot/usr/lib").resolve(abi);
         Path apiLib = abiLib.resolve("33");
@@ -417,13 +457,20 @@ final class DeviceBuild {
         if (!x86) link.add("--fix-cortex-a53-843419");
         link.addAll(List.of("-z", "now", "-z", "relro", "-z", "max-page-size=16384", "-soname", "libmain.so",
             "-o", output.toString(), apiLib.resolve("crtbegin_so.o").toString()));
-        link.addAll(objects);
+        for (Compiles.Compile compile : compiles) link.add(compile.object.toString());
         link.addAll(List.of("--whole-archive", kit.resolve("runtime.a").toString(),
             "--no-whole-archive", "-L" + apiLib, "-L" + abiLib,
             "-landroid", "-llog", "-lOpenSLES", "--start-group", "-l:libc++_static.a",
             "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
             "--end-group", "-ldl", "-lm", "-lc", apiLib.resolve("crtend_so.o").toString()));
-        run(context, stage, "Native linker", link);
+        try {
+            run(context, stage, "Native linker", link);
+        } catch (IOException e) {
+            // One of them may be damaged: the next build makes them all again. (Not for want of memory or room.)
+            if (!(e instanceof Compiles.KilledException) && !FULL.equals(e.getMessage())) clearTree(kept);
+            throw e;
+        }
+        Compiles.removeOthers(kept, compiles);
         return output;
     }
 
@@ -444,7 +491,7 @@ final class DeviceBuild {
                 Path generated = Files.createDirectory(job.stage.resolve("generated"));
                 Path source = generated.resolve("link_check.cpp");
                 Files.copy(kit.resolve("selftest/link_check.cpp"), source);
-                Path output = compileAndLink(context, kit, job.stage, generated, List.of(source), progress);
+                Path output = compileAndLink(context, kit, job.stage, generated, List.of(source), job.stage.resolve("objects"), progress);
                 if (Files.size(output) == 0) throw new IOException("The self-test linked an empty library.");
             }
         });
@@ -461,6 +508,7 @@ final class DeviceBuild {
         checkDisc(context, disc);
         progress.accept("Preparing compiler files…");
         unpack(context, kit);
+        needSpace(context, root.toFile(), (long) BUILD_SPACE_MB << 20, "Building the game needs");
         try (BuildJob job = new BuildJob(root.resolve("job"))) {
             Path stage = job.stage;
             Path generated = Files.createDirectory(stage.resolve("generated"));
@@ -472,7 +520,7 @@ final class DeviceBuild {
                     .collect(Collectors.toList());
             }
             if (sources.size() < 2) throw new IOException("The recompiler did not generate game code.");
-            Path output = compileAndLink(context, kit, stage, generated, sources, progress);
+            Path output = compileAndLink(context, kit, stage, generated, sources, root.resolve("objects"), progress);
             if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
             if (Files.size(output) == 0 || !output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");

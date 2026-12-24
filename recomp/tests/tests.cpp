@@ -461,7 +461,7 @@ void test_identify() {
     i = id_xbe(with(0x4D530053u, b.timestamp, 1), "");
     CHECK(i.code == 3 && !i.ok && i.id == "MS-083" && i.title == "T\xF0\x9F\x98\x80 (USA)");
     CHECK(i.message.starts_with("This is T\xF0\x9F\x98\x80 (USA, MS-083, version 0), not Barbie Horse Adventures: Wild Horse Rescue.") &&
-          i.message.ends_with("This download is for Barbie Horse Adventures: Wild Horse Rescue (USA), VU-042 (built 26 September 2003)."));
+          i.message.ends_with("This download supports the USA release of Barbie Horse Adventures: Wild Horse Rescue (VU-042)."));
     // Another release of this one, by its certificate: unchecked, named
     // with its hash, timestamp, title ID and regions, and not built yet (the
     // runtime still holds USA-only addresses: game.hpp's kRuntimePinned).
@@ -475,7 +475,7 @@ void test_identify() {
                                     "certificate (SHA-256 " + sha256_hex(europe) +
                                     ", timestamp 1068050583 (built 5 November 2003), title ID 5655002A, regions 4 (Europe)), but has only been "
                                     "checked against the USA release. It can't be built yet"));
-        CHECK(i.message.ends_with("This download is for Barbie Horse Adventures: Wild Horse Rescue (USA), VU-042 (built 26 September 2003)."));
+        CHECK(i.message.ends_with("This download supports the USA release of Barbie Horse Adventures: Wild Horse Rescue (VU-042)."));
         // The USA certificate on other bytes: changed or damaged, refused.
         auto changed = right;
         changed.push_back(0x90);
@@ -745,7 +745,7 @@ void test_xiso() {
         };
         CHECK(refused({}).contains("an empty file"));
         CHECK(refused({'P', 'K', 3, 4, 0, 0}).contains("zip archive"));
-        CHECK(refused({'C', 'I', 'S', 'O', 0, 0}).contains("(CSO): convert it back to an .iso"));
+        CHECK(refused({'C', 'I', 'S', 'O', 0, 0}).contains("(CSO): turn it back into a plain .iso"));
         CHECK(refused({'X', 'B', 'E', 'H'}).contains("an Xbox program, not a disc"));
         std::vector<uint8_t> video(40 * 2048, 0);
         std::memcpy(&video[16 * 2048 + 1], "CD001", 5);

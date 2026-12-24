@@ -131,17 +131,16 @@ std::optional<Identity> identify_image(const fs::path& image, const SupportedBui
 Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<const game::BuildDescription> releases,
                bool allow_disc_image) {
     std::error_code ec;
-    std::optional<std::string> image, inner;
+    std::optional<std::string> image;
+    std::vector<std::string> inner;
     fs::path image_path;
     std::vector<std::pair<std::string, std::string>> packed;  // a file in another format, and what it is
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = utf8_path(it->path().filename());
         std::error_code entry_ec;
         if (it->is_directory(entry_ec)) {
-            if (!inner) {
-                const auto xbe = find_extracted_xbe(it->path());
-                if (xbe && !xbe->empty()) inner = name;
-            }
+            const auto xbe = find_extracted_xbe(it->path());
+            if (xbe && !xbe->empty()) inner.push_back(name);
         } else if (!image && it->is_regular_file(entry_ec)) {
             const std::string ext = lower(utf8_path(it->path().extension()));
             if ((ext == ".iso" || ext == ".xiso" || ext == ".001") && Xiso::has_volume_descriptor(it->path())) {
@@ -153,7 +152,16 @@ Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<c
             }
         }
     }
-    if (inner) return answer(2, std::format("There's no default.xbe in this folder, but the folder {} inside it has one: choose that folder.", *inner));
+    std::ranges::sort(inner);
+    if (inner.size() == 1)
+        return answer(2, std::format("There's no default.xbe in this folder, but the folder {} inside it has one: choose that folder.", inner[0]));
+    if (!inner.empty()) {
+        std::string names;
+        for (size_t k = 0; k < inner.size(); ++k) names += (k ? (k + 1 == inner.size() ? " and " : ", ") : "") + inner[k];
+        return answer(2, std::format("There's no default.xbe in this folder, but the folders {} inside it each have one: choose the one "
+                                     "that holds this game.",
+                                     names));
+    }
     if (image) {
         const std::string holds = std::format("This folder holds the disc image {}, not the extracted disc.", *image);
         if (auto found = identify_image(image_path, build, releases)) {
@@ -187,8 +195,6 @@ Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<c
     return answer(2, "There's no default.xbe in this folder. " + std::string(kExtract));
 }
 
-std::string describe(const SupportedBuild& b) { return std::format("{}, {} (built {})", b.title, b.product, xbe_date(b.timestamp)); }
-
 // "the USA release": what the pinned description is, for the messages
 // about the others.
 std::string pinned_release(std::span<const game::BuildDescription> releases) {
@@ -217,8 +223,12 @@ std::string xbe_date(uint32_t timestamp) {
 
 Identity identify_xbe(std::span<const uint8_t> bytes, std::string_view missing_folder, const SupportedBuild& build, std::string_view kind,
                       std::span<const game::BuildDescription> releases) {
-    const std::string wanted = " This download is for " + describe(build) + ".";
+    const std::string wanted = std::format(" This download supports {} of {} ({}).", pinned_release(releases), build.game, build.product);
     auto xbe = Xbe::parse(bytes);
+    // (An image read whole: the disc wasn't extracted, so saying so would mislead.)
+    if (!xbe && kind == "Xbox disc image")
+        return answer(2, "This Xbox disc image's default.xbe isn't a readable Xbox program: the image is damaged or incomplete. Make a "
+                         "new copy of your disc.");
     if (!xbe)
         return answer(2, "Its default.xbe isn't a readable Xbox program: the disc may not have been extracted completely. " + std::string(kExtract));
     const XbeCertificate& cert = xbe->cert;

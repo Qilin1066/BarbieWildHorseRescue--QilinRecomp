@@ -29,7 +29,7 @@ builds=${QILIN_ANDROID_BUILD:-$root/build-android}
 
 . "$here/games.sh"
 # This project's part: the archive of the runtime and the program the APK carries.
-kit_targets="wildhorse_kit qilin"
+kit_targets="wildhorse_kit wildhorse_kit_link_check qilin"
 case $version in
     *[!0-9.]*|"") code=2 ;;  # a development build (the previews were 2)
     *) IFS=. read -r major minor patch <<< "$version"
@@ -39,11 +39,24 @@ esac
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
+# Gradle in $project, twice more a minute apart where what it fetches was refused:
+# Maven Central answers 429 when many share an address. An error of its own ends it at once.
+run_gradle() {
+    local try
+    for try in 1 2 3; do
+        (cd "$project" && ./gradlew --no-daemon --max-workers 2 -PqilinVersion="$version" -PqilinVersionCode="$code" \
+            -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@") 2>&1 | tee "$stage/gradle.log" && return
+        [ "$try" != 3 ] && grep -qE 'Could not (GET|HEAD|resolve)|status code (429|5[0-9][0-9])|[Tt]imed out|Connection (reset|refused)|UnknownHostException' "$stage/gradle.log" || return 1
+        echo "Gradle couldn't fetch what it needs: again in a minute" >&2
+        sleep 60
+    done
+}
+
 # The Android project for one ABI, built with gradle's tasks: build_apk <abi> <zig> <tasks...>
 build_apk() {
     abi=$1; zig=$2; shift 2
     build=$builds/$abi
-    cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    configure -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
         -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
         -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
@@ -56,6 +69,9 @@ build_apk() {
     # for an offline build) or the fetched one, as common_licenses reads it.
     sdl=$(sed -n 's/^FETCHCONTENT_SOURCE_DIR_SDL3:PATH=//p' "$build/CMakeCache.txt")
     [ -n "$sdl" ] || sdl="$build/_deps/sdl3-src"
+    # What the app is to load: checked for the pages and libraries a device has.
+    python3 "$here/check-android-libs.py" --ndk "$ANDROID_NDK" --abi "$abi" "$build"/libwildhorse_kit_link_check.so
+    if [ "$abi" = arm64-v8a ]; then "$root/tools/tests/android/run.sh" "$sdl" "$ANDROID_HOME/platforms/android-35/android.jar" "$stage/tests"; fi
     python3 "$here/package-android.py" "$build" --sdl "$sdl" --licenses "$stage/licences-$abi" \
         --ndk "$ANDROID_NDK" --device-zig "$zig" --abi "$abi" --output "$project"
     if [ "$abi" = x86_64 ]; then  # the self-test APK: its tracer, for a program the system call filter stops
@@ -64,15 +80,8 @@ build_apk() {
     fi
     cp "$sdl/android-project/gradlew" "$project/"
     chmod +x "$project/gradlew"
-    (cd "$project" && ./gradlew --no-daemon --max-workers 2 -PqilinVersion="$version" -PqilinVersionCode="$code" \
-        -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@")
+    run_gradle "$@"
 }
-
-# The app's save backup, tried here without a device.
-mkdir "$stage/java" "$stage/saves"
-"${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -d "$stage/java" "$(find "$here/android/app/src/main/java" -name SaveBackup.java)" \
-    "$root/tools/tests/android/SaveBackupTest.java"
-"${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$stage/java" io.github.qilin1066.wildhorserescue.SaveBackupTest "$stage/saves"
 
 build_apk arm64-v8a "$DEVICE_ZIG" assembleRelease
 apks=$stage/project-arm64-v8a/app/build/outputs/apk
