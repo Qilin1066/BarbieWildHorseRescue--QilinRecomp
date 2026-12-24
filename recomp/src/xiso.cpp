@@ -403,7 +403,7 @@ std::string Xiso::outside(const std::string& what, uint32_t sector, uint32_t siz
     constexpr uint64_t kLargestDisc = 9000000000ull;  // a dual-layer DVD, rounded up
     const uint64_t end = partition_ + uint64_t(sector) * kSector + size;
     std::string out = what + strf(" (sector %u, %u bytes) is outside the image", sector, size);
-    if (end > kLargestDisc) return out + ". The image is damaged or cut short: make a new copy of your disc.";
+    if (end > kLargestDisc) return out + ": the image is damaged, so copy or make it again";
     return out + kCutShort + size_text(size_) + " of at least " + size_text(end) + " are there. Copy or make it again";
 }
 
