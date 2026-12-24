@@ -1671,6 +1671,17 @@ void yield_until(Clock::time_point t) {
     me->yielding = false;  // (its deadline may have ended it first)
 }
 
+namespace {
+// contention_totals' counters.
+struct ContentionCounters {
+    std::atomic<uint64_t> released{0}, lock_waits{0}, lock_wait_ns{0}, processor_waits{0}, processor_wait_ns{0};
+};
+ContentionCounters g_contention;
+uint64_t elapsed_ns(std::chrono::steady_clock::time_point t0) {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+}
+}  // namespace
+
 Blocking::Blocking() {
     Thread* me = t_self;
     if (!me || !started() || clock::is_virtual()) return;
@@ -1687,6 +1698,7 @@ Blocking::Blocking() {
     dispatch();
     s().clock_cv.notify_one();
     released_ = true;
+    g_contention.released.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Blocking::end() {
@@ -1697,22 +1709,54 @@ void Blocking::end() {
     me->blocked = false;
     boost(me, 1);
     make_ready(me);  // (suspended meanwhile: NtResumeThread readies it)
-    me->cv.wait(lk, [&] { return me->running; });
+    if (!me->running) {  // another thread has it: counted, with the wait
+        const auto t0 = std::chrono::steady_clock::now();
+        me->cv.wait(lk, [&] { return me->running; });
+        g_contention.processor_waits.fetch_add(1, std::memory_order_relaxed);
+        g_contention.processor_wait_ns.fetch_add(elapsed_ns(t0), std::memory_order_relaxed);
+    }
     set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
 }
 
 std::unique_lock<std::mutex> lock_without_processor(std::mutex& m) {
     std::unique_lock lock(m, std::defer_lock);
+    if (lock.try_lock()) return lock;
+    const auto t0 = std::chrono::steady_clock::now();
     // (Tried again with the processor back: another may have taken it first.)
-    while (!lock.try_lock()) {
+    do {
         Blocking wait;
         if (!wait.released()) {
             lock.lock();
             break;
         }
         const std::lock_guard let_go(m);  // until its holder lets it go (then the processor is taken back)
-    }
+    } while (!lock.try_lock());
+    g_contention.lock_waits.fetch_add(1, std::memory_order_relaxed);
+    g_contention.lock_wait_ns.fetch_add(elapsed_ns(t0), std::memory_order_relaxed);
     return lock;
+}
+
+Contention contention_totals() {
+    Contention t;
+    t.released = g_contention.released.load(std::memory_order_relaxed);
+    t.lock_waits = g_contention.lock_waits.load(std::memory_order_relaxed);
+    t.lock_wait_ns = g_contention.lock_wait_ns.load(std::memory_order_relaxed);
+    t.processor_waits = g_contention.processor_waits.load(std::memory_order_relaxed);
+    t.processor_wait_ns = g_contention.processor_wait_ns.load(std::memory_order_relaxed);
+    return t;
+}
+
+Contention take_contention() {
+    static Contention last;
+    const Contention now = contention_totals();
+    Contention d;
+    d.released = now.released - last.released;
+    d.lock_waits = now.lock_waits - last.lock_waits;
+    d.lock_wait_ns = now.lock_wait_ns - last.lock_wait_ns;
+    d.processor_waits = now.processor_waits - last.processor_waits;
+    d.processor_wait_ns = now.processor_wait_ns - last.processor_wait_ns;
+    last = now;
+    return d;
 }
 
 void set_event(uint32_t event, int increment) {

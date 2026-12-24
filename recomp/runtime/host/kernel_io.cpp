@@ -60,6 +60,11 @@ namespace {
 std::atomic<uint64_t> g_io_ns{0};  // time spent reading the game's files, for the long-frame log
 std::atomic<int> g_game_reads{0};                                 // reads of the game's in progress
 std::atomic<std::chrono::steady_clock::rep> g_last_game_read{0};  // when its last one ended
+// Reads on handles opened for asynchronous I/O (no FILE_SYNCHRONOUS_IO_*),
+// which the console would complete later (STATUS_PENDING), by how the
+// caller would learn of it: an event, an APC, neither (the status block
+// polled, or the file object waited on). For the run's summary.
+std::array<std::atomic<uint64_t>, 3> g_async_reads{};
 
 // ---------------------------------------------------------------- statuses
 constexpr uint32_t kSuccess = 0, kNoMoreFiles = 0x80000006, kBufferOverflow = 0x80000005,
@@ -828,6 +833,7 @@ constexpr uint32_t kGenericWrite = 0x40000000, kGenericAll = 0x10000000, kFileRe
                    kDelete = 0x10000;
 constexpr uint32_t kSupersede = 0, kOpen = 1, kCreate = 2, kOpenIf = 3, kOverwrite = 4, kOverwriteIf = 5;
 constexpr uint32_t kDirectoryFile = 0x1, kNonDirectoryFile = 0x40, kDeleteOnClose = 0x1000;
+constexpr uint32_t kSynchronousIo = 0x30;  // FILE_SYNCHRONOUS_IO_ALERT | _NONALERT
 
 uint32_t file_access(uint32_t access) {
     uint32_t granted = access & 0x0FFFFFFF;
@@ -1048,41 +1054,25 @@ void nt_close(rt::Context& c) {
 // raw write modelled is XAPI formatting a cache partition, which writes the
 // FATX volume header to sector 0 and then the FAT and the root directory:
 // the header empties the directory, as a format empties the volume, and the
-// writes after it carry nothing a directory keeps.
-void raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn) {
-    const uint32_t iosb = arg(c, 4), buf = arg(c, 5), len = arg(c, 6), poff = arg(c, 7);
+// writes after it carry nothing a directory keeps. Its status (the caller
+// writes the status block and returns); the host's work (the configuration
+// file, a format's wait for the closer and its removals) gives the processor
+// up into `blocking`, as a file's read does.
+uint32_t raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn, std::optional<sched::Blocking>& blocking) {
+    const uint32_t buf = arg(c, 5), len = arg(c, 6), poff = arg(c, 7);
     const Device& d = *h.device;
-    if (!poff) {
-        io_status(c, iosb, kInvalidParameter, 0);
-        ret(c, kInvalidParameter, 32);
-        return;
-    }
+    if (!poff) return kInvalidParameter;
     const uint64_t off = rt::ld64(mem(c), poff, 0);
-    if (uint64_t(buf) + len > c.mem_size) {
-        io_status(c, iosb, 0xC0000005, 0);
-        ret(c, 0xC0000005, 32);
-        return;
-    }
-    if (off > uint64_t(std::numeric_limits<std::streamoff>::max()) - len) {
-        io_status(c, iosb, kInvalidParameter, 0);
-        ret(c, kInvalidParameter, 32);
-        return;
-    }
-    if ((off | len) & 511) {  // sector-aligned, as the disk driver requires
-        io_status(c, iosb, kInvalidParameter, 0);
-        ret(c, kInvalidParameter, 32);
-        return;
-    }
-    if ((write && !h.writable) || (!write && !(h.granted_access & kFileReadData))) {
-        io_status(c, iosb, kAccessDenied, 0);
-        ret(c, kAccessDenied, 32);
-        return;
-    }
+    if (uint64_t(buf) + len > c.mem_size) return 0xC0000005;
+    if (off > uint64_t(std::numeric_limits<std::streamoff>::max()) - len) return kInvalidParameter;
+    if ((off | len) & 511) return kInvalidParameter;  // sector-aligned, as the disk driver requires
+    if ((write && !h.writable) || (!write && !(h.granted_access & kFileReadData))) return kAccessDenied;
     uint8_t* p = c.mem + buf;
     uint32_t status = kSuccess;
     if (d.partition == 0) {
         if (off > kConfigArea || len > kConfigArea - off)  // (off + len could wrap)
             unmodelled(fn, strf("raw access to the whole disk past its configuration area (offset %#llx)", (unsigned long long)off));
+        blocking.emplace();
         std::error_code ec;
         if (write) {
             if (!fs::exists(d.root, ec)) std::ofstream(d.root, std::ios::binary);
@@ -1107,9 +1097,24 @@ void raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn) {
         }
     } else if (d.partition > 0 && write) {
         if (off == 0 && len >= 4 && std::memcmp(p, "FATX", 4) == 0) {
-            std::error_code ec;
+            blocking.emplace();
             closer().wait_closed({});  // nothing of the volume still being closed
-            for (fs::directory_iterator it(d.root, ec), end; !ec && it != end; it.increment(ec)) fs::remove_all(it->path(), ec);
+            // What was there, listed first and then removed (removing while
+            // listing may skip entries), each removal's failure kept: a file
+            // left behind (one the system won't let go) fails the format
+            // rather than leaving an "empty" volume with old files in it.
+            std::error_code ec;
+            std::vector<fs::path> old;
+            for (fs::directory_iterator it(d.root, ec), end; !ec && it != end; it.increment(ec)) old.push_back(it->path());
+            if (ec == std::errc::no_such_file_or_directory) ec.clear();  // never used: nothing to empty
+            for (const fs::path& entry : old) {
+                std::error_code removing;
+                fs::remove_all(entry, removing);
+                if (removing && !ec) {
+                    ec = removing;
+                    note_failure(d.name, "emptying the partition for a format", strf("%s stayed: %s", qilin::utf8_path(entry.filename()).c_str(), removing.message().c_str()));
+                }
+            }
             // Keep the header (its cluster size is the volume's from now on),
             // only once the format has emptied the partition.
             if (ec || !platform::atomic_write(d.header, {reinterpret_cast<const char*>(p), std::min<uint32_t>(len, 4096)}))
@@ -1122,8 +1127,59 @@ void raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn) {
     } else {
         unmodelled(fn, strf("raw reads from %s", d.name.c_str()));
     }
-    io_status(c, iosb, status, status == kSuccess ? len : 0);
-    ret(c, status, 32);
+    return status;
+}
+
+// A file's host read for NtReadFile, under the I/O lock: `len` bytes at
+// `off` into `data` (fewer at the end of the file), and its status; the
+// processor is given up into `blocking` for the host's read.
+struct ReadResult {
+    uint32_t status = kSuccess, done = 0;
+};
+ReadResult read_file(Handle& h, uint64_t off, uint32_t len, char* data, std::optional<sched::Blocking>& blocking) {
+    ReadResult r;
+    const uint64_t size = open_size(h);
+    if (off >= size && len) {
+        r.status = kEndOfFile;
+        return r;
+    }
+    const auto io0 = std::chrono::steady_clock::now();
+    g_game_reads.fetch_add(1, std::memory_order_relaxed);  // the warm-up stands aside
+    if (len && off < size) {
+        // The other guest threads run meanwhile (the game's sound
+        // streaming, its loading thread), as during a console's
+        // transfer.
+        blocking.emplace();
+        // Keep buffered input across consecutive disc reads (no seek,
+        // which drops the stream's buffer). A writable stream can also
+        // be repositioned by a write or flush.
+        if (h.device->writable || h.disc_stream_position != off || !h.file->good()) {
+            h.file->clear();
+            h.file->seekg(std::streamoff(off));
+        }
+        h.file->read(data, len);
+        r.done = uint32_t(h.file->gcount());
+        h.disc_stream_position = off + r.done;
+        if (h.file->bad() || (h.file->fail() && !h.file->eof())) {
+            note_failure(h.object, "reading", "the disk gave an error (is the drive or this copy of the file damaged?)");
+            r.status = kAccessDenied, r.done = 0;
+        }
+    }
+    if (r.status == kSuccess && !r.done && len) r.status = kEndOfFile;
+    const auto io1 = std::chrono::steady_clock::now();
+    g_last_game_read.store(io1.time_since_epoch().count(), std::memory_order_relaxed);
+    g_game_reads.fetch_sub(1, std::memory_order_relaxed);
+    const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(io1 - io0).count());
+    g_io_ns += ns;
+    // Slow reads are logged (the first 300): a stutter while a scene
+    // loads is often the disk. Slow is over 3 ms plus the time the
+    // bytes take at 50 MB/s, so a large read at an ordinary disk's
+    // speed (256 KB in 4 ms) doesn't fill the error log.
+    static uint32_t slow = 0;  // (under the I/O lock)
+    if (ns > 3'000'000 + uint64_t(len) * 20 && slow < 300)
+        ++slow, std::fprintf(stderr, "qilin: reading %u bytes at %llu of %s took %.1f ms\n", len, static_cast<unsigned long long>(off),
+                             utf8_path(h.host.filename()).c_str(), double(ns) / 1e6);
+    return r;
 }
 
 // NtReadFile / NtWriteFile(HANDLE, HANDLE Event, PIO_APC_ROUTINE, PVOID ApcContext,
@@ -1151,10 +1207,16 @@ void transfer(rt::Context& c, bool write, const char* fn) {
     }
     if (h && h->kind == Handle::Kind::Device) {
         if (event_object) st(c, event_object + 4, 0);  // KEVENT SignalState
-        raw_transfer(c, *h, write, fn);
+        std::optional<sched::Blocking> blocking;
+        const uint32_t status = raw_transfer(c, *h, write, fn, blocking);
+        if (blocking) {  // as a file's transfer below: the lock let go first
+            if (t_io_lock && t_io_lock->owns_lock()) t_io_lock->unlock();
+            blocking.reset();
+        }
+        io_status(c, iosb, status, status == kSuccess ? len : 0);
         if (event_object) sched::set_event(event_object, 1);  // the disc's and the hard disk's increment
-        // raw_transfer has already popped the syscall arguments.
-        if (apc && !file_io::failed_at_once(c.eax)) sched::queue_apc_self(apc, apc_context, iosb, 0);
+        if (apc && !file_io::failed_at_once(status)) sched::queue_apc_self(apc, apc_context, iosb, 0);
+        ret(c, status, 32);
         return;
     }
     if (!h || h->kind != Handle::Kind::File) {
@@ -1215,49 +1277,9 @@ void transfer(rt::Context& c, bool write, const char* fn) {
             }
         }
     } else {
-        const uint64_t size = open_size(*h);
-        if (off >= size && len) {
-            status = kEndOfFile;
-        } else {
-            const auto io0 = std::chrono::steady_clock::now();
-            g_game_reads.fetch_add(1, std::memory_order_relaxed);  // the warm-up stands aside
-            char* const data = reinterpret_cast<char*>(c.mem + buf);
-            const uint64_t tail = off + done;
-            if (done < len && tail < size) {
-                // The other guest threads run meanwhile (the game's sound
-                // streaming, its loading thread), as during a console's
-                // transfer.
-                blocking.emplace();
-                // Keep buffered input across consecutive disc reads (no seek,
-                // which drops the stream's buffer). A writable stream can also
-                // be repositioned by a write or flush.
-                if (h->device->writable || h->disc_stream_position != tail || !h->file->good()) {
-                    h->file->clear();
-                    h->file->seekg(std::streamoff(tail));
-                }
-                h->file->read(data + done, len - done);
-                done += uint32_t(h->file->gcount());
-                h->disc_stream_position = off + done;
-                if (h->file->bad() || (h->file->fail() && !h->file->eof())) {
-                    note_failure(h->object, "reading", "the disk gave an error (is the drive or this copy of the file damaged?)");
-                    status = kAccessDenied, done = 0;
-                }
-            }
-            if (status == kSuccess && !done && len) status = kEndOfFile;
-            const auto io1 = std::chrono::steady_clock::now();
-            g_last_game_read.store(io1.time_since_epoch().count(), std::memory_order_relaxed);
-            g_game_reads.fetch_sub(1, std::memory_order_relaxed);
-            const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(io1 - io0).count());
-            g_io_ns += ns;
-            // Slow reads are logged (the first 300): a stutter while a scene
-            // loads is often the disk. Slow is over 3 ms plus the time the
-            // bytes take at 50 MB/s, so a large read at an ordinary disk's
-            // speed (256 KB in 4 ms) doesn't fill the error log.
-            static uint32_t slow = 0;
-            if (ns > 3'000'000 + uint64_t(len) * 20 && slow < 300)
-                ++slow, std::fprintf(stderr, "qilin: reading %u bytes at %llu of %s took %.1f ms\n", len, static_cast<unsigned long long>(off),
-                                     utf8_path(h->host.filename()).c_str(), double(ns) / 1e6);
-        }
+        if (!(h->mode & kSynchronousIo)) g_async_reads[event ? 0 : apc ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+        const ReadResult r = read_file(*h, off, len, reinterpret_cast<char*>(c.mem + buf), blocking);
+        status = r.status, done = r.done;
     }
     if (status == kSuccess) h->position = off + done;
     // Done with the handle. A transfer that gave the processor up lets the lock
@@ -1969,6 +1991,10 @@ void warm_disc(fs::path disc) {
 }
 
 uint64_t take_file_read_ns() { return g_io_ns.exchange(0); }
+AsyncReads async_reads() {
+    return {g_async_reads[0].load(std::memory_order_relaxed), g_async_reads[1].load(std::memory_order_relaxed),
+            g_async_reads[2].load(std::memory_order_relaxed)};
+}
 
 void register_kernel_io(const IoConfig& cfg) {
     if (cfg.warm_disc) warm_disc(cfg.disc);

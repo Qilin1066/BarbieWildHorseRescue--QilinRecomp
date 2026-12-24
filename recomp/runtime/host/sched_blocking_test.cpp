@@ -4,7 +4,7 @@
 // the disk's priority increment after, and a file read through it completes
 // as before (its bytes, status block, event and file position), as does a
 // save's write; a lock held by a thread without the processor is waited
-// for without it too.
+// for without it too, and counted.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -165,6 +165,10 @@ int main() {
         // Uncontended: taken at once, nothing given up.
         std::unique_lock free_lock = host::sched::lock_without_processor(m);
         CHECK(free_lock.owns_lock());
+        // Counted for the long-frame log: the one wait for the lock, and the
+        // host calls that gave the processor up (this one and the first).
+        const host::sched::Contention waits = host::sched::contention_totals();
+        CHECK(waits.lock_waits == 1 && waits.lock_wait_ns > 0 && waits.released >= 2);
     }
 
     // A file read that gives the processor up completes as before: its
@@ -188,7 +192,18 @@ int main() {
     CHECK(g.call("NtReadFile", {file, 0, 0, 0, iosb, buf, 32, 0}) == 0);  // from the file position
     CHECK(g.u32(iosb + 4) == 6 && std::memcmp(g.ram.get() + buf, "abcdef", 6) == 0);
     CHECK(g.call("NtReadFile", {file, 0, 0, 0, iosb, buf, 32, 0}) == 0xC0000011);  // STATUS_END_OF_FILE
-    CHECK(g.call("NtClose", {file}) == 0 && g.call("NtClose", {event}) == 0);
+    CHECK(g.call("NtClose", {file}) == 0);
+
+    // A read on a handle opened for asynchronous I/O is counted by how its
+    // end would be told (here an event), and still completes in the call.
+    CHECK(g.call("NtOpenFile", {out, 0x80100000, g.attributes("D:\\data.bin", kDos), iosb, 1, 0x40}) == 0);
+    const uint32_t async_file = g.u32(out);
+    std::memcpy(g.ram.get() + off, "\x0A", 1);
+    const host::AsyncReads async_before = host::async_reads();
+    CHECK(g.call("NtReadFile", {async_file, event, 0, 0, iosb, buf, 4, off}) == 0);
+    CHECK(g.u32(iosb) == 0 && g.u32(iosb + 4) == 4 && std::memcmp(g.ram.get() + buf, "abcd", 4) == 0);
+    CHECK(host::async_reads().evented == async_before.evented + 1 && host::async_reads().polled == async_before.polled);
+    CHECK(g.call("NtClose", {async_file}) == 0 && g.call("NtClose", {event}) == 0);
 
     // A save's write gives the processor up too, and completes as before:
     // the bytes on the disk, the status block, the file position on, the

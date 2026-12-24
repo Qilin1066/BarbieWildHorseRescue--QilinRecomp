@@ -1956,15 +1956,21 @@ void long_frames(Device& d, std::chrono::steady_clock::time_point present_from, 
     const auto now = std::chrono::steady_clock::now();
     const gfx::Renderer::Costs costs = d.renderer->take_costs();
     const double read_ms = double(take_file_read_ns()) / 1e6;
+    // The file calls' waits (sched::Contention): for the I/O lock, held by
+    // another thread's host read, and for the processor after a host call.
+    const sched::Contention waits = sched::take_contention();
     if (d.frame_began != std::chrono::steady_clock::time_point{}) {
         auto ms = [](auto t) { return std::chrono::duration<double, std::milli>(t).count(); };
         const double total = ms(now - d.frame_began);
         if (total > (movie ? 150 : 50))
             std::fprintf(stderr,
                          "qilin: %sframe %u took %.0f ms: the game %.0f ms (reading and writing files %.1f ms; %u pipelines made for draws, %.0f ms; "
-                         "%u textures made or written, %.0f ms), presenting %.0f ms\n",
+                         "%u textures made or written, %.0f ms), presenting %.0f ms; %llu host calls without the processor, the I/O lock waited for "
+                         "%llu times (%.1f ms), the processor %llu times (%.1f ms)\n",
                          movie ? "a movie's picture after " : "", d.swaps, total, ms(present_from - d.frame_began), read_ms, costs.pipelines, costs.pipeline_ms, costs.textures,
-                         costs.texture_ms, ms(now - present_from));
+                         costs.texture_ms, ms(now - present_from), static_cast<unsigned long long>(waits.released),
+                         static_cast<unsigned long long>(waits.lock_waits), double(waits.lock_wait_ns) / 1e6,
+                         static_cast<unsigned long long>(waits.processor_waits), double(waits.processor_wait_ns) / 1e6);
         // A capture's frames (the one that opened it too) are the capture's
         // cost, not the game's: the profile (QILIN_PROFILE) keeps them apart.
         static bool capture_was_open = false;
@@ -6329,6 +6335,16 @@ void shutdown_d3d() {
 
 void shutdown_player() {
     finish_file_work();  // the files the game wrote, closed (kernel_io.cpp's Closer)
+    // The run's file-call waits, as the long-frame log gives them per frame.
+    if (const sched::Contention w = sched::contention_totals(); w.released || w.lock_waits) {
+        const AsyncReads a = async_reads();
+        std::fprintf(stderr,
+                     "qilin: over the run, %llu host calls without the processor; the I/O lock waited for %llu times (%.1f ms), the processor "
+                     "after a host call %llu times (%.1f ms); reads on asynchronous handles: %llu with an event, %llu with an APC, %llu with neither\n",
+                     static_cast<unsigned long long>(w.released), static_cast<unsigned long long>(w.lock_waits), double(w.lock_wait_ns) / 1e6,
+                     static_cast<unsigned long long>(w.processor_waits), double(w.processor_wait_ns) / 1e6, static_cast<unsigned long long>(a.evented),
+                     static_cast<unsigned long long>(a.apc), static_cast<unsigned long long>(a.polled));
+    }
     if (platform::Input* input = config_storage().input) input->stop_rumble();
     shutdown_dsound();  // the mixer joined and a --dump-audio file finished, before the sound device goes
     shutdown_d3d();     // before the window and the controllers

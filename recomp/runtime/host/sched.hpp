@@ -90,6 +90,19 @@ private:
 // a plain lock.
 std::unique_lock<std::mutex> lock_without_processor(std::mutex& m);
 
+// How often those two waited, for the long-frame log and the run's end:
+// host calls that gave the processor up (Blocking), lock_without_processor
+// calls that found the lock held and how long they waited for it, and
+// Blocking ends that found another thread on the processor and how long
+// they waited to have it back. Real time only (nothing waits otherwise).
+struct Contention {
+    uint64_t released = 0;
+    uint64_t lock_waits = 0, lock_wait_ns = 0;
+    uint64_t processor_waits = 0, processor_wait_ns = 0;
+};
+Contention contention_totals();  // since the start
+Contention take_contention();    // since the last call (one caller: the long-frame log)
+
 // Sets a KEVENT in guest memory from runtime code (a DirectSound packet's
 // completion event, a critical section's hand-over, an I/O's completion),
 // waking what waits on it, as KeSetEvent with that priority increment.

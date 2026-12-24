@@ -310,6 +310,14 @@ struct IoConfig {
 void register_kernel_io(const IoConfig& cfg);
 // Nanoseconds spent reading the game's files since the last call (the long-frame log's).
 uint64_t take_file_read_ns();
+// Reads made on handles opened for asynchronous I/O since the start (each
+// still completed in the call), by how the game would learn of their end:
+// an event, a completion APC, or neither (it polls the status block or
+// waits on the file).
+struct AsyncReads {
+    uint64_t evented = 0, apc = 0, polled = 0;
+};
+AsyncReads async_reads();
 // The files the game wrote are closed on a thread of their own (a close can
 // wait seconds on an antivirus); this waits for every close and save-history
 // copy under way, before the process ends (shutdown_player).
