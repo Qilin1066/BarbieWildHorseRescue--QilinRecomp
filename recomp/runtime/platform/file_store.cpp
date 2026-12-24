@@ -62,6 +62,11 @@ namespace {
 
 #if !defined(_WIN32)
 bool sync_descriptor(int fd) {
+#if defined(__APPLE__)
+    // (fsync there only hands the bytes to the drive, whose cache a power cut
+    // empties. A file system without this has fsync.)
+    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+#endif
     int result;
     do {
         result = fsync(fd);

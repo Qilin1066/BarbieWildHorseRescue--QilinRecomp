@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include "volk.h"
 
@@ -48,12 +49,17 @@ struct Fsr3UpscaleInput {
 
 // Before the rest: the device to make things on.
 void fsr3_upscale_init(const Fsr3UpscaleDevice& device);
-// Whether the device can run it (the features above and the formats).
-bool fsr3_upscale_available();
+// Whether the device can run it (the features above, the formats and the
+// passes' limits); where a limit is why not, *why says which.
+bool fsr3_upscale_available(std::string* why = nullptr);
 // Records the passes into cmd. Its pipelines are made on the first call and
 // its images whenever the sizes change (history starts again then). False
 // where it can't run; nothing was recorded then.
 bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in);
+// What fsr3_upscale_record makes at these sizes, made ahead of it, so that a
+// frame isn't drawn small for an upscaler there is no memory for. The GPU
+// must be done with the frames before. False: nothing is left of them.
+bool fsr3_upscale_prepare(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h, bool hdr);
 // Frees the images (the history), keeping the pipelines. The GPU must be
 // done with every frame that used them.
 void fsr3_upscale_release();

@@ -26,6 +26,27 @@ namespace qilin::platform {
 // waiting behind a preempted mixer. False where the system refuses.
 bool raise_mixer_priority();
 
+// How much longer than usual the cushion is kept, by how often the device
+// runs dry: kDryTimes within kDryWindowMs, and it grows by kGrowMs. After ten
+// minutes of sound without a gap a step is taken back, so a few bad moments
+// (a virus scan, an update) don't leave the sound late until the game is
+// closed; where it has to grow again after that, twice as long the next time.
+class GrownCushion {
+public:
+    static constexpr uint32_t kDryTimes = 3, kDryWindowMs = 10000, kGrowMs = 20, kMostGrownMs = 160;
+    static constexpr uint64_t kCalmMs = 600'000, kMostCalmMs = 16 * kCalmMs;
+    uint32_t ms() const { return steps_ * kGrowMs; }
+    // The device ran dry at `now` (ms): whether the cushion grows.
+    bool dry(uint64_t now);
+    // So much was played since without a gap: whether it gets shorter.
+    bool played(uint32_t frames, uint32_t rate);
+
+private:
+    uint32_t steps_ = 0, lately_ = 0;
+    uint64_t since_ = 0, frames_ = 0, calm_ms_ = kCalmMs;
+    bool taken_back_ = false;
+};
+
 class AudioOut {
 public:
     AudioOut() = default;
@@ -49,6 +70,10 @@ public:
     void select_channels(uint32_t channels);
     // The playback devices' names, for the settings menu.
     static std::vector<std::string> playback_devices();
+    // The cushion (ms) for a device that takes `frames` at a time at `rate`:
+    // two of its turns and some room, where that is more than the usual one
+    // (a Bluetooth headset's can be 40 ms and longer). 0: not known.
+    static uint32_t cushion_for(uint32_t frames, uint32_t rate);
     ~AudioOut();
 
     // Interleaved float frames of `channels` channels (channels(), read
@@ -83,6 +108,8 @@ public:
     // output was unavailable, its queue was full, or a catch-up was stale.
     uint64_t pushed() const;
     uint64_t dropped() const;
+    // How often the device ran out of sound while it played.
+    uint64_t ran_dry() const;
 
 private:
     bool open(bool auto_layout, uint32_t channels);
@@ -100,7 +127,7 @@ private:
     std::mutex device_mu_;
     mutable std::mutex mu_;
     uint64_t retry_at_ = 0, full_since_ = 0;
-    uint64_t next_device_check_ = 0;
+    uint64_t next_device_check_ = 0, next_format_check_ = 0;
     uint32_t selected_device_id_ = 0;
     uint32_t rejected_device_id_ = 0;
     bool audio_initialized_ = false;
@@ -121,6 +148,17 @@ private:
     float ratio_ = 1.0f;
     uint64_t pushed_ = 0, dropped_ = 0;
     uint64_t discard_ = 0;
+    // (These too under mu_, but for set_target's first call.)
+    uint32_t fade_in_ = 0;    // frames still to fade in, after a device opened or ran dry
+    std::vector<float> faded_;
+    bool flowing_ = false;    // frames have gone to this stream: an empty queue now is a dry device
+    GrownCushion grown_;
+    uint32_t base_ms_ = 60;   // the cushion before what it has grown by (cushion_for)
+    uint64_t dry_ = 0;
+    uint64_t coming_ = 0;     // frames the catch-up under way has still to push
+    bool note_dry(uint64_t now, uint32_t count);
+    void follow_device();
+    void set_target();
 };
 
 }  // namespace qilin::platform

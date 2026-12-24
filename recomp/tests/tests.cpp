@@ -38,6 +38,7 @@
 #include "lifter.hpp"
 #include "sha256.hpp"
 #include "shape.hpp"
+#include "vrange.hpp"
 #include "xbe.hpp"
 #include "xiso.hpp"
 #include "xdk_scan.hpp"
@@ -281,7 +282,8 @@ std::vector<uint8_t> make_xbe() {
         0x0F, 0x77,                    // 120B2 emms
         0x0F, 0x2B, 0x07,              // 120B4 movntps xmmword ptr [edi], xmm0
         0xA1, 0x0C, 0x20, 0x80, 0xFE,  // 120B7 mov eax, [0xFE80200C] (the APU's sample counter)
-        0xC3,                          // 120BC ret
+        0x0F, 0xE7, 0x07,              // 120BC movntq qword ptr [edi], mm0
+        0xC3,                          // 120BF ret
     };
     std::memcpy(&d[0x14A0], libops, sizeof libops);
     // 12070 (.rdata, lifted by hand in main): x87 stacks whose depth is known
@@ -1246,7 +1248,7 @@ int main(int argc, char** argv) {
               rt::frndint(0x0E7F, -2.5) == -2.0);  // nearest-even, down, up, toward zero
         CHECK(rt::fist64(0x027F, -3.5) == uint64_t(-4) && rt::fist64(0x027F, 1e19) == 0x8000000000000000ull);
         CHECK(rt::fxam_codes(0, true, 0.0) == 0x4100u && rt::fxam_codes(0, false, -1.0) == 0x0600u &&
-              rt::fxam_codes(0, false, 0.0) == 0x4000u && rt::fxam_codes(0, false, 1e-310) == 0x4400u &&
+              rt::fxam_codes(0, false, 0.0) == 0x4000u && rt::fxam_codes(0, false, 1e-310) == 0x0400u &&
               rt::fxam_codes(0x4700, false, rt::dfrom(0x7FF0000000000000ull)) == 0x0500u);
         {
             std::vector<uint8_t> mem(256);
@@ -1303,6 +1305,9 @@ int main(int argc, char** argv) {
         // NaN rules: indefinite for invalid operations; larger payload; QNaN beats SNaN.
         CHECK(dbits(fadd(pc24, INFINITY, -INFINITY)) == kX87Indefinite);
         CHECK(dbits(fdiv(pc24, 0.0, 0.0)) == kX87Indefinite);
+        // A 53-bit value over an infinity: a zero of the quotient's sign.
+        CHECK(dbits(fdiv(pc24, 0.1, INFINITY)) == 0 && dbits(fdiv(pc24, -0.1, -INFINITY)) == 0);
+        CHECK(dbits(fdiv(pc24, -0.1, INFINITY)) == 1ull << 63 && dbits(fdiv(pc24, 0.1, -INFINITY)) == 1ull << 63);
         CHECK(dbits(fsqrt(pc24, -1.0)) == kX87Indefinite);
         CHECK(dbits(fadd(pc24, D(0x7FF8000000000001ull), D(0xFFF8000000000002ull))) == 0xFFF8000000000002ull);
         CHECK(dbits(fmul(pc24, D(0x7FF0000000000005ull), D(0x7FF8000000000001ull))) == 0x7FF8000000000001ull);
@@ -1521,6 +1526,85 @@ int main(int argc, char** argv) {
             CHECK(lifted.has_value() && lifted->contains("if ((ecx & 0xFFFFu) == 0u) { goto L_00011004; }"));
         }
     }
+    // Registers written by implicit operands (writes_reg: the switch-bound
+    // walk and the value ranges stop at them), and F2 on movs and stos, which
+    // repeats them as F3 does (Zydis marks it repne there).
+    {
+        auto bytes = make_xbe();
+        constexpr std::array<uint8_t, 19> code = {
+            0x66, 0x98,        // 11000 cbw
+            0x66, 0x99,        // 11002 cwd
+            0xD7,              // 11004 xlat
+            0x0F, 0xB1, 0x11,  // 11005 cmpxchg [ecx], edx
+            0x0F, 0x31,        // 11008 rdtsc
+            0xC9,              // 1100A leave
+            0x50,              // 1100B push eax
+            0x5B,              // 1100C pop ebx
+            0xF2, 0xA5,        // 1100D repne movsd (rep)
+            0xF2, 0xAB,        // 1100F repne stosd (rep)
+            0xA5,              // 11011 movsd
+            0xC3,              // 11012 ret
+        };
+        std::copy(code.begin(), code.end(), bytes.begin() + 0x1000);
+        auto image = Xbe::parse(bytes);
+        CHECK(image.has_value());
+        if (image) {
+            Decoder d2(*image);
+            auto writes = [&](uint32_t a, ZydisRegister r) {
+                const Insn* in = d2.decode(a);
+                return in && writes_reg(*in, r);
+            };
+            CHECK(writes(0x11000, ZYDIS_REGISTER_EAX) && writes(0x11002, ZYDIS_REGISTER_EDX) && writes(0x11004, ZYDIS_REGISTER_EAX));
+            CHECK(writes(0x11005, ZYDIS_REGISTER_EAX) && !writes(0x11005, ZYDIS_REGISTER_EDX) && !writes(0x11005, ZYDIS_REGISTER_ECX));
+            CHECK(writes(0x11008, ZYDIS_REGISTER_EAX) && writes(0x11008, ZYDIS_REGISTER_EDX));
+            CHECK(writes(0x1100A, ZYDIS_REGISTER_EBP) && writes(0x1100A, ZYDIS_REGISTER_ESP));
+            CHECK(writes(0x1100B, ZYDIS_REGISTER_ESP) && !writes(0x1100B, ZYDIS_REGISTER_EAX));
+            CHECK(writes(0x1100C, ZYDIS_REGISTER_ESP) && writes(0x1100C, ZYDIS_REGISTER_EBX));
+            const Insn* rep_movs = d2.decode(0x1100D);
+            const Insn* rep_stos = d2.decode(0x1100F);
+            const Insn* movs = d2.decode(0x11011);
+            CHECK(rep_movs && rep_movs->has_rep() && writes(0x1100D, ZYDIS_REGISTER_ECX));
+            CHECK(rep_stos && rep_stos->has_rep() && movs && !movs->has_rep() && !writes(0x11011, ZYDIS_REGISTER_ECX));
+            Function fn;
+            fn.start = 0x1100D;
+            fn.insns = {0x1100D, 0x1100F, 0x11011, 0x11012};
+            auto lifted = Lifter(d2).lift(fn);
+            CHECK(lifted.has_value() && lifted->contains("rt::rep_movs(m, esi, edi, ecx, 4u, 0x1100Du);") &&
+                  lifted->contains("rt::rep_stos32(m, edi, ecx, eax, 0x1100Fu);"));
+        }
+    }
+    {
+        // The value ranges forget a register an implicit operand writes: eax
+        // is 0x80 before cbw (0xFF80 after it) and 2 before a cmpxchg that
+        // may load it from memory; a table jump indexed by it is unbounded.
+        auto bytes = make_xbe();
+        constexpr std::array<uint8_t, 29> code = {
+            0xB8, 0x80, 0x00, 0x00, 0x00,              // 11000 mov eax, 0x80
+            0x66, 0x98,                                // 11005 cbw
+            0xFF, 0x24, 0x85, 0x00, 0x20, 0x01, 0x00,  // 11007 jmp [4*eax + 0x12000]
+            0xB8, 0x02, 0x00, 0x00, 0x00,              // 1100E mov eax, 2
+            0x0F, 0xB1, 0x11,                          // 11013 cmpxchg [ecx], edx
+            0xFF, 0x24, 0x85, 0x00, 0x20, 0x01, 0x00,  // 11016 jmp [4*eax + 0x12000]
+        };
+        std::copy(code.begin(), code.end(), bytes.begin() + 0x1000);
+        auto image = Xbe::parse(bytes);
+        CHECK(image.has_value());
+        if (image) {
+            Decoder d3(*image);
+            for (const auto& [lo, jump] : {std::pair{0x11000u, 0x11007u}, std::pair{0x1100Eu, 0x11016u}}) {
+                std::map<uint32_t, const Insn*> insns;
+                for (uint32_t a = lo; a <= jump;) {
+                    const Insn* in = d3.decode(a);
+                    if (!in) break;
+                    insns[a] = in;
+                    a = in->end();
+                }
+                const uint32_t entry[] = {lo}, want[] = {jump};
+                const auto facts = index_ranges(*image, insns, entry, {}, want);
+                CHECK(facts.contains(jump) && facts.at(jump).index.is_top());
+            }
+        }
+    }
     // The displacement form of the memory helpers is the 32-bit sum's access.
     {
         std::vector<uint8_t> mem(64);
@@ -1556,7 +1640,7 @@ int main(int argc, char** argv) {
     {
         Function lib;
         lib.start = 0x120A0;
-        lib.insns = {0x120A0, 0x120A4, 0x120A7, 0x120A9, 0x120AC, 0x120AF, 0x120B2, 0x120B4, 0x120B7, 0x120BC};
+        lib.insns = {0x120A0, 0x120A4, 0x120A7, 0x120A9, 0x120AC, 0x120AF, 0x120B2, 0x120B4, 0x120B7, 0x120BC, 0x120BF};
         auto r = lifter.lift(lib);
         CHECK(r.has_value());
         if (r) {
@@ -1569,6 +1653,7 @@ int main(int argc, char** argv) {
             CHECK(r->contains("ftop = 0u; ftag = 0xFFu;") && r->contains("ftag = 0u;"));  // MMX takes the x87 stack; emms frees it
             CHECK(r->contains("rt::st64(m, uint32_t(edi), mm0, 0x120AFu);"));
             CHECK(r->contains("rt::st128(m, uint32_t(edi), xmm0, true, 0x120B4u);"));  // movntps: aligned, as movaps
+            CHECK(r->contains("rt::st64(m, uint32_t(edi), mm0, 0x120BCu);"));          // movntq: as movq
             CHECK(r->contains("eax = rt::mmio_read32(0xFE80200Cu, 0x120B7u);"));
         }
     }
@@ -2002,8 +2087,9 @@ int main(int argc, char** argv) {
         CHECK(rem(64.0, 8.0, &codes_) == 0.0 && codes_ == 0u);                           // q = 8: its low three bits are 0
         CHECK(rem(1e300, 3.0, &codes_) == std::fmod(1e300, 3.0) && !(codes_ & 0x0400u)); // reduced fully in one step
         CHECK(rem(6.0, 1.7976931348623157e308, &codes_) == 6.0 && codes_ == 0u);         // 8 * b overflows
-        const double nan = rem(1.0, 0.0, &codes_);
-        CHECK(nan != nan);
+        // The x87's NaNs, on every host: the indefinite, and an operand's own, quietened.
+        CHECK(rt::dbits(rem(1.0, 0.0, &codes_)) == rt::kX87Indefinite && rt::dbits(rem(INFINITY, 3.0, &codes_)) == rt::kX87Indefinite);
+        CHECK(rt::dbits(rem(1.0, rt::dfrom(0x7FF0000000000005ull), &codes_)) == 0x7FF8000000000005ull);
     }
 
     // ---------------------------------------------------------------- JSON

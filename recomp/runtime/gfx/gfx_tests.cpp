@@ -2,6 +2,7 @@
 // checked by reading the frames back. Exits 77 (skipped) without Vulkan.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -16,10 +17,14 @@
 #include <unistd.h>
 #endif
 
+#include "cache_seal.hpp"
 #include "capture.hpp"
+#include "card_choice.hpp"
 #include "device_rules.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
+#include "overlay_layers.hpp"
+#include "show_watch.hpp"
 #include "spirv.hpp"
 #include "texture.hpp"
 #include "vsh.hpp"
@@ -130,6 +135,19 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
     r.set_render_target(0, gfx::Renderer::kDeviceDepth);
     r.clear(nullptr, 0, gfx::kClearDepth | gfx::kClearStencil, black, .1f, 1);
     d.depth_test = true; check(cs, 0, 0, 0, 0);
+    // A depth bias counts in every command buffer: each reading ends one, and
+    // the next begins with a draw that has none, then has the bias the last
+    // command buffer had. Without it the second triangle, at the first one's
+    // depth, isn't nearer and isn't drawn.
+    d.depth_test = d.depth_write = true; d.depth_compare = gfx::Compare::Less;
+    for (int frame = 0; frame < 3; ++frame) {
+        r.clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth, black, 1, 0);
+        front0[0] = 1; front0[1] = 0; d.depth_bias = 0; draw(cs);
+        front0[0] = 0; front0[1] = 1; d.depth_bias = -64; draw(cs);
+        CHECK(pixel_is(r.read_back_buffer(), 5, 5, 0, 255, 0, 255));
+    }
+    front0[0] = 1; front0[1] = 0; d.depth_bias = 0; d.depth_write = false; d.depth_compare = gfx::Compare::LessEqual;
+    r.clear(nullptr, 0, gfx::kClearDepth, black, .1f, 1);
     r.set_render_target(0, 0); check(cs, 255, 0, 0, 255);
     const auto depth = r.create_depth_target(cfg.width, cfg.height);
     r.set_render_target(0, depth);
@@ -385,7 +403,68 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
 }
 }  // namespace
 
+// What decides without a GPU: how long something has failed, a turned
+// surface, the cache's seal, the card chosen, the overlays, the frames that
+// don't reach the window.
+void rules() {
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point t0{1h};
+    {
+        gfx::FailingFor f;
+        CHECK(f.failed(t0) == 0s && f.failed(t0 + 1s) == 1s && f.failed(t0 + 2s) == 2s);
+        CHECK(f.failed(t0 + 60s) == 0s);  // not tried meanwhile
+        f.worked();
+        CHECK(f.failed(t0 + 61s) == 0s);
+    }
+    {
+        constexpr auto same = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, turned = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
+        const VkExtent2D most{4096, 4096}, tall{1080, 2400}, wide{2400, 1080};
+        const auto is = [](VkExtent2D a, VkExtent2D b) { return a.width == b.width && a.height == b.height; };
+        CHECK(is(gfx::unturned_extent(tall, 2400, 1080, same, turned, most), wide));
+        CHECK(is(gfx::unturned_extent(wide, 2400, 1080, same, turned, most), wide));
+        CHECK(is(gfx::unturned_extent(tall, 2400, 1080, same, same, most), tall));
+        CHECK(is(gfx::unturned_extent(tall, 2400, 1080, turned, turned, most), tall));
+    }
+    {
+        const std::string bytes = "a driver's cache, not a multiple of eight long";
+        const auto seal = gfx::cache_seal(bytes);
+        const std::string file = std::string(seal.data(), seal.size()) + bytes;
+        CHECK(gfx::unsealed_cache(file) && *gfx::unsealed_cache(file) == bytes);
+        CHECK(gfx::unsealed_cache(bytes) && *gfx::unsealed_cache(bytes) == bytes);  // an earlier version's
+        CHECK(!gfx::unsealed_cache(std::string_view(file).substr(0, file.size() - 1)) && !gfx::unsealed_cache(std::string_view(file).substr(0, 20)));
+        for (size_t at = 8; at < file.size(); ++at) {
+            std::string bad = file;
+            bad[at] = char(bad[at] ^ 0x10);
+            CHECK((at >= 24 && at < 32) || !gfx::unsealed_cache(bad));
+        }
+    }
+    {
+        std::vector<gfx::Card> cards(4);
+        cards[0].name = cards[1].name = "GPU", cards[0].id[0] = 1, cards[1].id[0] = 2, cards[2].name = "Small", cards[3].name = "CPU";
+        cards[0].score = 10, cards[1].score = 10, cards[2].score = 5, cards[3].software = true;
+        gfx::label_cards(cards);
+        CHECK(cards[0].label == "GPU" && cards[1].label == "GPU (2)" && cards[3].label.empty());
+        CHECK(gfx::choose_card(cards, "") == 0 && gfx::choose_card(cards, "GPU (2)") == 1 && gfx::choose_card(cards, "Small") == 2);
+        CHECK(gfx::choose_card(cards, "gone") == 0 && gfx::choose_card({}, "GPU") == -1);
+    }
+    CHECK(gfx::overlay_layer("VK_LAYER_VALVE_steam_overlay_64") && gfx::overlay_layer("VK_LAYER_RTSS") && gfx::overlay_layer("vk_layer_obs_hook"));
+    CHECK(!gfx::overlay_layer("VK_LAYER_KHRONOS_validation") && !gfx::overlay_layer(""));
+    {
+        gfx::ShowWatch w;
+        CHECK(w.shown(t0).empty() && w.missed(t0, "x").empty() && !w.remake(t0 + 1s) && w.remake(t0 + 2s) && !w.remake(t0 + 3s));
+        CHECK(!w.missed(t0 + 3s, "not ready").empty() && w.missed(t0 + 4s, "not ready").empty());
+        CHECK(!w.shown(t0 + 5s).empty() && w.shown(t0 + 6s).empty());
+        CHECK(w.missed(t0 + 10s, "x").empty());
+        w.idle();
+        CHECK(w.missed(t0 + 20s, "x").empty());
+        std::string said;
+        for (int k = 0; k < 40; ++k) said += w.made_again(t0 + 30s, "suboptimal") + "|";
+        CHECK(said.contains("20 times") && said.find("20 times") == said.rfind("20 times"));
+    }
+}
+
 int main(int argc, char** argv) {
+    rules();
     // The direct and threaded test processes run at the same time in CTest.
 #if defined(_WIN32)
     const std::string fixture_id = std::to_string(_getpid());
@@ -655,6 +734,17 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         CHECK(picks({hdr}, none, hdr));
         CHECK(!gfx::choose_surface_format(std::vector<VkSurfaceFormatKHR>{bgra}, none, [](VkFormat) { return false; }));
         CHECK(!gfx::choose_surface_format(std::vector<VkSurfaceFormatKHR>{none}, none, any));  // (a surface's "any format" entry isn't one)
+        // The device to draw with: the discrete GPU, and with its driver
+        // refusing to start the next best, down to a software renderer.
+        std::vector<gfx::DeviceChoice> gpus{{VK_PHYSICAL_DEVICE_TYPE_CPU, true},
+                                            {VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, true},
+                                            {VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true},
+                                            {VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true}};
+        for (const uint32_t best : {2u, 3u, 1u, 0u}) {
+            CHECK(gfx::best_device(gpus) == best);
+            gpus[best].usable = false;
+        }
+        CHECK(!gfx::best_device(gpus) && !gfx::best_device({}));
         CHECK(gfx::encodes_srgb(srgb.format) && !gfx::encodes_srgb(bgra.format));
     }
     // A pipeline library's saved state: what a draw can have, nothing past Vulkan's values.
@@ -1298,7 +1388,7 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     // The present pass without a window (read_presented): the frame
     // stretched to twice its size, sharp, is each texel as a 2×2 block,
     // through the identity gamma ramp; fitted into a wider window (4:3, a
-    // width of 96 × 1.333 = 127), black bars at the sides; the CRT look and
+    // width of 96 × 1.333 = 128), black bars at the sides; the CRT look and
     // smooth scaling change it.
     {
         gfx::Image frame{cfg.width, cfg.height, {}};
@@ -1321,8 +1411,8 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         pic.scaling = gfx::Picture::Scaling::Fit;
         r->set_picture(pic);
         const gfx::Image wide = r->read_presented(cfg.width * 2 + 40, cfg.height * 2);
-        CHECK(wide.width == cfg.width * 2 + 40 && pixel_is(wide, 19, 10, 0, 0, 0, 0) && pixel_is(wide, 147, 10, 0, 0, 0, 0) &&
-              pixel_is(wide, 20, 10, 0, 25, 15, 255) && pixel_is(wide, 146, 10, 252, 25, 200, 255));
+        CHECK(wide.width == cfg.width * 2 + 40 && pixel_is(wide, 19, 10, 0, 0, 0, 0) && pixel_is(wide, 148, 10, 0, 0, 0, 0) &&
+              pixel_is(wide, 20, 10, 0, 25, 15, 255) && pixel_is(wide, 147, 10, 252, 25, 200, 255));  // twice the frame exactly: 128 of 168
         pic.scaling = gfx::Picture::Scaling::Stretch;
         for (int change = 0; change < 2; ++change) {
             gfx::Picture other = pic;

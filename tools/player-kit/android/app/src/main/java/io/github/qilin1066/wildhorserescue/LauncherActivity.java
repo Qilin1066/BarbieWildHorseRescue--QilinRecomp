@@ -1,6 +1,7 @@
 package io.github.qilin1066.wildhorserescue;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
@@ -24,8 +25,9 @@ import java.util.List;
 
 // Import the player's extracted Xbox disc and build the game on the device.
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT = 1, EXPORT_LOG = 2, IMPORT_IMAGE = 3;
-    private Button play, choose, chooseImage, log;
+    private static final int IMPORT = 1, EXPORT_LOG = 2, IMPORT_IMAGE = 3, BACK_UP = 4, RESTORE = 5;
+    private static volatile boolean restoring;  // by this app's process, whichever activity began it
+    private Button play, choose, chooseImage, log, backUp, restore;
     private boolean copying, building;
     private TextView status;
     static File gameFolder(Context context) {
@@ -79,6 +81,18 @@ public final class LauncherActivity extends Activity {
         view.addView(help);
         help.setOnClickListener(v -> message(getString(R.string.app_name),
             "Import the extracted files or the disc image of your own USA Xbox disc. Keep the app open while it copies and builds. Connect a game controller to play."));
+        backUp = new Button(this); backUp.setText("Back up saves"); backUp.setAllCaps(false); view.addView(backUp);
+        backUp.setOnClickListener(v -> {
+            if (!SaveBackup.exists(SaveBackup.data(getFilesDir()))) { message("No saves yet", "The game has saved nothing on this device."); return; }
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, SaveBackup.GAME + "-saves.zip"), BACK_UP);
+        });
+        restore = new Button(this); restore.setText("Restore saves"); restore.setAllCaps(false); view.addView(restore);
+        restore.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), RESTORE));
+        // (One the app was closed in the middle of: the saves from before go back.)
+        if (!restoring) try { SaveBackup.recover(SaveBackup.data(getFilesDir())); }
+            catch (IOException e) { message("Could not put the saves back", reason(e)); }
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
             boolean any = false;
@@ -127,6 +141,8 @@ public final class LauncherActivity extends Activity {
         if (copying || building) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         log.setEnabled(!copying && !building);
+        backUp.setEnabled(!copying && !building);
+        restore.setEnabled(!copying && !building);
         if (copying || building) { play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
         boolean imported = complete(gameFolder(this));
@@ -157,6 +173,14 @@ public final class LauncherActivity extends Activity {
 
     private void message(String title, String text) {
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
+    }
+    // The game has a process of its own, which can still be there behind this one.
+    private boolean gameRunning() {
+        List<ActivityManager.RunningAppProcessInfo> all = getSystemService(ActivityManager.class).getRunningAppProcesses();
+        if (all != null)
+            for (ActivityManager.RunningAppProcessInfo process : all)
+                if (process.processName.endsWith(":game")) return true;
+        return false;
     }
     // What went wrong, for the player: a full device said as that.
     private static String reason(Exception e) {
@@ -214,8 +238,23 @@ public final class LauncherActivity extends Activity {
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (copying) return;
         Uri uri = data.getData();
+        if (request == RESTORE) {
+            new AlertDialog.Builder(this).setTitle("Replace the saves on this device?")
+                .setMessage("The saves in the file take the place of the ones here. Those are kept until the next restore.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Restore", (dialog, which) -> {
+                    if (gameRunning()) message("The game is running", "Leave the game first, then restore your saves.");
+                    else if (!copying && !building) work(request, uri);
+                }).show();
+            return;
+        }
+        work(request, uri);
+    }
+    private void work(int request, Uri uri) {
         copying = true; update();
-        status.setText(request == EXPORT_LOG ? "Exporting log…" : "Copying the game…");
+        status.setText(request == EXPORT_LOG ? "Exporting log…" : request == BACK_UP ? "Backing up your saves…"
+            : request == RESTORE ? "Restoring your saves…" : "Copying the game…");
+        restoring = request == RESTORE;
         new Thread(() -> {
             try {
                 if (request == IMPORT_IMAGE) {
@@ -235,6 +274,26 @@ public final class LauncherActivity extends Activity {
                             throw new IOException("Choose the extracted Xbox disc folder containing default.xbe.");
                         DeviceBuild.checkDisc(this, temporary);
                     });
+                } else if (request == BACK_UP) {
+                    // Made here first: a save that can't be read, or no room, would otherwise end the backup after the
+                    // file chosen, often the last backup, had been emptied for it.
+                    File made = new File(getCacheDir(), "saves.zip");
+                    try {
+                        try (OutputStream out = new FileOutputStream(made)) { SaveBackup.write(SaveBackup.data(getFilesDir()), out); }
+                        try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                            if (out == null) throw new IOException("Cannot write the chosen file.");
+                            java.nio.file.Files.copy(made.toPath(), out);
+                        }
+                    } finally {
+                        java.nio.file.Files.deleteIfExists(made.toPath());
+                    }
+                } else if (request == RESTORE) {
+                    try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new IOException("Cannot open the chosen file.");
+                        SaveBackup.restore(SaveBackup.data(getFilesDir()), in);
+                    } finally {
+                        restoring = false;
+                    }
                 } else if (request == EXPORT_LOG) {
                     try (OutputStream out = getContentResolver().openOutputStream(uri)) {
                         if (out == null) throw new IOException("Cannot write the log.");
@@ -250,7 +309,11 @@ public final class LauncherActivity extends Activity {
                         }
                     }
                 }
-                runOnUiThread(() -> { copying = false; update(); });
+                runOnUiThread(() -> {
+                    copying = false; update();
+                    if (request == BACK_UP) message("Your saves are backed up", "Keep a copy of the file somewhere other than this device.");
+                    if (request == RESTORE) message("Your saves are restored", "The ones from before are kept until the next restore.");
+                });
             } catch (Exception e) {
                 runOnUiThread(() -> { copying = false; update(); message("Could not complete the copy", reason(e)); });
             }

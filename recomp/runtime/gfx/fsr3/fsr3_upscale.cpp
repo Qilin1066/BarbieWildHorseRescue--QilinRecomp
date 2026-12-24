@@ -19,9 +19,11 @@
 #include <cstdio>
 #include <cstring>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
+#include "../device_rules.hpp"
 #include "../fsr/fsr_constants.hpp"
 #include "fsr3_spirv_types.hpp"
 
@@ -456,7 +458,8 @@ VkSampler make_sampler(VkFilter filter) {
 bool make_shared() {
     // Ready only once the buffer is mapped: a try that failed part-way (out
     // of memory) is taken up where it stopped next time, nothing made twice
-    // (a sampler a try) and nothing written through an unmapped buffer.
+    // (a sampler a try, leaked) and nothing written through an unmapped
+    // buffer (a later try saw g.host and went on with host_data null).
     if (g.host_data) return true;
     if (!g.point) g.point = make_sampler(VK_FILTER_NEAREST);
     if (!g.linear) g.linear = make_sampler(VK_FILTER_LINEAR);
@@ -736,7 +739,7 @@ void fsr3_upscale_init(const Fsr3UpscaleDevice& device) {
     vkGetPhysicalDeviceMemoryProperties(device.gpu, &g.memory);
 }
 
-bool fsr3_upscale_available() {
+bool fsr3_upscale_available(std::string* why) {
     if (g.available >= 0) return g.available == 1;
     bool ok = g.dev.device && g.dev.storage_without_format;
     for (uint32_t i = 0; ok && i < kResCount; ++i) {
@@ -747,8 +750,53 @@ bool fsr3_upscale_available() {
         if (kRes[i].format == VK_FORMAT_R32_UINT) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
         ok = (fp.optimalTilingFeatures & need) == need;
     }
+    if (ok) {
+        const ComputeLimits has = compute_limits(g.dev.gpu);
+        for (const auto& passes : kPasses)
+            for (const PassCode& p : passes) {
+                const auto images = std::ranges::count(p.bindings, uint8_t(fsr3::FSR3_STORAGE_IMAGE), &Fsr3Binding::kind);
+                const std::string lacks = ok ? compute_lacks(p.code, uint32_t(images), has.limits, has.subgroup) : std::string{};
+                if (lacks.empty()) continue;
+                ok = false;
+                if (why) *why = lacks;
+            }
+    }
     g.available = ok ? 1 : 0;
     return ok;
+}
+
+namespace {
+
+bool holds(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h) {
+    const Images& im = g.images;
+    return im.res[0].image && im.render_w == render_w && im.render_h == render_h && im.out_w == out_w && im.out_h == out_h;
+}
+
+// New images (the old ones gone or retired), and the context with them: the
+// SDK makes one for each size (its max sizes).
+bool make_context(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h) {
+    g.images = Images{};
+    if (!make_images(render_w, render_h, out_w, out_h)) return false;
+    g.constants = Constants{};
+    g.constants.velocity_factor = 1.0f;
+    g.constants.reactiveness_scale = 1.0f;
+    g.constants.shading_change_scale = 1.0f;
+    g.constants.accumulation_added_per_frame = 1.0f / 3.0f;
+    g.constants.min_disocclusion_accumulation = -1.0f / 3.0f;
+    g.first = true;
+    g.frame = 0;
+    g.previous_jitter[0] = g.previous_jitter[1] = 0.0f;
+    return true;
+}
+
+}  // namespace
+
+bool fsr3_upscale_prepare(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h, bool hdr) {
+    if (!fsr3_upscale_available() || !render_w || !render_h || !out_w || !out_h) return false;
+    if (!make_shared() || !make_variant(hdr)) return false;
+    if (holds(render_w, render_h, out_w, out_h)) return true;
+    fsr3_upscale_release();
+    return make_context(render_w, render_h, out_w, out_h);
 }
 
 bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
@@ -764,20 +812,9 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
         }
     }
     Images& im = g.images;
-    if (!im.res[0].image || im.render_w != in.render_w || im.render_h != in.render_h || im.out_w != in.out_w || im.out_h != in.out_h) {
+    if (!holds(in.render_w, in.render_h, in.out_w, in.out_h)) {
         if (im.res[0].image) g.retired.emplace_back(kRing, im);
-        im = Images{};
-        if (!make_images(in.render_w, in.render_h, in.out_w, in.out_h)) return false;
-        // A new context: the SDK makes one for each size (its max sizes).
-        g.constants = Constants{};
-        g.constants.velocity_factor = 1.0f;
-        g.constants.reactiveness_scale = 1.0f;
-        g.constants.shading_change_scale = 1.0f;
-        g.constants.accumulation_added_per_frame = 1.0f / 3.0f;
-        g.constants.min_disocclusion_accumulation = -1.0f / 3.0f;
-        g.first = true;
-        g.frame = 0;
-        g.previous_jitter[0] = g.previous_jitter[1] = 0.0f;
+        if (!make_context(in.render_w, in.render_h, in.out_w, in.out_h)) return false;
     }
     const Variant& variant = g.variants[in.hdr];
     const Image* r = im.res;

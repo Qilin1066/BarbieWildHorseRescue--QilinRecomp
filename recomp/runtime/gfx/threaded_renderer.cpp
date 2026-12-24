@@ -34,6 +34,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -145,17 +146,27 @@ public:
     explicit ThreadedRenderer(std::unique_ptr<Renderer> inner) : r_(std::move(inner)) {
         r_->prepare_threads();
         buffers_ = r_->config().back_buffers + 1;
-        device_name_ = r_->device_name();
+        device_name_ = r_->device_name(), cards_ = r_->cards();
         takes_blocks_ = r_->takes_blocks(), wide_lines_ = r_->wide_lines(), packs_depth_ = r_->packs_depth();
         max_texture_size_ = r_->max_texture_size();
         max_anisotropy_ = r_->max_anisotropy();
         resync();
         stats_ = std::getenv("QILIN_DRAW_STATS") != nullptr;
         cur_ = std::make_unique<Batch>();
-        worker_ = std::thread([this] { work(); });
+    }
+    // Its thread. False, and `inner` given back, where the system has none to give.
+    bool start(std::unique_ptr<Renderer>& inner) {
+        try {
+            worker_ = std::thread([this] { work(); });
+        } catch (const std::system_error&) {
+            inner = std::move(r_);
+            return false;
+        }
         g_render_thread = reinterpret_cast<void*>(worker_.native_handle());
+        return true;
     }
     ~ThreadedRenderer() override {
+        if (!worker_.joinable()) return;
         submit();
         {
             std::lock_guard<std::mutex> hold(m_);
@@ -168,7 +179,9 @@ public:
     }
 
     const std::string& device_name() const override { return device_name_; }
-    const Config& config() const override { return r_->config(); }  // (changed only by set_resolution_scale, which waits)
+    const std::vector<std::string>& cards() const override { return cards_; }
+    // (This side's copy: the render thread lowers the resolution where a target the game makes has no room at it.)
+    const Config& config() const override { return config_; }
 
     void clear(const Rect* rects, uint32_t count, uint32_t flags, const float rgba[4], float depth, uint32_t stencil) override {
         Batch& b = *cur_;
@@ -413,8 +426,10 @@ public:
         r_->set_resolution_scale(x, y);
         resync();
     }
-    uint32_t resolution_scale_x() const override { return scale_x_; }
-    uint32_t resolution_scale_y() const override { return scale_y_; }
+    uint32_t resolution_scale_x() const override { return config_.scale_x; }
+    uint32_t resolution_scale_y() const override { return config_.scale_y; }
+    // As the render thread had them a present ago.
+    Refusals refusals() const override { return now_.refusals; }
 
 private:
     enum class Kind : uint8_t { Texture, RenderTarget, DepthTarget };
@@ -477,6 +492,7 @@ private:
         // QILIN_FRAMES_AHEAD=2 (more lag, for measuring).
         static const uint64_t ahead = [] { const char* e = std::getenv("QILIN_FRAMES_AHEAD"); return e && *e == '2' ? 2ull : 1ull; }();
         to_producer_.wait(hold, [&] { return presents_queued_ - presents_done_ <= ahead; });
+        take_posted();
         if (stats_ && presents_queued_ % 600 == 0) print_stats_locked();
     }
     // Everything queued done, and the render thread waiting for more: the
@@ -494,10 +510,19 @@ private:
     }
     // What this side mirrors, as the renderer has it (on this thread, the render thread idle).
     void resync() {
+        config_ = r_->config();
+        {
+            std::lock_guard<std::mutex> hold(m_);  // (or a batch's older answer would be taken at the next present)
+            posted_ = now_ = {config_.scale_x, config_.scale_y, r_->refusals()};
+        }
         back_ = r_->back_index(), front_ = r_->front_index();
-        scale_x_ = r_->resolution_scale_x(), scale_y_ = r_->resolution_scale_y();
         frames_ = r_->frames_presented();
         picture_ = r_->picture();
+    }
+    // What the render thread last posted (under m_).
+    void take_posted() {
+        now_ = posted_;
+        config_.scale_x = now_.scale_x, config_.scale_y = now_.scale_y;
     }
     void print_stats() {
         std::lock_guard<std::mutex> hold(m_);
@@ -531,6 +556,7 @@ private:
             }
             run(*b);
             const Costs k = r_->take_costs();
+            const Posted posted{r_->resolution_scale_x(), r_->resolution_scale_y(), r_->refusals()};
             // Emptied before the lock is taken: its textures' megabytes are
             // freed here, and the game's thread wants the lock at each batch.
             const uint32_t presents = b->presents;
@@ -540,6 +566,7 @@ private:
                 std::lock_guard<std::mutex> hold(m_);
                 costs_.pipelines += k.pipelines, costs_.textures += k.textures;
                 costs_.pipeline_ms += k.pipeline_ms, costs_.texture_ms += k.texture_ms;
+                posted_ = posted;
                 presents_done_ += presents;
                 texels_waiting_ -= texels;
                 busy_ = false;
@@ -626,12 +653,20 @@ private:
         }
     }
 
+    // What the renderer may change by itself: the resolution in use, what it refused.
+    struct Posted {
+        uint32_t scale_x = 1, scale_y = 1;
+        Refusals refusals;
+    };
     std::unique_ptr<Renderer> r_;
     // The game's thread's: what it mirrors, and its batch.
     std::string device_name_;
+    std::vector<std::string> cards_;
+    Config config_;
+    Posted now_;
     bool takes_blocks_ = false, wide_lines_ = false, packs_depth_ = false, stats_ = false;
     uint32_t max_texture_size_ = 4096;
-    uint32_t max_anisotropy_ = 1, buffers_ = 2, back_ = 0, front_ = 0, scale_x_ = 1, scale_y_ = 1;
+    uint32_t max_anisotropy_ = 1, buffers_ = 2, back_ = 0, front_ = 0;
     uint64_t frames_ = 0, presents_queued_ = 0;
     Picture picture_;
     uint32_t next_id_ = 1;
@@ -640,6 +675,7 @@ private:
     Kept<vsh::Program> programs_;
     Kept<nv2a::CombinerSetup> setups_;
     std::unique_ptr<Batch> cur_;
+    Posted posted_;  // the render thread's last (under m_)
     std::unordered_map<std::string, uint64_t> waits_;  // why the game's thread waited for the render thread to be idle
     // The render thread's: what each id became.
     std::vector<uint32_t> real_;
@@ -680,7 +716,9 @@ void* render_thread_handle() { return g_render_thread.load(); }
 
 std::unique_ptr<Renderer> make_threaded(std::unique_ptr<Renderer> inner) {
     if (!inner) return inner;
-    return std::make_unique<ThreadedRenderer>(std::move(inner));
+    auto threaded = std::make_unique<ThreadedRenderer>(std::move(inner));
+    if (!threaded->start(inner)) return inner;  // drawn on the game's thread: slower, but it runs
+    return threaded;
 }
 
 }  // namespace qilin::gfx

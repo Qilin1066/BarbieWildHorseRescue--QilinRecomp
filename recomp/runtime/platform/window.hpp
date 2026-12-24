@@ -104,7 +104,6 @@ private:
     bool place_kept_ = false;
     uint64_t seen_at_ = 0;
     uint32_t place_display_ = 0;  // SDL's display id, maximised or full screen
-    bool place_failed_ = false;
 };
 
 }  // namespace qilin::platform

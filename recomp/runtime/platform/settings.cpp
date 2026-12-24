@@ -11,6 +11,7 @@
 #include <utility>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <ranges>
 #include <sstream>
@@ -258,6 +259,7 @@ void default_display(Settings& s) {
     s.anisotropy = d.anisotropy;
     s.texture_packs = d.texture_packs;
     s.dump_textures = d.dump_textures;
+    s.graphics_card = d.graphics_card;
     s.aspect_w = d.aspect_w;
     s.aspect_h = d.aspect_h;
     s.resolution = d.resolution;
@@ -269,6 +271,8 @@ void default_display(Settings& s) {
 
 void default_game(Settings& s) {
     const Settings d;
+    s.auto_pause = d.auto_pause;
+    s.pause_asleep = d.pause_asleep;
     s.volume = d.volume;
     s.mute_unfocused = d.mute_unfocused;
     s.channels = d.channels;
@@ -412,6 +416,9 @@ std::string settings_text(const Settings& s) {
          "# is saved there, so named, to textures/dump, once.\n"
          "texture_packs = " << on(s.texture_packs) << "\n"
          "dump_textures = " << on(s.dump_textures) << "\n"
+         "# The graphics card that draws, by its name as the settings menu lists it; empty:\n"
+         "# the best one. From the next start.\n"
+         "graphics_card = " << write_string(s.graphics_card) << "\n"
          "# The picture's shape, width:height: auto (the screen's own), 4:3 (the\n"
          "# original), 16:10, 16:9, 64:27 (21:9), 32:9, or any other from 4:3 to 4:1.\n"
          "# Wider than 4:3, the game's cameras see more at the sides.\n"
@@ -454,15 +461,21 @@ std::string settings_text(const Settings& s) {
          "# names above, in the Xbox controller's layout) presses each control: each\n"
          "# its own by default. The settings menu exchanges two when one is moved.\n";
     for (uint32_t c = 0; c < kControlCount; ++c) o << control_name(Control(c)) << " = " << control_name(s.pad[c]) << "\n";
+    o << "\n[game]\n"
+         "# on: the game pauses, with the settings menu up, when another window takes\n"
+         "# the focus or controller 1 is unplugged.\n"
+         "auto_pause = " << on(s.auto_pause) << "\n"
+         "# on: the same once the computer is awake again after it slept.\n"
+         "pause_asleep = " << on(s.pause_asleep) << "\n";
     o << "\n[sound]\n"
          "# 0-100.\n"
          "volume = " << s.volume << "\n"
          "# Silent while another window has the focus: on or off.\n"
          "mute_unfocused = " << on(s.mute_unfocused) << "\n"
-         "# 0: the device's own (5.1 where it has six speakers), 2: stereo, 6: 5.1. From the next start.\n"
+         "# 0: the device's own (5.1 where it has six speakers), 2: stereo, 6: 5.1.\n"
          "channels = " << s.channels << "\n"
          "# The playback device, by its name as the settings menu lists it; empty: the\n"
-         "# system's default, followed when that changes. From the next start.\n"
+         "# system's default, followed when that changes.\n"
          "device = " << write_string(s.sound_device) << "\n\n";
     o << "[console]\n"
          "# The game's text: 1 English, 3 German, 4 French, 5 Spanish, 6 Italian\n"
@@ -562,6 +575,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             }
             else if (key == "texture_packs") ok = read_bool(lv, &s.texture_packs);
             else if (key == "dump_textures") ok = read_bool(lv, &s.dump_textures);
+            else if (key == "graphics_card") ok = read_string(v, s.graphics_card);
             else if (key == "aspect") ok = read_aspect(lv, &s.aspect_w, &s.aspect_h);
             else if (key == "hud") {
                 if (lv == "edges") s.hud = Settings::Hud::Edges;
@@ -615,6 +629,10 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             // old button, so every button stays bound once ("a = b" alone
             // left the A button pressing nothing and B pressing two).
             if (ok) bind_pad(s, Control(c), Control(from));
+        } else if (section == "game") {
+            if (key == "auto_pause") ok = read_bool(lv, &s.auto_pause);
+            else if (key == "pause_asleep") ok = read_bool(lv, &s.pause_asleep);
+            else ok = false;
         } else if (section == "sound") {
             if (key == "volume") ok = read_uint(v, 0, 100, &s.volume);
             else if (key == "mute_unfocused") ok = read_bool(lv, &s.mute_unfocused);
@@ -676,17 +694,35 @@ std::filesystem::path default_data_folder() {
 
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "wildhorserescue.ini"; }
 
+namespace {
+// The text of each settings file as last read or written here: what is
+// found there instead at a save was written by someone else.
+std::mutex g_seen_mutex;  // (the menu's saves are written on a thread of their own)
+std::map<std::filesystem::path, std::string>& last_seen() {
+    static std::map<std::filesystem::path, std::string> texts;
+    return texts;
+}
+void seen(const std::filesystem::path& path, const std::string& text) {
+    const std::lock_guard lock(g_seen_mutex);
+    last_seen()[path] = text;
+}
+}  // namespace
+
 Settings load_settings(const std::filesystem::path& folder) {
     const std::filesystem::path path = settings_file(folder);
     std::string text;
     if (!read_file(path, text)) {
-        const Settings defaults = default_settings();
+        Settings defaults = default_settings();
         std::error_code ec;
         // Check the entry itself, including dangling links.
         const auto status = std::filesystem::symlink_status(path, ec);
         if (status.type() == std::filesystem::file_type::not_found) {
             std::filesystem::create_directories(folder, ec);
-            if (!ec && atomic_create(path, settings_text(defaults))) return defaults;
+            if (text = settings_text(defaults); !ec && atomic_create(path, text)) {
+                seen(path, text);
+                defaults.first_start = true;
+                return defaults;
+            }
         }
         // Another process may have published its settings while this one started.
         if (!read_file(path, text)) {
@@ -700,6 +736,7 @@ Settings load_settings(const std::filesystem::path& folder) {
             return defaults;
         }
     }
+    seen(path, text);
     std::vector<std::string> warnings;
     Settings s = parse_settings(text, warnings);
     for (const std::string& w : warnings) std::printf("qilin_run: %s, %s\n", qilin::utf8_path(path).c_str(), w.c_str());
@@ -714,14 +751,70 @@ Settings load_settings(const std::filesystem::path& folder) {
     return s;
 }
 
+std::vector<std::string> changed_settings(const Settings& s) {
+    Settings shown = s;
+    shown.sound_device.clear();
+    const auto lines = [](const Settings& of) {
+        std::vector<std::string> found;
+        std::string section;
+        std::istringstream in(settings_text(of));
+        for (std::string line; std::getline(in, line);) {
+            if (line.starts_with('[')) section = line;
+            else if (!line.empty() && !line.starts_with('#')) found.push_back(section + line);
+        }
+        return found;
+    };
+    const std::vector<std::string> usual = lines(default_settings());
+    std::vector<std::string> changed;
+    for (const std::string& line : lines(shown))
+        if (std::ranges::find(usual, line) == usual.end()) changed.push_back(line.substr(line.find(']') + 1));
+    return changed;
+}
+
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
-    if (unreadable(settings_file(folder))) return false;  // said on screen as not saved (the menu)
+    const std::filesystem::path file = settings_file(folder);
+    if (unreadable(file)) return false;  // said on screen as not saved (the menu)
+    const std::string text = settings_text(s);
+    if (std::string there; read_file(file, there)) {
+        // Nothing changed: not written again each time the menu closes (a
+        // synced folder sent it anew, and a read-only file was reported as
+        // unsaved with nothing to save).
+        if (there == text) {
+            seen(file, text);
+            return true;
+        }
+        // Changed by someone else since it was read: a player editing the
+        // file with the game open lost the edit, without a word, at the next
+        // F3 or visit to the menu. It is kept beside it.
+        bool edited = false;
+        {
+            const std::lock_guard lock(g_seen_mutex);
+            const auto at = last_seen().find(file);
+            edited = at != last_seen().end() && at->second != there;
+        }
+        if (edited) {
+            std::filesystem::path aside = file;
+            aside += ".edited";
+            if (atomic_write(aside, there))
+                std::printf("qilin_run: %s was changed while the game ran; that copy is kept as %s\n", qilin::utf8_path(file.filename()).c_str(), qilin::utf8_path(aside.filename()).c_str());
+        }
+    }
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     if (ec) return false;
+    // A settings file that is a link (to a copy kept in a synced or shared
+    // folder) is written where it points: replacing the link itself with a
+    // file cut the player's copy off without a word.
+    std::filesystem::path path = file;
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec)) && !ec) {
+        const std::filesystem::path target = std::filesystem::canonical(path, ec);
+        if (!ec) path = target;
+    }
     // Replaced whole through a checked, synced temporary (file_store.hpp): a
     // full disk or a crash leaves the settings that were there.
-    return atomic_write(settings_file(folder), settings_text(s));
+    if (!atomic_write(path, text)) return false;
+    seen(file, text);
+    return true;
 }
 
 }  // namespace qilin::platform

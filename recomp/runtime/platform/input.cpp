@@ -1,11 +1,14 @@
 #include "input.hpp"
 
 #include "file_store.hpp"
+#include "linux_pads.hpp"
 
 #include <cmath>
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <bitset>
+#include <cerrno>
 #include <utility>
 #include <chrono>
 #include <cstdio>
@@ -20,6 +23,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__linux__)
+#include <unistd.h>
 #endif
 
 namespace qilin::platform {
@@ -113,7 +118,8 @@ std::array<bool, SDL_SCANCODE_COUNT> g_held{};
 std::array<std::atomic<uint32_t>, Input::kPorts> g_wait_release{};
 
 // The keyboard, as a controller, by the settings' keys (docs/input.md has the defaults).
-PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, bool focused, std::atomic<bool>& alt_enter) {
+// `quick`: the keys pressed and let go since the game's last look.
+PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, const std::bitset<512>& quick, bool focused, std::atomic<bool>& alt_enter) {
     PadState k;
     int key_count = 0;
     const bool* key = focused ? SDL_GetKeyboardState(&key_count) : nullptr;
@@ -135,7 +141,7 @@ PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, bool 
             if (((not_start && (s == SDL_SCANCODE_RETURN || s == SDL_SCANCODE_KP_ENTER)) || (alt && s == SDL_SCANCODE_TAB)) &&
                 !g_held[static_cast<size_t>(s)])
                 return false;
-            return (key && s < key_count && key[s]) || g_held[static_cast<size_t>(s)];
+            return (key && s < key_count && (key[s] || (s < 512 && quick[static_cast<size_t>(s)]))) || g_held[static_cast<size_t>(s)];
         });
     };
     auto axis = [&](Control neg, Control pos) { return int16_t((down(pos) ? 32767 : 0) - (down(neg) ? 32767 : 0)); };
@@ -191,6 +197,25 @@ bool Input::start() {
         else say_unknown(uint32_t(sticks[k]));
     }
     SDL_free(sticks);
+#if defined(__linux__) && !defined(__ANDROID__)
+    // A controller the account may not read (no udev rules for it) is one
+    // SDL never lists: "no controllers" with one plugged in, and no reason.
+    if (count == 0) {
+        std::string list;
+        if (std::FILE* const f = std::fopen("/proc/bus/input/devices", "r")) {  // (no size to read it by)
+            char part[4096];
+            for (size_t got; (got = std::fread(part, 1, sizeof part, f)) > 0;) list.append(part, got);
+            std::fclose(f);
+        }
+        std::vector<std::string> refused;
+        for (const ListedPad& pad : listed_pads(list))
+            if (access(("/dev/input/" + pad.event).c_str(), R_OK) != 0 && errno == EACCES && std::ranges::find(refused, pad.name) == refused.end())
+                refused.push_back(pad.name);
+        for (const std::string& name : refused)
+            std::printf("qilin_run: %s is connected, but this account may not read it, so it isn't used; the steam-devices package (or your "
+                        "distribution's udev rules for controllers) allows it\n", name.c_str());
+    }
+#endif
     return true;
 }
 
@@ -276,7 +301,9 @@ void Input::on_event(const SDL_Event& e) {
         focused_ = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
         for (uint32_t n = 0; n < kPorts; ++n)
             if (ports_[n].left || ports_[n].right) apply_rumble(n);
+        if (!focused_) drop_quick();
     }
+    quick_press(e);
     if (!started_) return;
     if (e.type == SDL_EVENT_GAMEPAD_ADDED) attach(uint32_t(e.gdevice.which));
     else if (e.type == SDL_EVENT_JOYSTICK_ADDED) {
@@ -288,6 +315,43 @@ void Input::on_event(const SDL_Event& e) {
         std::erase(unknown_, uint32_t(e.jdevice.which));
         detach(uint32_t(e.jdevice.which));
     }
+}
+
+// A key, button or trigger that went down, for one let go again before the
+// game looks.
+void Input::quick_press(const SDL_Event& e) {
+    if (!focused_) return;
+    if (e.type == SDL_EVENT_KEY_DOWN) {
+        // (Enter with Alt is the window's.)
+        if (e.key.repeat || ((e.key.scancode == SDL_SCANCODE_RETURN || e.key.scancode == SDL_SCANCODE_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT))) return;
+        const std::lock_guard lock(quick_mutex_);
+        quick_keys_.press(size_t(e.key.scancode));
+        return;
+    }
+    Control c = kControlCount;
+    uint32_t id = 0;
+    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+        id = uint32_t(e.gbutton.which);
+        if (!pad_control_for_button(e.gbutton.button, &c)) return;
+    } else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
+               (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) {
+        id = uint32_t(e.gaxis.which);
+        if (!pad_control_for_axis(e.gaxis.axis, e.gaxis.value, &c)) return;
+    } else {
+        return;
+    }
+    const std::lock_guard lock(quick_mutex_);
+    // (A tap of Back or Start is the chord filter's to give the game.)
+    if (chord_filter_ && (c == kCtlBack || c == kCtlStart)) return;
+    for (uint32_t n = 0; n < kPorts; ++n)
+        if (ports_[n].id == id && id) quick_pads_[n].press(size_t(c));
+}
+
+// What another program or the menu took: no press of the game's.
+void Input::drop_quick() {
+    const std::lock_guard lock(quick_mutex_);
+    quick_keys_.drop();
+    for (auto& quick : quick_pads_) quick.drop();
 }
 
 bool Input::any_sdl_pad() const {
@@ -317,6 +381,15 @@ uint64_t Input::connection_id(uint32_t port) const {
     return 0;
 }
 
+bool Input::has_controller(uint32_t port) const {
+    if (port >= kPorts) return false;
+    if (SDL_Gamepad* const g = ports_[port].pad; g && SDL_GamepadConnected(g)) return true;
+#ifdef _WIN32
+    if (XiState st{}; !any_sdl_pad() && xinput().read(port, &st)) return true;
+#endif
+    return false;
+}
+
 PadState Input::state(uint32_t port) const {
     PadState s;
     if (port >= kPorts) return s;
@@ -343,6 +416,18 @@ PadState Input::state(uint32_t port) const {
         };
         stick(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, kCtlLeftStickUp);
         stick(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, kCtlRightStickUp);
+        std::bitset<kControlCount> down;
+        for (uint32_t c = 0; c < kControlCount; ++c) down[c] = raw[c] >= 16384;
+        const std::lock_guard lock(quick_mutex_);
+        const auto more = quick_pads_[port].look(down, SDL_GetTicks());
+        for (uint32_t c = 0; c < kControlCount; ++c)
+            if (more[c]) raw[c] = 32767;
+        // Back and Start on their way to the settings menu aren't the game's.
+        if (chord_filter_) {
+            const unsigned shown = chord_filter_(ports_[port].id, (raw[kCtlBack] ? 1u : 0u) | (raw[kCtlStart] ? 2u : 0u));
+            raw[kCtlBack] = (shown & 1) ? 32767 : 0;
+            raw[kCtlStart] = (shown & 2) ? 32767 : 0;
+        }
     }
 #ifdef _WIN32
     // No controller through SDL: Windows' XInput slot of the same number.
@@ -384,7 +469,15 @@ PadState Input::state(uint32_t port) const {
         s.connected = connected;
     }
     if (port == 0) {
-        const PadState k = keyboard(keys_, focused_, alt_enter_);
+        std::bitset<512> held, quick;
+        int count = 0;
+        if (const bool* const key = SDL_GetKeyboardState(&count))
+            for (int n = 0; n < std::min(count, int(held.size())); ++n) held[size_t(n)] = key[n];
+        {
+            const std::lock_guard lock(quick_mutex_);
+            quick = quick_keys_.look(held, SDL_GetTicks());
+        }
+        const PadState k = keyboard(keys_, quick, focused_, alt_enter_);
         s.connected = true;
         s.buttons |= k.buttons;
         for (int i = 0; i < 8; ++i) s.analog[i] = std::max(s.analog[i], k.analog[i]);

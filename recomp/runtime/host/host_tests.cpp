@@ -12,7 +12,10 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
+#include <new>
+#include <random>
 #include <cstdio>
 #include <string>
 
@@ -32,9 +35,12 @@
 
 #include "clock.hpp"
 #include "crypto.hpp"
+#include "earlier_saves.hpp"
 #include "path.hpp"
+#include "short_memory.hpp"
 #include "sched.hpp"
 #include "surface_memory.hpp"
+#include "stop_notice.hpp"
 #include "strf.hpp"
 #include "time.hpp"
 #include "build_line.hpp"
@@ -144,6 +150,54 @@ int main() {
         CHECK(!line.contains("unknown"));
         host::announce_build("Another Game");
         CHECK(qilin::g_build_line == line);
+    }
+    {   // An allocation refused: tried again with the reserve given back; what is only made ahead fails at once.
+        const std::new_handler before = std::get_new_handler();
+        host::watch_memory();
+        const std::new_handler refused = std::get_new_handler();
+        const auto throws = [&] {
+            try {
+                refused();
+                return false;
+            } catch (const std::bad_alloc&) {
+                return true;
+            }
+        };
+        CHECK(refused != nullptr);
+        if (refused) {
+            {
+                const host::MayFail ahead;
+                CHECK(throws());
+            }
+            CHECK(!throws());
+        }
+        std::set_new_handler(before);
+    }
+    // The earlier save picked in the menu, put back as the game starts; what was there goes into the history.
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = fs::temp_directory_path() / ("qilin_host_tests_earlier-" + std::to_string(std::random_device{}()));
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        const fs::path name = fs::path("UDATA") / "4541000d" / "1" / "game.sav";
+        const fs::path save = root / "partition1" / name, history = root / "save-history" / "partition1" / name;
+        fs::create_directories(save.parent_path());
+        fs::create_directories(history);
+        std::ofstream(save, std::ios::binary) << "new";
+        std::ofstream(history / "1.bin", std::ios::binary) << "old";
+        fs::last_write_time(history / "1.bin", fs::file_time_type::clock::now() - std::chrono::hours(2));
+        const auto list = platform::earlier_saves(root);
+        CHECK(list.size() == 1 && platform::ask_restore(root, list.at(0)));
+        host::register_kernel_io({root, root});
+        const auto bytes_of = [](const fs::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        CHECK(bytes_of(save) == "old" && bytes_of(history / "1.bin") == "new" && bytes_of(history / "2.bin") == "old");
+        CHECK(!platform::restore_asked(root));
+        host::register_kernel_io({root, root});
+        CHECK(bytes_of(save) == "old");
+        fs::remove_all(root, ec);
     }
     // Padded render surfaces track every pixel without consuming row padding.
     {
@@ -318,8 +372,9 @@ int main() {
     c.esp = 0x8000 - 12;
     const uint32_t frame[3] = {0x1234u, 40u, 2u};  // return address, then the arguments
     std::memcpy(ram.get() + c.esp, frame, sizeof frame);
+    // (The kernel's own may be registered already, by the earlier save's test above.)
     host::register_hle(host::kernel_addr(190), "NtCreateFile", fake_create_file);
-    CHECK(host::hle_count() == 1);
+    CHECK(host::hle_count() >= 1);
     rt::call_unlifted(c, host::kernel_addr(190));
     CHECK(g_seen == 42 && c.eax == 42 && c.ret_to == 0x1234u && c.esp == 0x8000);
 
@@ -817,6 +872,26 @@ int main() {
         CHECK(kept == "77");
         std::getline(std::ifstream(history / "1.bin", std::ios::binary), kept);
         CHECK(kept == "66");
+        // A staged copy that can't be published just now is still there afterwards.
+        fs::remove(history / "1.bin");
+        fs::create_directories(history / "1.bin");
+        fs::create_directories(history / ".history-1-0");
+        std::ofstream(history / ".history-1-0" / "incoming.bin", std::ios::binary) << "88";
+        change_save(0);
+        host::finish_file_work();
+        {
+            bool kept_stage = false;
+            for (const auto& entry : fs::recursive_directory_iterator(history)) {
+                std::string bytes;
+                if (entry.path().filename() == "incoming.bin" || entry.path().extension() == ".bin")
+                    if (entry.is_regular_file()) std::getline(std::ifstream(entry.path(), std::ios::binary), bytes);
+                kept_stage |= bytes == "88";
+            }
+            CHECK(kept_stage);
+        }
+        fs::remove(history / "1.bin");
+        change_save(0);
+        host::finish_file_work();
         fs::remove_all(root / "hdd" / "save-history");
 
         CHECK(g.call("NtOpenFile", {handle, 0xC0100000, save_name, iosb, 0, 0x60}) == 0);
@@ -1305,6 +1380,32 @@ int main() {
     }
 
 #if !defined(_WIN32)
+    // A stop over a failed driver (the renderer's notify_stop) stops the
+    // controllers' motors as rt::trap does, and only the first of the two.
+    {
+        int out[2];
+        CHECK(pipe(out) == 0);
+        const pid_t child = fork();
+        if (child == 0) {
+            dup2(out[1], 2);
+            host::at_stop([] { std::fputs("motors stopped\n", stderr); });
+            qilin::notify_stop("the driver failed");
+            std::fputs("then ", stderr);
+            rt::trap(0x1234, "a test's stop");
+        }
+        close(out[1]);
+        std::string text;
+        char buf[256];
+        for (ssize_t n; (n = read(out[0], buf, sizeof buf)) > 0;) text.append(buf, size_t(n));
+        close(out[0]);
+        int status = 0;
+        waitpid(child, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
+        const size_t motors = text.find("motors stopped"), then = text.find("then ");
+        CHECK(motors != std::string::npos && then != std::string::npos && motors < then);
+        CHECK(text.find("motors stopped", then) == std::string::npos);
+        CHECK(text.find("stopped at 00001234: a test's stop") != std::string::npos);
+    }
     // An access to guest memory that isn't mapped stops the runtime, naming
     // the guest address (guest_ram.cpp's fault handler), in a child process.
     {

@@ -14,6 +14,8 @@ namespace {
 constexpr uint32_t kCushionMs = 60;     // queued ahead of the device: two of the game's 30 Hz frames, with room
 constexpr float kMaxTrim = 0.005f;      // the most the playback rate is trimmed by, either way
 constexpr uint64_t kDeviceCheckMs = 1000;
+constexpr uint32_t kFade = 240;           // frames the sound comes in over from silence after a device opens: 5 ms
+constexpr uint32_t kMostCushionMs = 200;  // the most a device's own turns make it (cushion_for)
 // SDL's subsystem reference counts are shared with the game menu.
 std::mutex audio_subsystem_mutex;
 
@@ -53,6 +55,64 @@ bool still_connected(SDL_AudioDeviceID id) {
 // sound in one go, and that mustn't take the processor from the game outright.
 bool raise_mixer_priority() { return SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH); }
 
+bool GrownCushion::dry(uint64_t now) {
+    frames_ = 0;
+    if (!lately_ || now - since_ > kDryWindowMs) since_ = now, lately_ = 0;
+    if (++lately_ < kDryTimes) return false;
+    lately_ = 0;
+    if (ms() + kGrowMs > kMostGrownMs) return false;
+    ++steps_;
+    if (std::exchange(taken_back_, false)) calm_ms_ = std::min(calm_ms_ * 2, kMostCalmMs);
+    return true;
+}
+
+bool GrownCushion::played(uint32_t frames, uint32_t rate) {
+    if (!steps_ || (frames_ += frames) < calm_ms_ * rate / 1000) return false;
+    frames_ = 0;
+    --steps_, taken_back_ = true;
+    return true;
+}
+
+uint32_t AudioOut::cushion_for(uint32_t frames, uint32_t rate) {
+    if (!frames || !rate) return kCushionMs;
+    const uint64_t turns_ms = uint64_t(frames) * 2000 / rate + 20;
+    return uint32_t(std::clamp<uint64_t>(turns_ms, kCushionMs, kMostCushionMs));
+}
+
+void AudioOut::set_target() { target_frames_ = std::max(uint32_t(uint64_t(rate_) * (base_ms_ + grown_.ms()) / 1000), 1u); }
+
+// SDL carries the stream over to a new default device by itself; that one may
+// take its sound in longer turns than the cushion was made for.
+void AudioOut::follow_device() {
+    SDL_AudioSpec dev{};
+    int frames = 0;
+    if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &dev, &frames) || frames <= 0 || dev.freq <= 0) return;
+    const uint32_t ms = cushion_for(uint32_t(frames), uint32_t(dev.freq));
+    if (ms == base_ms_) return;
+    base_ms_ = ms;
+    set_target();
+    std::printf("qilin_run: sound: the device takes %d frames at a time at %d Hz; %u ms of sound are kept queued for it\n", frames, dev.freq,
+                base_ms_ + grown_.ms());
+}
+
+// The queue ran out while sound was playing. What comes next comes in from
+// silence, the cushion is put back at once as far as what is about to be
+// pushed doesn't make it up (the trim alone, 5 ms a second, left the queue at
+// its last frames for ten seconds, dry again at every hitch), and if it keeps
+// happening the cushion grows. False: the device failed.
+bool AudioOut::note_dry(uint64_t now, uint32_t count) {
+    ++dry_;
+    fade_in_ = kFade;
+    if (grown_.dry(now)) {
+        set_target();
+        std::printf("qilin_run: the sound device ran short; keeping %u ms of sound queued for it\n", base_ms_ + grown_.ms());
+    }
+    const uint64_t coming = std::max<uint64_t>(coming_, count);
+    if (coming >= target_frames_) return true;
+    const std::vector<float> silence(size_t(target_frames_ - coming) * channels_, 0.0f);
+    return SDL_PutAudioStreamData(stream_, silence.data(), int(silence.size() * sizeof(float)));
+}
+
 std::vector<std::string> AudioOut::playback_devices() {
     std::vector<std::string> names;
     const std::lock_guard lock(audio_subsystem_mutex);
@@ -81,7 +141,8 @@ bool AudioOut::start(uint32_t rate, uint32_t channels, const std::string& device
         asked_channels_ = channels;
         channels_ = channels ? channels : 2;
         device_ = device;
-        target_frames_ = std::max(rate * kCushionMs / 1000, 1u);
+        base_ms_ = kCushionMs;
+        set_target();
         fallback_on_retry_ = false;
         rejected_device_id_ = 0;
         discard_ = 0;
@@ -216,6 +277,8 @@ void AudioOut::install(SDL_AudioStream* stream, uint32_t id, uint32_t channels) 
         channels_ = channels;
         ratio_ = 1.0f;
         full_since_ = 0;
+        fade_in_ = kFade;  // (a device opened again mid-sound: no step into it)
+        flowing_ = false;
         const bool uses_default = id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
         selected_device_id_ = uses_default ? 0 : id;
         if (!uses_default) rejected_device_id_ = 0;
@@ -251,6 +314,7 @@ void AudioOut::failed() {
 void AudioOut::prime() {
     const std::lock_guard lock(mu_);
     const int queued = queued_frames_locked();
+    flowing_ = false;  // (the mix begins or resumes: a pause emptied the queue, not the device)
     if (queued < 0 || uint32_t(queued) >= target_frames_) return;
     const std::vector<float> silence(size_t(target_frames_ - uint32_t(queued)) * channels_, 0.0f);
     if (!SDL_PutAudioStreamData(stream_, silence.data(), int(silence.size() * sizeof(float)))) failed();
@@ -278,17 +342,25 @@ uint64_t AudioOut::dropped() const {
     return dropped_;
 }
 
+uint64_t AudioOut::ran_dry() const {
+    const std::lock_guard lock(mu_);
+    return dry_;
+}
+
 void AudioOut::prepare_catch_up(uint64_t frames) {
     const std::lock_guard lock(mu_);
     discard_ = 0;
+    coming_ = frames;
     const uint32_t cushion = target_frames_;
     if (!cushion || frames <= uint64_t(cushion) * 4) return;
     discard_ = frames - cushion;
+    coming_ = cushion;
     if (!stream_) return;
     const int queued = SDL_GetAudioStreamQueued(stream_);
     if (queued < 0) { failed(); return; }
     if (!SDL_ClearAudioStream(stream_) || !SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) { failed(); return; }
     dropped_ += uint32_t(queued) / (channels_ * uint32_t(sizeof(float)));
+    flowing_ = false;  // (emptied on purpose: not the device running dry)
     ratio_ = 1.0f;
     full_since_ = 0;
 }
@@ -366,10 +438,20 @@ void AudioOut::push(const float* frames, uint32_t count, uint32_t channels) {
     }
     const uint64_t now = SDL_GetTicks();
     if (!stream_) { dropped_ += count; return; }
+    if (now >= next_format_check_) {
+        next_format_check_ = now + kDeviceCheckMs;
+        follow_device();
+    }
     // Bound ordinary queue growth if the device falls behind. Long mixer
     // stalls discard obsolete frames through prepare_catch_up instead.
     const int before = SDL_GetAudioStreamQueued(stream_);
     if (before < 0) { dropped_ += count; failed(); return; }
+    // The device ran out of sound (a slow computer, a mixer held up). By what
+    // can still be played, not by what is queued: at a trimmed speed SDL's
+    // resampler keeps the last few frames until more come, so the queue itself
+    // never was empty and the cushion never grew.
+    if (flowing_ && SDL_GetAudioStreamAvailable(stream_) == 0 && !note_dry(now, count)) { dropped_ += count; failed(); return; }
+    coming_ -= std::min<uint64_t>(coming_, count);
     const uint32_t queued_frames = before > 0 ? uint32_t(before) / (channels_ * uint32_t(sizeof(float))) : 0;
     const uint32_t limit = target_frames_ * 4, room = queued_frames < limit ? limit - queued_frames : 0;
     if (!room) {
@@ -381,10 +463,23 @@ void AudioOut::push(const float* frames, uint32_t count, uint32_t channels) {
     } else full_since_ = 0;
     if (count > room) dropped_ += count - room, frames += size_t(count - room) * channels_, count = room;
     if (!count) return;
+    flowing_ = true;
+    if (fade_in_) {
+        faded_.assign(frames, frames + size_t(count) * channels_);
+        for (uint32_t i = 0; i < count && fade_in_; ++i, --fade_in_) {
+            const float g = 1.0f - float(fade_in_) / float(kFade + 1);
+            for (uint32_t ch = 0; ch < channels_; ++ch) faded_[size_t(i) * channels_ + ch] *= g;
+        }
+        frames = faded_.data();
+    }
     if (!SDL_PutAudioStreamData(stream_, frames, int(size_t(count) * channels_ * sizeof(float)))) {
         dropped_ += count; failed(); return;
     }
     pushed_ += count;
+    if (grown_.played(count, rate_)) {
+        set_target();
+        std::printf("qilin_run: sound: no gap for a good while; keeping %u ms of sound queued again\n", base_ms_ + grown_.ms());
+    }
     // Hold the queue at the cushion: a longer queue plays a little faster,
     // a shorter one a little slower. The trim moves slowly, so it follows the
     // clocks' drift, not each catch-up's step.

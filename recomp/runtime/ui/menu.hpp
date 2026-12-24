@@ -12,11 +12,14 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <mutex>
+#include <optional>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
 
+#include "earlier_saves.hpp"
 #include "settings.hpp"
 
 union SDL_Event;
@@ -36,7 +39,7 @@ public:
     // `apply` puts settings into effect (the renderer's picture, the sound's
     // volume, the controls); it's called whenever one changes.
     Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings& settings, std::filesystem::path folder,
-         std::function<void(const platform::Settings&)> apply);
+         std::function<void(const platform::Settings&)> apply, platform::Input* input = nullptr);
     ~Menu();
     Menu(const Menu&) = delete;
     Menu& operator=(const Menu&) = delete;
@@ -58,16 +61,34 @@ public:
     void frame_shown(double ms, std::vector<std::string> details);
     // Frames between these two aren't counted (the menu's pause).
     void restart_frame_times() { frame_times_.clear(); }
+    // The computer slept in the middle of the game: this menu opens, unless
+    // the settings say not to.
+    void computer_slept();
     // F9 was pressed since the last call: a capture of the next frames is wanted.
     bool take_capture() { return std::exchange(capture_frames_, false); }
     // Reload (texture packs) was pressed since the last call: the load folder is read again.
     bool take_reload_textures() { return std::exchange(reload_textures_, false); }
     // A line shown bottom left for a few seconds (where the hint goes).
     void banner(std::string text);
-    void settings_not_saved();  // said in the log and on screen
 
 private:
+    void save();  // the settings, on the files' thread (platform/file_worker.hpp)
+    void save_screenshot();  // the last frame shown, as the window shows it but without the menu
+    void saves_section();
+    void about_section();
+    unsigned game_buttons(uint32_t id, unsigned physical);  // platform::Input::ChordFilter
+    std::mutex shortcut_mutex_;  // (the game reads its controller on a thread of its own)
     qilin::MenuShortcut menu_shortcut_;
+    platform::Input* input_ = nullptr;
+    bool away_ = false, away_seen_ = false;  // the window without the focus, by its events and as tick last saw it
+    bool pad_there_ = false;                 // controller 1 connected, as tick last saw it
+    const char* pause_why_ = nullptr;        // the menu opened by itself: why
+    bool screenshot_wanted_ = false;         // F12, or the display page's button
+    std::string last_screenshot_;            // its file's name
+    std::string about_note_;
+    std::vector<platform::EarlierSave> earlier_;  // as listed when the page was opened
+    std::optional<platform::EarlierSave> restore_;
+    bool earlier_listed_ = false;
     qilin::MenuPreviewInput preview_input_;
     void toggle();
     void close();

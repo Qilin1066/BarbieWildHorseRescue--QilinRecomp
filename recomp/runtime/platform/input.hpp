@@ -23,9 +23,13 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "quick_presses.hpp"
 #include "settings.hpp"
 
 union SDL_Event;
@@ -68,6 +72,7 @@ public:
     // A stable identity until the device leaves the port, or zero when absent.
     // Port 1 is always the virtual keyboard and controller combination.
     uint64_t connection_id(uint32_t port) const;
+    bool has_controller(uint32_t port) const;  // a controller itself, not the keyboard
 
     // Rumble, the two motors' speeds from 0 to 65535 (the Xbox's left motor
     // is the low-frequency one). Lasts until changed.
@@ -95,8 +100,17 @@ public:
     void resume_rumble();
     // The keyboard's keys for each control (SDL's key names).
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);
+    void drop_quick();  // presses the menu took: none of them the game's
     // Which of a controller's controls presses each (Settings::pad).
     void set_pad(const PadMap& pad) { pad_ = pad; }
+    // What the game may see of a controller's own Back (bit 0) and Start (bit
+    // 1), as held now: the settings menu keeps its shortcut from the game
+    // (menu_shortcut.hpp). Set before the game reads, called on its threads.
+    using ChordFilter = std::function<unsigned(uint32_t id, unsigned physical)>;
+    void set_chord_filter(ChordFilter filter) {
+        const std::lock_guard lock(quick_mutex_);
+        chord_filter_ = std::move(filter);
+    }
 
 private:
     struct Port {
@@ -121,6 +135,13 @@ private:
     std::array<std::vector<int>, kControlCount> keys_;  // SDL scancodes
     PadMap pad_ = default_pad_map();
     mutable std::array<std::atomic<uint16_t>, kPorts> pad_held_{};  // the controller's digital buttons last read (map_pad's held)
+    // Presses too short for the game to see (quick_presses.hpp), by the
+    // controller's own controls and the keys' scancodes.
+    mutable std::mutex quick_mutex_;  // (and the chord filter's)
+    mutable std::array<QuickPresses<kControlCount>, kPorts> quick_pads_{};
+    mutable QuickPresses<512> quick_keys_;
+    ChordFilter chord_filter_;
+    void quick_press(const SDL_Event& e);
     void attach(uint32_t id);
     void detach(uint32_t id);
     bool any_sdl_pad() const;  // a gamepad is open through SDL (Windows' XInput is read directly only when none is)

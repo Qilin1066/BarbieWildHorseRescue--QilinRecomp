@@ -46,6 +46,7 @@
 #include "clock.hpp"
 #include "host.hpp"
 #include "sched.hpp"
+#include "short_memory.hpp"
 #include "strf.hpp"
 
 namespace qilin::host {
@@ -617,7 +618,7 @@ void direct_sound_create(rt::Context& c) {
         // With virtual time the mix is brought up to the clock only from the
         // game's own threads (pump_audio, the calls), so completions come at
         // the same points every run.
-        if (!host::clock::is_virtual()) d.mixer = std::thread(mixer_thread);
+        if (!host::clock::is_virtual()) d.mixer = host::needed_thread(mixer_thread);
         if (!d.dump_path.empty()) {
             d.wav = std::make_unique<audio::WavWriter>(d.dump_path);
             if (!d.wav->ok()) {

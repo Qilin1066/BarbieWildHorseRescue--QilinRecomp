@@ -4,6 +4,33 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- The launcher is new (40): the big files can go to another folder or drive, split disc images are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the game once in full.
+- Saves: an earlier state of a save can be put back from the settings menu (Game, "Saves"), from the history kept beside it; it happens at the next start, and the save as it is now is kept too.
+- Saves: a copy for the save history that a power cut left unfinished is no longer lost when it can't be published at once.
+- Android: "Back up saves" and "Restore saves" in the app write the saves to a zip where you choose, and read one.
+- Pause: the game can pause by itself when you leave its window or controller 1 goes away (Game page, off by default), and pauses when the computer has slept (on by default).
+- Controllers: Back and Start together open the settings menu without the game seeing either press; Start or Back alone reaches the game up to 0.15 seconds later than before.
+- Controls: a key or button tapped between two frames on a slow computer is no longer missed.
+- Controllers (Linux): the log says when a controller is there but the account may not read it, and what allows it.
+- Graphics: a second graphics card can be chosen in the settings menu (Display, from the next start).
+- Graphics: with too little graphics memory the render resolution goes down, or the option that needs it is turned off, and the menu says which and why; it ended the game in places.
+- Graphics: a graphics card that doesn't answer for 30 seconds ends the game with a message that names the driver and other programs' overlays, instead of a frozen window for ever.
+- Graphics: the pipeline cache is checked before the driver reads it, kept for each graphics card, and written only when it changed.
+- Graphics: the picture's edge is exact at every window size; FSR 1 and FSR 3 stay in the picture's own values, without fringes at its borders.
+- Graphics: surfaces that ask for a depth offset get it in every case; the offset was undefined after some draws and could flicker.
+- Graphics (NVIDIA on Windows): the game no longer ends with a driver's crash when it is closed a few seconds after it was started.
+- Start: when a start never showed a picture, the next one leaves other programs' Vulkan overlays out; `QILIN_VULKAN_LAYERS=off` does so always and `=on` never.
+- Start: the note about the settings key shows at the first start only.
+- Screenshots: F12, or the button on the Display page, saves the picture to `screenshots` in the data folder.
+- Settings: "Open the data folder" and "Copy details for a report" on the Game page.
+- Settings: changes are written without holding up the game, not written when nothing changed, and an edit made by hand while the game runs is kept beside the file.
+- Settings: "Sound output" and "Sound device" no longer say "from the next start": they work at once.
+- Sound: the sound kept ready follows the device's own needs, grows by itself when the device runs dry and comes down again, and comes back in without a click.
+- Quitting: Ctrl+C, closing the console window, and the computer shutting down end the game as its close button does, with everything written.
+- Errors: a stop in the game or its driver, too little memory and a failed thread are said in a window with the reason, and files being written are finished first.
+- Log: the computer, the driver's version and the settings that aren't the defaults; and, when the game draws nothing for 15 seconds, what each of its threads waits for.
+- Recompiler: `cpuid`, `leave`, `xlat` and `cmpxchg8b` count as writing their registers, and a few x87 results (the sign of zero, NaN in `fprem`, tiny numbers in `fxam`) are the processor's own. The game is built again once.
+- Building from source: `tools/build-wildhorse.sh` compiles as many files at once as the memory holds.
 - Frame rate: above 60 Hz the game now runs at the display's rate. It held itself to 60 frames a second whatever the setting (so at 120 or 144 Hz frames were shown twice); "Original" and "60" keep the 60 limit. Button holds (held and released times) count by the time that passed, not a 60th of a second a frame, so at 120 Hz and above they no longer reach their thresholds early. The performance overlay shows the game's step.
 - Testing: qilin_run takes `--refresh HZ`, `--dump-ms MS` and `--until-ms MS` for headless and virtual-time runs at other refresh rates, logs each scripted press with its frame and time, takes `ms:` times in `QILIN_POKE` and `QILIN_DUMP_RAM` (several dumps), and `QILIN_WATCH` names the game function that writes a word; `QILIN_DUMP_RAM` no longer stops the run (it wrote 4 GB). `tools/tests/routes.py` runs the yard, a trail and The Races at several rates and picture shapes.
 - Sound: no clicks when the volume changes, when the game is muted in the background or when the settings menu opens; room reverb changes and switches off smoothly; 3D sounds no longer click as they move around you or when they start, and a restarted sound no longer replays the end of the last one; sound devices running at high sample rates no longer crackle. Time: after the PC sleeps the game no longer jumps ahead, and the console's clock uses your time zone with its daylight-saving rules, so save dates are right all year.

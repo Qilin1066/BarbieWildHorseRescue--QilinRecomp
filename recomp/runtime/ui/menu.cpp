@@ -6,19 +6,27 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
+#include <ranges>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "audio_out.hpp"
+#include "file_worker.hpp"
 #include "gfx.hpp"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_vulkan.h"
 #include "input.hpp"
+#include "refused_text.hpp"
 #include "menu_scale.hpp"
 #include "path.hpp"
+#include "screenshot_name.hpp"
+#include "texture.hpp"
 #include "window.hpp"
 
 #ifndef QILIN_VERSION
@@ -88,6 +96,27 @@ constexpr const char* kHint = "Back (controller: Back + Start): settings";
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
 #endif
 
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+// A folder as an address the system opens (in its file manager).
+std::string folder_url(const std::filesystem::path& folder) {
+    std::error_code ec;
+    const std::filesystem::path whole = std::filesystem::absolute(folder, ec);
+    const std::u8string path = (ec ? folder : whole).generic_u8string();
+    std::string url = path.starts_with(u8'/') ? "file://" : "file:///";
+    for (const char8_t ch : path) {
+        const uint8_t c = uint8_t(ch);
+        if (c < 128 && (std::isalnum(c) || std::string_view("/:._-~").contains(char(c)))) {
+            url += char(c);
+        } else {
+            char hex[4];
+            std::snprintf(hex, sizeof hex, "%%%02X", unsigned(c));
+            url += hex;
+        }
+    }
+    return url;
+}
+#endif
+
 struct Language {
     uint32_t value;
     const char* name;
@@ -119,8 +148,10 @@ void apply_menu_size(SDL_Window* window) {
 }  // namespace
 
 Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings& settings, std::filesystem::path folder,
-           std::function<void(const platform::Settings&)> apply)
+           std::function<void(const platform::Settings&)> apply, platform::Input* input)
     : window_(window), renderer_(renderer), s_(settings), folder_(std::move(folder)), apply_(std::move(apply)) {
+    input_ = input;
+    pad_there_ = input_ && input_->has_controller(0);
     window_full_ = window_.fullscreen();
     gfx::Overlay o;
     if (!renderer_.overlay(o)) return;
@@ -156,10 +187,13 @@ Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings
     if (!ImGui_ImplVulkan_Init(&info)) return;
     vulkan_backend_ = true;
     ok_ = true;
-    hint_until_ = SDL_GetTicks() + 10000;
+    if (input_) input_->set_chord_filter([this](uint32_t id, unsigned physical) { return game_buttons(id, physical); });
+    // (Only the first time: it lay over the picture at every start.)
+    if (std::exchange(s_.first_start, false)) hint_until_ = SDL_GetTicks() + 10000;
 }
 
 Menu::~Menu() {
+    if (input_) input_->set_chord_filter({});
     renderer_.set_overlay({});
     if (vulkan_backend_) {
         gfx::Overlay o;
@@ -186,11 +220,21 @@ void Menu::changed() {
     if (apply_) apply_(s_);
 }
 
+// Back and Start together open the menu; the game sees neither of them then
+// (menu_shortcut.hpp).
+unsigned Menu::game_buttons(uint32_t id, unsigned physical) {
+    const std::lock_guard lock(shortcut_mutex_);
+    return menu_shortcut_.game_buttons(id, physical, SDL_GetTicks());
+}
+
 bool Menu::handle(const SDL_Event& e) {
     if (!ok_) return false;
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) away_ = true;
+    else if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) away_ = false;
     const bool lost_focus = e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
                             e.type == SDL_EVENT_DID_ENTER_BACKGROUND;
     if (lost_focus) {
+        const std::lock_guard lock(shortcut_mutex_);
         menu_shortcut_.clear();
         preview_input_.clear();
     }
@@ -200,15 +244,18 @@ bool Menu::handle(const SDL_Event& e) {
     if (sync_backend) ImGui_ImplSDL3_ProcessEvent(&e);
     if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND)
         ImGui::GetIO().AddFocusEvent(false);
-    if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED)
+    if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED) {
+        const std::lock_guard lock(shortcut_mutex_);
         menu_shortcut_.remove(e.gdevice.which);
+    }
 
     bool pad_shortcut = false;
     if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
+        const std::lock_guard lock(shortcut_mutex_);
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
                                              e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
-                                             !peek_ && !preview_input_.waiting() && capture_ < 0);
+                                             !peek_ && !preview_input_.waiting() && capture_ < 0, SDL_GetTicks());
     }
     if (capture_ >= 0 && lost_focus) {
         capture_ = -1;
@@ -291,8 +338,15 @@ bool Menu::handle(const SDL_Event& e) {
             }
             if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame rate counter, kept in the settings
                 s_.performance_overlay = !s_.performance_overlay;
-                if (!platform::save_settings(folder_, s_))
-                    settings_not_saved();
+                save();
+                return true;
+            }
+            // A screenshot, unless the player has given a control that key.
+            if (!e.key.repeat && e.key.key == SDLK_F12 &&
+                std::ranges::none_of(s_.keys, [](const std::vector<std::string>& keys) {
+                    return std::ranges::any_of(keys, [](const std::string& k) { return SDL_GetScancodeFromName(k.c_str()) == SDL_SCANCODE_F12; });
+                })) {
+                screenshot_wanted_ = true;
                 return true;
             }
             if (!e.key.repeat && e.key.key == SDLK_F9) {  // a capture of the next frames, for a report
@@ -338,6 +392,8 @@ void Menu::toggle() {
         return;
     }
     open_ = true;
+    pause_why_ = nullptr;
+    earlier_listed_ = false;
     nav_busy_ = true;  // (the press that opened it isn't also B or a shoulder button's)
     window_.keep_pointer(true);  // (hidden over the game while the mouse rests: window.cpp)
     focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
@@ -351,8 +407,10 @@ void Menu::close() {
     // (Saved from the window as it was, a one-off --fullscreen became
     // fullscreen = on for every start after.)
     if (const bool full = window_.fullscreen(); full != window_full_) window_full_ = full, s_.fullscreen = full;
-    if (!platform::save_settings(folder_, s_))
-        settings_not_saved();
+    save();
+    if (input_) input_->drop_quick();
+    pause_why_ = nullptr;
+    about_note_.clear();
     if (open_) ImGui::SetWindowFocus(nullptr);
     if (open_) platform::hold_until_released();  // the press that closed it isn't also the game's
     open_ = peek_ = false;
@@ -367,10 +425,20 @@ void Menu::tick() {
     // start (it was saved only when this menu was closed afterwards).
     if (bool full = false; window_.take_fullscreen_switch(&full) && full != s_.fullscreen) {
         s_.fullscreen = full;
-        if (!open_ && !platform::save_settings(folder_, s_))
-            settings_not_saved();
+        if (!open_) save();
     }
     if (!ok_) return;
+    for (std::string& said : platform::file_writes().take_notes()) banner(std::move(said));
+    if (std::exchange(screenshot_wanted_, false)) save_screenshot();
+    // The game paused by itself, under this menu, as the player has asked:
+    // it went on while they were at another window, or with a flat battery
+    // (the game never sees controller 1 go: the keyboard is there).
+    const bool there = input_ && input_->has_controller(0);
+    const bool went = std::exchange(pad_there_, there) && !there, left = std::exchange(away_seen_, away_) != away_ && away_;
+    if (s_.auto_pause && !open_ && (went || left)) {
+        toggle();
+        pause_why_ = went ? "Paused: controller 1 is gone." : "Paused: another window has the focus.";
+    }
     const uint64_t now = SDL_GetTicks();
     // A controller's button being chosen: waiting starts once nothing is held.
     if (capture_ >= 0 && capture_pad_ && !pad_armed_ && !platform::gamepad_held()) pad_armed_ = true, capture_until_ = now + 5000;
@@ -455,13 +523,53 @@ void Menu::tick() {
     if (close_asked_) close_asked_ = false, close();
 }
 
-// A settings file that can't be written (a full disk, the file held by a
-// sync client or a virus scanner): said on screen too, not only on the
-// console a player starting from the launcher never sees.
-void Menu::settings_not_saved() {
-    const std::string where = qilin::utf8_path(platform::settings_file(folder_));
-    std::printf("qilin_run: the settings can't be saved to %s\n", where.c_str());
-    banner("The settings couldn't be saved to " + where + ": they last until the game closes");
+// Written and synced on a thread of its own: the game stood still for it (F3
+// in play). What it says comes back in tick: a file that can't be written (a
+// full disk, or held by a sync client or a virus scanner) is said on screen too.
+void Menu::save() {
+    platform::file_writes().post([folder = folder_, s = s_]() -> std::string {
+        if (platform::save_settings(folder, s)) return {};
+        const std::string where = qilin::utf8_path(platform::settings_file(folder));
+        std::printf("qilin_run: the settings can't be saved to %s\n", where.c_str());
+        return "The settings couldn't be saved to " + where + ": they last until the game closes";
+    }, platform::kSettingsFileSlot);
+}
+
+void Menu::computer_slept() {
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+    return;  // (an app in the background isn't asked about)
+#else
+    if (!ok_ || open_ || !s_.pause_asleep) return;
+    toggle();
+    pause_why_ = "Paused: the computer slept.";
+#endif
+}
+
+void Menu::save_screenshot() {
+    uint32_t width = 0, height = 0;
+    window_.pixel_size(&width, &height);
+    const std::filesystem::path folder = folder_ / "screenshots";
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    gfx::Image picture = renderer_.read_presented(width, height);
+    for (size_t k = 3; k < picture.rgba.size(); k += 4) picture.rgba[k] = 255;  // as a window shows it: its bars are black, not see-through
+    std::string file;
+    if (SDL_Time now = 0; !ec && !picture.rgba.empty() && SDL_GetCurrentTime(&now)) {
+        SDL_DateTime at{};
+        if (SDL_TimeToDateTime(now, &at, true))
+            file = screenshot_name(at.year, at.month, at.day, at.hour, at.minute, at.second, [&](const std::string& name) {
+                std::error_code none;
+                return name == last_screenshot_ || std::filesystem::exists(folder / name, none);  // (the last may still be being written)
+            });
+    }
+    if (file.empty()) {
+        std::printf("qilin_run: the screenshot can't be saved to %s\n", qilin::utf8_path(folder).c_str());
+        banner("The screenshot couldn't be saved.");
+    } else {
+        last_screenshot_ = file;
+        gfx::write_png_later(qilin::utf8_path(folder / file), std::move(picture));  // on a thread of its own: the game isn't held up
+        banner("Screenshot: screenshots/" + file + " in the data folder.");
+    }
 }
 
 void Menu::banner(std::string text) {
@@ -528,6 +636,7 @@ void Menu::draw_menu() {
     const bool gamepad = (ImGui::GetIO().BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
     ImGui::TextWrapped(gamepad ? "Barbie Horse Adventures: Wild Horse Rescue - settings (the game is paused; shoulder buttons: pages, B: close)"
                                : "Barbie Horse Adventures: Wild Horse Rescue - settings (the game is paused)");
+    if (pause_why_) warn(pause_why_);
     // Close and Quit, top right on every page, as in the other recomps.
     const ImGuiStyle& st = ImGui::GetStyle();
     const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x +
@@ -584,6 +693,8 @@ void Menu::draw_menu() {
                 page_ = k;
                 note_.clear();
                 capture_ = -1;
+                about_note_.clear();
+                earlier_listed_ = false;
             }
             // Each page scrolls by itself, with a bar to say there's more and
             // to drag (a touch screen has no wheel); Close stays in view.
@@ -646,6 +757,16 @@ void Menu::aspect_combo() {
             if (ImGui::Selectable(names[k].c_str(), s_.resolution == k)) s_.resolution = k, changed();
         ImGui::EndCombo();
     }
+    // (Auto names the size in use itself.)
+    if (const gfx::Renderer::Refusals refused = renderer_.refusals(); s_.resolution && refused.scale_x) {
+        uint32_t sx = 1, sy = 1;
+        platform::resolution_scale(s_, aspect, 480 * s_.resolution, &sx, &sy);
+        if (sx == refused.scale_x && sy == refused.scale_y)
+            if (const std::string note = refused_resolution(sx, sy, renderer_.resolution_scale_x(), renderer_.resolution_scale_y(),
+                                                            refused.scale == gfx::Renderer::Refusals::Why::Memory);
+                !note.empty())
+                warn(note);
+    }
 }
 
 void Menu::display_page() {
@@ -667,6 +788,8 @@ void Menu::display_page() {
         if (window_.set_fullscreen(full)) s_.fullscreen = full;
     }
 #endif
+    if (ImGui::Button("Save a screenshot (F12)")) screenshot_wanted_ = true;
+    dim_beside("(the picture without this menu, in the data folder)");
     ImGui::SeparatorText("Picture");
     aspect_combo();
     int scaling = int(s_.scaling);
@@ -678,6 +801,10 @@ void Menu::display_page() {
     any |= ImGui::RadioButton("Fill the window", &scaling, int(platform::Settings::Scaling::Stretch));
     if (any) s_.scaling = platform::Settings::Scaling(scaling), changed();
     if (ImGui::Checkbox("Smooth (bilinear; off: sharp pixels)", &s_.smooth)) changed();
+    const gfx::Renderer::Refusals refused = renderer_.refusals();
+    const auto say_refused = [](const char* name, gfx::Renderer::Refusals::Why why) {
+        if (why != gfx::Renderer::Refusals::Why::No) warn(refused_option(name, why == gfx::Renderer::Refusals::Why::Memory));
+    };
     {
         // Anti-aliasing: one of SMAA and FSR 3 (in its mode), or neither.
         using Fsr3 = platform::Settings::Fsr3;
@@ -692,12 +819,16 @@ void Menu::display_page() {
         dim_beside(aa >= 3   ? "(the 3D scene smoothed over frames, drawn smaller and upscaled)"
                    : aa == 2 ? "(the 3D scene smoothed over frames)"
                              : "(smooths jagged edges; with a higher render resolution, smoother still)");
+        if (aa == 1) say_refused("SMAA", refused.smaa);
         if (s_.fsr3 != Fsr3::Off) {
+            say_refused("FSR 3", refused.fsr3);
             if (ImGui::Checkbox("FSR 3 frame generation", &s_.fsr3_fg)) changed();
             dim_beside("(a frame made between each two; best with vsync)");
+            if (s_.fsr3_fg && refused.fsr3 == gfx::Renderer::Refusals::Why::No) say_refused("FSR 3 frame generation", refused.fsr3_fg);
         }
     }
     if (ImGui::Checkbox("AMD FSR 1 upscaling", &s_.fsr)) changed();
+    if (s_.fsr) say_refused("FSR 1", refused.fsr);
     dim_beside(s_.scaling == platform::Settings::Scaling::Integer ? "(not at whole multiples)"
                                                                   : "(where the picture is shown larger than it's drawn)");
     if (s_.fsr || s_.fsr3 != platform::Settings::Fsr3::Off) {  // FSR 1's and FSR 3's
@@ -780,6 +911,14 @@ void Menu::display_page() {
     dim("(textures/load and textures/dump in the data folder: <width>x<height>_<hash>.png)");
     ImGui::SeparatorText("Graphics device");
     dim(("In use: " + renderer_.device_name() + ".").c_str());
+    if (const std::vector<std::string>& cards = renderer_.cards(); cards.size() > 1 || !s_.graphics_card.empty()) {
+        if (ImGui::BeginCombo("Graphics card (from the next start)", s_.graphics_card.empty() ? "The best one" : s_.graphics_card.c_str())) {
+            if (ImGui::Selectable("The best one", s_.graphics_card.empty())) s_.graphics_card.clear(), changed();
+            for (const std::string& name : cards)
+                if (ImGui::Selectable(name.c_str(), s_.graphics_card == name)) s_.graphics_card = name, changed();
+            ImGui::EndCombo();
+        }
+    }
     ImGui::Separator();
     if (confirmed_button("This page back to the defaults", "Every setting on this page but full screen goes back to its default.", "Reset")) {
         platform::default_display(s_);
@@ -869,21 +1008,27 @@ void Menu::controls_page() {
         note_.clear();
         changed();
     }
-    dim("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen.");
+    dim("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F12: a screenshot. F11 or Alt+Enter: full screen.");
 }
 
 void Menu::game_page() {
+    ImGui::SeparatorText("Pause");
+    if (ImGui::Checkbox("Pause when I leave the window", &s_.auto_pause)) changed();
+    dim_beside("(or controller 1 is unplugged: this menu opens)");
+#if !defined(__ANDROID__) && !defined(QILIN_IOS)
+    if (ImGui::Checkbox("Pause when the computer sleeps", &s_.pause_asleep)) changed();
+#endif
     ImGui::SeparatorText("Sound and language");
     int volume = int(s_.volume);
     if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = uint32_t(volume), changed();
     if (ImGui::Checkbox("Mute when another window has the focus", &s_.mute_unfocused)) changed();
     static const char* kChannels[] = {"The device's own (5.1 where it has six speakers)", "Stereo", "5.1"};
     int channels = s_.channels == 2 ? 1 : s_.channels == 6 ? 2 : 0;
-    if (ImGui::Combo("Sound output (from the next start)", &channels, kChannels, 3)) s_.channels = channels == 1 ? 2 : channels == 2 ? 6 : 0, changed();
+    if (ImGui::Combo("Sound output", &channels, kChannels, 3)) s_.channels = channels == 1 ? 2 : channels == 2 ? 6 : 0, changed();
     // The playback device: the system's default (followed when it changes:
     // a controller with a headset socket, a streaming app or a monitor can
     // take the default over while the game runs), or one by name.
-    if (ImGui::BeginCombo("Sound device (from the next start)", s_.sound_device.empty() ? "The system's default" : s_.sound_device.c_str())) {
+    if (ImGui::BeginCombo("Sound device", s_.sound_device.empty() ? "The system's default" : s_.sound_device.c_str())) {
         static std::vector<std::string> devices;
         if (ImGui::IsWindowAppearing()) devices = platform::AudioOut::playback_devices();
         if (ImGui::Selectable("The system's default", s_.sound_device.empty())) s_.sound_device.clear(), changed();
@@ -900,17 +1045,65 @@ void Menu::game_page() {
         ImGui::EndCombo();
     }
 
+    ImGui::Separator();
+    if (confirmed_button("This page back to the defaults", "Every setting on this page goes back to its default.",
+                         "Reset")) {
+        platform::default_game(s_);
+        changed();
+    }
+    saves_section();
+    about_section();
+}
+
+// An earlier state of a save, put back at the next start (platform/earlier_saves.hpp).
+void Menu::saves_section() {
+    if (!earlier_listed_) earlier_ = platform::earlier_saves(folder_), restore_ = platform::restore_asked(folder_), earlier_listed_ = true;
+    if (earlier_.empty() && !restore_) return;
+    ImGui::SeparatorText("Saves");
+    const auto label = [&](const platform::EarlierSave& at) { return (at.name.empty() ? at.folder : at.name) + ", as it was until " + at.when; };
+    std::string shown = "The saves as they are";
+    if (restore_) {
+        const auto at = std::ranges::find(earlier_, *restore_);
+        shown = label(at != earlier_.end() ? *at : *restore_);
+    }
+    if (ImGui::BeginCombo("At the next start", shown.c_str())) {
+        if (ImGui::Selectable("The saves as they are", !restore_)) platform::cancel_restore(folder_), restore_.reset(), about_note_.clear();
+        for (size_t k = 0; k < earlier_.size(); ++k) {
+            ImGui::PushID(int(k));
+            if (ImGui::Selectable(label(earlier_[k]).c_str(), restore_ && *restore_ == earlier_[k])) {
+                about_note_.clear();
+                if (platform::ask_restore(folder_, earlier_[k])) restore_ = earlier_[k];
+                else about_note_ = "This can't be kept for the next start: the data folder can't be written to.";
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    if (restore_) ImGui::TextWrapped("Quit and start the game again. The save as it is now is kept too, and can be put back the same way.");
+}
+
+void Menu::about_section() {
     ImGui::SeparatorText("About");
     ImGui::TextWrapped("Barbie Horse Adventures: Wild Horse Rescue QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        QILIN_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT).");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(platform::settings_file(folder_)).c_str());
-    ImGui::Separator();
-    if (confirmed_button("This page back to the defaults", "The volume, the sound's output and device and the language go back to their defaults.",
-                         "Reset")) {
-        platform::default_game(s_);
-        changed();
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    if (ImGui::Button("Open the data folder") && !SDL_OpenURL(folder_url(folder_).c_str())) about_note_ = "The system couldn't open the folder.";
+    beside(button_width("Copy details for a report"));
+#endif
+    if (ImGui::Button("Copy details for a report")) {
+        // The program, the computer and the settings that aren't the
+        // defaults. No names of folders or of the player's own devices.
+        std::string text = std::string("Barbie Horse Adventures: Wild Horse Rescue QilinRecomp ") + QILIN_VERSION + "\nSystem: " + SDL_GetPlatform() + "\nGraphics: " + renderer_.device_name() + "\n";
+        uint32_t w = 0, h = 0;
+        window_.pixel_size(&w, &h);
+        text += "Window: " + std::to_string(w) + "x" + std::to_string(h) + (window_.fullscreen() ? ", full screen, " : ", ") +
+                std::to_string(int(window_.refresh_rate() + 0.5f)) + " Hz\nSettings not at their defaults:\n";
+        for (const std::string& line : platform::changed_settings(s_)) text += "  " + line + "\n";
+        about_note_ = SDL_SetClipboardText(text.c_str()) ? "Copied: paste it into your report." : "The system refused the copy.";
     }
+    if (!about_note_.empty()) warn(about_note_);
 }
 
 // A button whose act is asked about first, in a popup beside it (Cancel

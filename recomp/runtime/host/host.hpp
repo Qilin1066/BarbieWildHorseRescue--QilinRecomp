@@ -243,6 +243,7 @@ uint64_t tsc_now(std::chrono::nanoseconds work = {});
 // sees no jump when the menu closes. game_clock_stopped: the time left out
 // up to `now`.
 void game_clock_pause(bool on);
+bool game_clock_paused();
 std::chrono::nanoseconds game_clock_stopped(std::chrono::steady_clock::time_point now);
 // The time the computer slept is left out too. game_clock_look: the
 // scheduler's clock thread, each millisecond (a gap of seconds between two
@@ -326,8 +327,23 @@ void finish_file_work();
 // to two seconds for that work, which another thread is doing, to be done.
 void settle_file_work();
 // Something to do once as the runtime stops at an error (rt::trap): the
-// controllers' motors stopped (run.cpp), which otherwise kept going.
+// controllers' motors stopped (run.cpp), which otherwise kept going. With it
+// set, the files the game wrote are finished and the reason is shown too
+// (stop_notice.hpp, show_stop_reason), also when the renderer ends the run
+// over a failed driver.
 void at_stop(void (*action)());
+// The reason a run stopped, in a message box, waiting for its OK: on
+// Windows, where the game was started without the launcher and nobody sees
+// stderr (stderr_seen); nothing elsewhere (crash.cpp).
+void show_stop_reason(const char* why);
+// Whether what's written to stderr can be read after the run: it goes to a
+// file or a pipe (the launcher's), or to a console the game shares with the
+// shell it was typed in. A console of the game's own closes with it.
+bool stderr_seen();
+// One report of a crash at a time, whole: true for the thread that is to
+// write it, false when it has begun one already. A second thread that fails
+// meanwhile waits here for the first to end the process (crash.cpp).
+bool claim_report();
 
 // ---- A fault's report (guest_ram.cpp), for the handlers there and in crash.cpp.
 // The lifted function a host code address is in: the guest address of the

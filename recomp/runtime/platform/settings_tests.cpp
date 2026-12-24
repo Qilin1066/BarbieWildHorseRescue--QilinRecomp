@@ -1,12 +1,15 @@
 // The settings file: what is written reads back the same, every key is
 // there, and a line that can't be read is named and left at its default.
 // No window, no game files.
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <optional>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -16,6 +19,9 @@
 #include "path.hpp"
 #include "settings.hpp"
 #include "ui/menu_scale.hpp"
+#include "ui/menu_shortcut.hpp"
+#include "ui/refused_text.hpp"
+#include "ui/screenshot_name.hpp"
 #include "window_place.hpp"
 
 using namespace qilin::platform;
@@ -62,9 +68,67 @@ int failures = 0;
 
 bool has(const std::string& text, const char* what) { return text.find(what) != std::string::npos; }
 
+
+// The menu's own rules, which need no window.
+// Two screenshots in a second don't take each other's place.
+void screenshot_names() {
+    std::vector<std::string> there;
+    const auto take = [&] {
+        there.push_back(qilin::screenshot_name(2026, 3, 9, 7, 5, 1, [&](const std::string& n) { return std::ranges::find(there, n) != there.end(); }));
+        return there.back();
+    };
+    CHECK(take() == "2026-03-09 07-05-01.png");
+    CHECK(take() == "2026-03-09 07-05-01 (2).png" && take() == "2026-03-09 07-05-01 (3).png");
+    CHECK(qilin::screenshot_name(2026, 3, 9, 7, 5, 1, [](const std::string&) { return true; }).empty());
+}
+
+// What the menu says of an option that isn't running.
+void refused_options() {
+    CHECK(qilin::refused_option("SMAA", true).starts_with("SMAA is off: the graphics card has too little free memory"));
+    CHECK(qilin::refused_option("FSR 3", false) == "FSR 3 is off: this graphics card can't run it.");
+    CHECK(qilin::refused_resolution(4, 4, 4, 4, true).empty());
+    CHECK(qilin::refused_resolution(5, 4, 2, 2, true) == "In use: 1280x960. The graphics card has too little free memory for 3200x1920.");
+    CHECK(qilin::refused_resolution(5, 4, 4, 4, false).starts_with("In use: 2560x1920. The graphics card's largest picture"));
+}
+
+// What the game sees of Back and Start meanwhile: neither on the way to the
+// menu, a lone press a little late, a short tap not lost.
+void menu_shortcut_in_the_game() {
+    using qilin::MenuShortcut;
+    constexpr unsigned back = MenuShortcut::kBack, start = MenuShortcut::kStart;
+    {
+        MenuShortcut m;
+        CHECK(!m.button(1, true, true, false, true, 1000) && m.game_buttons(1, start, 1100) == 0);
+        CHECK(m.button(1, false, true, false, true, 1120));
+        CHECK(m.game_buttons(1, start | back, 1130) == 0 && m.game_buttons(1, start | back, 5000) == 0);
+        m.button(1, true, false, true, true, 5100);
+        CHECK(m.game_buttons(1, back, 5110) == 0);
+        m.button(1, false, false, true, true, 5200);
+        CHECK(m.game_buttons(1, 0, 5210) == 0 && m.game_buttons(1, start, 6000) == start);
+    }
+    {
+        MenuShortcut m;
+        m.button(2, true, true, false, true, 0);
+        CHECK(m.game_buttons(2, start, 10) == 0 && m.game_buttons(2, start, MenuShortcut::kChordMs) == start);
+        m.button(3, true, true, false, true, 2000);
+        CHECK(m.game_buttons(3, start, 2010) == 0);
+        m.button(3, true, false, false, true, 2040);
+        CHECK(m.game_buttons(3, 0, 2050) == start && m.game_buttons(3, 0, 2040 + MenuShortcut::kTapMs) == 0);
+    }
+    {
+        MenuShortcut m;
+        CHECK(m.button(5, true, true, true, true, 0) && m.game_buttons(5, start, 1000) == 0);  // Start closed the menu: not the game's too
+        m.button(6, true, true, false, false, 0);
+        CHECK(m.game_buttons(6, start, 10) == start);  // the shortcut can't fire: nothing held back
+    }
+}
+
 }  // namespace
 
 int main() {
+    screenshot_names();
+    refused_options();
+    menu_shortcut_in_the_game();
     {
         std::vector<std::string> warnings;
         Settings s = parse_settings("[ sound ]\nvolume = +20\nvolume = -4294967276\n[display]\naspect = 16 : 9\n", warnings);
@@ -106,7 +170,7 @@ int main() {
         CHECK(settings_text(back) == text);
         for (const char* section : {"[display]", "[controls]", "[sound]", "[console]"}) CHECK(has(text, section));
         for (const char* key : {"fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =", "scanlines =", "mask =",
-                                "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "dump_textures =", "aspect =", "resolution =", "hud =", "rumble =",
+                                "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "dump_textures =", "graphics_card =", "auto_pause =", "pause_asleep =", "aspect =", "resolution =", "hud =", "rumble =",
                                 "hud_placement =", "hud_inset_x =", "hud_inset_y =",
                                 "volume =", "channels =", "language ="})
             CHECK(has(text, key));
@@ -420,6 +484,39 @@ int main() {
         CHECK(big.x >= 1920 && big.x + big.w <= 3200 && big.h <= 984);
         const PlaceRect up = fit_place({100, -500, 800, 600}, screens);                       // its title bar out of reach
         CHECK(up.y >= 0);
+    }
+    {
+        // The file as it is on the disk: made at the first start alone, not
+        // written again when nothing changed, a hand edit made meanwhile kept.
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / ("qilin-wildhorse-settings-" + std::to_string(std::random_device{}()));
+        std::error_code ec;
+        CHECK(load_settings(base).first_start);
+        Settings s = load_settings(base);
+        CHECK(!s.first_start);
+        s.volume = 33;
+        CHECK(save_settings(base, s));
+        const auto before = fs::last_write_time(settings_file(base), ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(save_settings(base, s) && fs::last_write_time(settings_file(base), ec) == before);
+        CHECK(qilin::platform::atomic_write(settings_file(base), "[sound]\nvolume = 7\n"));
+        s.volume = 44;
+        CHECK(save_settings(base, s));
+        fs::path edited = settings_file(base);
+        edited += ".edited";
+        std::string kept;
+        CHECK(qilin::platform::read_file(edited, kept) && kept == "[sound]\nvolume = 7\n");
+        CHECK(load_settings(base).volume == 44);
+        fs::remove_all(base, ec);
+        // The settings that differ, for the log: not the name of the player's own device.
+        Settings few = default_settings();
+        CHECK(changed_settings(few).empty() && !few.auto_pause && few.graphics_card.empty());
+        few.volume = 40, few.sound_device = "Somebody's headset", few.graphics_card = "GPU; the \"second\"", few.auto_pause = true;
+        const std::vector<std::string> lines = changed_settings(few);
+        CHECK(lines.size() == 3 && std::ranges::none_of(lines, [](const std::string& l) { return has(l, "headset"); }));
+        std::vector<std::string> warnings;
+        const Settings back = parse_settings(settings_text(few), warnings);
+        CHECK(warnings.empty() && back.graphics_card == few.graphics_card && back.auto_pause && back.pause_asleep);
     }
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

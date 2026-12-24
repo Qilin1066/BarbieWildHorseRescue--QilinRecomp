@@ -38,6 +38,8 @@
 #include "host.hpp"
 #include "input.hpp"
 #include "sched.hpp"
+#include "start_up.hpp"
+#include "short_memory.hpp"
 #include "settings.hpp"
 #include "sha256.hpp"
 #include "window.hpp"
@@ -126,6 +128,7 @@ int main(int argc, char** argv) {
 #if !defined(QILIN_IOS)
     host::report_crashes();  // (the iPad has its own: platform/ios.cpp)
 #endif
+    host::watch_memory();
     host::g_lifted_function_at = lifted_function_at;
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count();
@@ -501,6 +504,10 @@ int main(int argc, char** argv) {
         if (const size_t stale = platform::remove_stale_temporaries(data_folder))
             std::printf("qilin_run: removed %zu unfinished temporary file%s left in the data folder by an earlier run\n", stale,
                         stale == 1 ? "" : "s");
+        // A run the player looks at (not a test's).
+        if (!headless && !d3d.max_frames && !d3d.until_ms) host::begin_start(data_folder);
+        host::log_computer();
+        host::log_settings(settings);
         fullscreen = fullscreen || settings.fullscreen;
         if (!audio_channels) audio_channels = settings.channels;
         // The game's text language (game_hooks.cpp), and the console's.
@@ -580,6 +587,8 @@ int main(int argc, char** argv) {
     // a headless run (a test, virtual time) reads only what the game does.
     host::register_kernel_io({disc, data, !headless});
     std::printf("qilin_run: disc %s, hard disk %s\n", qilin::utf8_path(disc).c_str(), qilin::utf8_path(data).c_str());
+
+    host::catch_quit_requests(!headless);
 
     // The first thread: its information block (fs:[0] = end of the exception
     // chain) and the x87 control word the kernel starts a thread with. The

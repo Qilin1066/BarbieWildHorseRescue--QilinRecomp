@@ -82,8 +82,22 @@ mkdir -p "$build/gen"
 step "Configuring"
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DQILIN_GEN_DIR="$build/gen"
 [ -n "$image" ] || printf '%s\n' "$disc" > "$build/disc-folder.txt"
+# How many files to compile at once: one for each processor, and no more than
+# the memory holds at a gigabyte each. (`cmake --build --parallel` alone has
+# make start all the game's files at once, which took tens of gigabytes.)
+jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-}
+if [ -z "$jobs" ]; then
+    jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+    if [ -r /proc/meminfo ]; then
+        room=$(awk '/^MemAvailable:/ { print int($2 / 1048576) }' /proc/meminfo)
+    else
+        room=$(sysctl -n hw.memsize 2>/dev/null | awk '{ print int($1 / 1073741824) - 2 }')
+    fi
+    if [ -n "$room" ] && [ "$room" -lt "$jobs" ]; then jobs=$room; fi
+    [ "$jobs" -ge 1 ] || jobs=1
+fi
 step "Building the recompiler"
-cmake --build "$build" --target qilin --parallel
+cmake --build "$build" --target qilin --parallel "$jobs"
 step "Checking the disc"
 # identify says what is wrong with a copy (another release, a missing
 # folder, an image cut short) in the player's words.
@@ -117,7 +131,7 @@ fi
 step "Configuring with the recompiled code"
 cmake -S "$root" -B "$build"
 step "Building the game (the first time compiles all of it: 10 to 40 minutes)"
-cmake --build "$build" --target qilin_run --parallel
+cmake --build "$build" --target qilin_run --parallel "$jobs"
 
 printf '\nBuilt: %s\nRun it with: "%s" "%s"\n' "$build/qilin_run" "$build/qilin_run" "$disc"
 if [ "$run" = 1 ]; then exec "$build/qilin_run" "$disc"; fi

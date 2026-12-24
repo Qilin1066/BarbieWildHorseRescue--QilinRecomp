@@ -42,6 +42,7 @@
 
 #include "clock.hpp"
 #include "host.hpp"
+#include "short_memory.hpp"
 #include "strf.hpp"
 #include "time.hpp"
 
@@ -93,12 +94,15 @@ void start_host_thread(F body) {
     pthread_attr_setstacksize(&attr, size_t(16) << 20);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_t id;
-    const int r = pthread_create(&id, &attr, [](void* p) -> void* {
+    const auto start = [](void* p) -> void* {
         std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()>*>(p));
         guard_thread_stack();
         (*f)();
         return nullptr;
-    }, fn);
+    };
+    int r = 0;
+    do r = pthread_create(&id, &attr, start, fn);
+    while (r == EAGAIN && wait_for_memory());
     pthread_attr_destroy(&attr);
     if (r != 0) {
         delete fn;
@@ -107,9 +111,9 @@ void start_host_thread(F body) {
         std::abort();
     }
 #else
-    std::thread([body = std::move(body)]() mutable {
+    needed_thread([body = std::make_shared<F>(std::move(body))] {
         guard_thread_stack();
-        body();
+        (*body)();
     }).detach();
 #endif
 }
@@ -155,6 +159,7 @@ struct Thread {
 struct State {
     std::mutex mu;
     std::condition_variable clock_cv;
+    Clock::time_point clock_until = Clock::time_point::min();  // what the clock thread waits for (min while it doesn't)
     std::vector<std::unique_ptr<Thread>> threads;
     Thread* current = nullptr;   // holding the processor
     Thread* prompt = nullptr;    // a frame's wait just over (pace_until): next at its priority
@@ -279,13 +284,21 @@ void dispatch() {
     }
 }
 
+// The clock thread woken before its next tick only if it has something to
+// do by then: an end sooner than what it waits for, or a DPC to run on an
+// idle processor. (Every switch woke it, twice: two system calls and another
+// thread at the scheduler's lock, to find nothing due. The lock is held.)
+void wake_clock(Clock::time_point due = Clock::time_point::max()) {
+    if (due < s().clock_until || (!s().current && !s().dpcs.empty())) s().clock_cv.notify_one();
+}
+
 void make_ready(Thread* t) {
     if (t->terminated || t->ready || t->running || t->suspend || t->blocked) return;
     s().ready[t->priority].push_back(t);
     t->ready = true;
     if (!s().current) dispatch();
     else if (t->priority > s().current->priority) request_preempt();
-    s().clock_cv.notify_one();
+    wake_clock();
 }
 
 void idle_advance(std::unique_lock<std::mutex>& lk);
@@ -300,7 +313,7 @@ void switch_out(Thread* me, std::unique_lock<std::mutex>& lk) {
         dispatch();
     }
     if (clock::is_virtual() && !s().current) idle_advance(lk);
-    s().clock_cv.notify_one();
+    wake_clock(me->waiting ? me->deadline : Clock::time_point::max());
     me->cv.wait(lk, [&] { return me->running; });
     set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
 }
@@ -541,6 +554,11 @@ void process_time(std::unique_lock<std::mutex>& lk, Clock::time_point now) {
         s().next_ms = now;
         game_clock_look(now);
         write_tick_count(now);
+        // A thread that gave way to one below it (NtYieldExecution) has the
+        // processor back within this millisecond, as under virtual time,
+        // where every tick looks for a higher thread. It waited for the
+        // lower one's quantum to end: up to 20 ms, a frame missed.
+        if (const Thread* r = best_ready(); r && s().current && !clock::is_virtual() && r->priority > s().current->priority) request_preempt();
     }
     // Waits whose time is up. A frame's wait (pace_until) goes first of its
     // priority, and takes the processor from one of its own priority now
@@ -629,11 +647,50 @@ void idle_advance(std::unique_lock<std::mutex>& lk) {
     update_due();
 }
 
+// A game that has stopped drawing (a hang players can only describe as "it
+// froze"): what each guest thread is doing, once for each time, in the log.
+// Looked at each second, from the first frame on; not under the menu.
+void watch_frames(Clock::time_point now) {
+    static uint64_t frames = 0;
+    static Clock::time_point changed = now, looked = now;
+    static bool said = false;
+    if (now - looked < std::chrono::seconds(1)) return;
+    const bool slept = now - looked > std::chrono::seconds(5);  // the computer did, or this thread was held up
+    looked = now;
+    if (const uint64_t shown = frames_shown(); shown != frames || !shown || slept || game_clock_paused()) {
+        if (said && shown != frames) std::fprintf(stderr, "qilin: the game draws again\n");
+        if (shown != frames) said = false;
+        frames = shown;
+        changed = now;
+        return;
+    }
+    constexpr std::chrono::seconds kMost{15};  // (sooner than players end it by force)
+    if (said || now - changed < kMost) return;
+    said = true;
+    std::string text = strf("qilin: no frame for %d seconds. The game's threads:\n", int(kMost.count()));
+    for (const auto& t : s().threads) {
+        if (t->terminated) continue;
+        text += strf("  thread %u, priority %d: %s", t->id, t->priority,
+                     t.get() == s().current ? "runs" : t->suspend ? "suspended" : t->ready ? "ready" : t->waiting ? "waits for" : "neither runs nor waits");
+        for (size_t k = 0; t->waiting && k < t->object_count; ++k)
+            text += strf(" %08X (type %u, state %d)", t->objects[k], unsigned(type_of(t->objects[k])), int(state_of(t->objects[k])));
+        if (t->waiting && !t->object_count) text += " a time";
+        if (t->waiting && t->deadline != Clock::time_point::max())
+            text += strf(", %lld ms left", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t->deadline - now).count()));
+        text += "\n";
+    }
+    std::fprintf(stderr, "%s", text.c_str());
+}
+
 void clock_thread() {
     std::unique_lock lk(s().mu);
     for (;;) {
-        s().clock_cv.wait_until(lk, next_clock_deadline());
-        process_time(lk, clock::now());
+        s().clock_until = next_clock_deadline();
+        s().clock_cv.wait_until(lk, s().clock_until);
+        s().clock_until = Clock::time_point::min();
+        const Clock::time_point now = clock::now();
+        process_time(lk, now);
+        watch_frames(now);
     }
 }
 
@@ -1001,7 +1058,7 @@ bool arm_timer(rt::Context& c, uint32_t timer, int64_t due, State::Timer state) 
     rt::st64(mem(c), timer + 0x10, state.due, 0);
     st(c, timer + 0x20, state.dpc);
     st(c, timer + 0x24, state.period);
-    s().clock_cv.notify_one();
+    wake_clock(time::deadline(s().start, state.due));
     return already_armed;
 }
 
@@ -1375,7 +1432,7 @@ uint32_t yield(bool any_priority) {
     me->irql = irql();
     if (r->priority < me->priority && !s().dpc_running) run(r);  // (dispatch would pick the caller again)
     else dispatch();
-    s().clock_cv.notify_one();
+    wake_clock();
     me->cv.wait(lk, [&] { return me->running; });
     set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
     return kStatusSuccess;
@@ -1485,7 +1542,7 @@ void ke_insert_queue_dpc(rt::Context& c) {
     st(c, dpc + 0x18, arg(c, 2));
     s().dpcs.push_back(dpc);
     request_preempt();
-    s().clock_cv.notify_one();
+    wake_clock();
     ret(c, 1, 12);
 }
 // BOOLEAN KeRemoveQueueDpc(PRKDPC) (137)
@@ -1618,7 +1675,7 @@ void init_main(rt::Context& c, uint32_t kthread, GuestCall call) {
         std::lock_guard lk(st_.mu);
         update_due();
     } else {
-        std::thread(clock_thread).detach();
+        needed_thread(clock_thread).detach();
     }
 }
 

@@ -33,6 +33,7 @@
 
 #include "host.hpp"
 #include "build_line.hpp"
+#include "stop_notice.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -342,8 +343,7 @@ bool watched_page(uint32_t guest) {
 // (describe_fault): the address alone, of a bad pointer, doesn't say which
 // of the game's functions used it.
 [[noreturn]] void stop_at(uintptr_t host_address, uintptr_t pc) {
-    static std::atomic<bool> stopping{false};
-    if (stopping.exchange(true)) std::_Exit(3);  // a fault in this report, or on another thread meanwhile: what's written stands
+    if (!claim_report()) std::_Exit(3);  // a fault in this report: what's written stands
     const bool past_4g = uint64_t(host_address - uintptr_t(g_base)) >= k4G;
     const uint32_t guest = uint32_t(host_address - uintptr_t(g_base));
     bool read_only = false;
@@ -370,6 +370,11 @@ bool watched_page(uint32_t guest) {
     WriteFile(err, line, DWORD(n), &written, nullptr);
     char where[512];
     WriteFile(err, where, DWORD(describe_fault(where, sizeof where, pc)), &written, nullptr);
+    // (A vectored handler runs as ordinary code of the thread that faulted,
+    // in the game's own code or a copy to its memory. Elsewhere this is a
+    // signal handler, which may only write.)
+    line[n - 1] = '\0';     // the line's end
+    notify_stop(line + 16);  // from "guest memory" or "the game wrote"
 #else
     if (qilin::g_build_line_size) {
         [[maybe_unused]] const ssize_t build = write(2, qilin::g_build_line, qilin::g_build_line_size);

@@ -49,9 +49,12 @@
 
 #include "host.hpp"
 #include "file_io.hpp"
+#include "earlier_saves.hpp"
 #include "file_store.hpp"
+#include "file_worker.hpp"
 #include "path.hpp"
 #include "sched.hpp"
+#include "short_memory.hpp"
 #include "strf.hpp"
 
 namespace qilin::host {
@@ -169,6 +172,13 @@ bool sync_file(const fs::path& path) {
         const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return errno == ENOENT;
         int result;
+#if defined(__APPLE__)
+        // (fsync there only hands the bytes to the drive, whose cache a power cut empties.)
+        if (::fcntl(fd, F_FULLFSYNC) == 0) {
+            ::close(fd);
+            return true;
+        }
+#endif
         do result = ::fsync(fd);
         while (result == -1 && errno == EINTR);
         ::close(fd);
@@ -476,7 +486,7 @@ public:
     // the file it makes or closes, for wait_closed.
     void later(fs::path path, std::function<void()> work) {
         std::lock_guard lock(mutex_);
-        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+        if (!thread_.joinable()) thread_ = needed_thread([this] { run(); });
         queue_.emplace_back(std::move(path), std::move(work));
         ++g_file_work;
         wake_.notify_all();
@@ -564,12 +574,14 @@ Closer& closer() {
 constexpr int kSaveHistory = 5;
 std::atomic<bool> g_history_failed{false};  // the closer's last publication failed
 
-bool publish_history(const fs::path& folder, const std::string& bytes);
+bool publish_copy(const fs::path& folder, const std::string& bytes);
 
 // What a publication that couldn't be undone left in the folder (a crash or
 // a power cut in its middle, or a rename the system refused): its staged
 // copies, kept for recovery, are put back in the history at the folder's
-// next save, oldest stage first, instead of lying there for good.
+// next save, oldest stage first, instead of lying there for good. A copy
+// that can't be read or published just now stays for the next time, unless
+// a newer one is there by then.
 void recover_history_stages(const fs::path& folder) {
     std::error_code ec;
     std::vector<fs::path> stages;
@@ -580,13 +592,26 @@ void recover_history_stages(const fs::path& folder) {
         std::error_code step;
         const fs::path last = folder / (std::to_string(kSaveHistory) + ".bin");
         if (fs::is_regular_file(stage / "oldest.bin", step) && !fs::exists(last, step) && !step) rename_held(stage / "oldest.bin", last, step);
-        std::string incoming;
-        const bool have_incoming = fs::is_regular_file(stage / "incoming.bin", step) && platform::read_file(stage / "incoming.bin", incoming);
-        fs::remove_all(stage, step);
-        if (step) continue;  // still there: left for the player, tried again next time
-        if (have_incoming && publish_history(folder, incoming))
-            std::fprintf(stderr, "qilin: the save history's copy left unfinished in %s was published\n",
-                         qilin::utf8_path(folder.filename()).c_str());
+        if (step && fs::exists(stage / "oldest.bin", ec)) continue;  // tried again next time
+        const fs::path waiting = stage / "incoming.bin", taken = stage / "taken.bin";
+        std::error_code there, newest;
+        if (fs::is_regular_file(waiting, there)) {
+            const auto written = fs::last_write_time(waiting, there), first = fs::last_write_time(folder / "1.bin", newest);
+            if (there || newest || first <= written) {
+                std::string incoming;
+                if (!platform::read_file(waiting, incoming)) continue;
+                // (Renamed first: a folder that then can't be removed doesn't bring it in again at every save.)
+                rename_held(waiting, taken, there);
+                if (there) continue;
+                if (!publish_copy(folder, incoming)) {
+                    rename_held(taken, waiting, there);
+                    continue;
+                }
+                std::fprintf(stderr, "qilin: the save history's copy left unfinished in %s was published\n",
+                             qilin::utf8_path(folder.filename()).c_str());
+            }
+        }
+        fs::remove_all(stage, step);  // (still there: left for the player, tried again next time)
     }
 }
 
@@ -594,8 +619,7 @@ void recover_history_stages(const fs::path& folder) {
 // same bytes as 1.bin's already, or none, are not published: a file the
 // game writes back unchanged pushed the older, different copies out, five
 // copies of one content.
-bool publish_history(const fs::path& folder, const std::string& bytes) {
-    recover_history_stages(folder);
+bool publish_copy(const fs::path& folder, const std::string& bytes) {
     if (bytes.empty()) return true;
     std::error_code ec;
     {
@@ -658,6 +682,55 @@ bool publish_history(const fs::path& folder, const std::string& bytes) {
     else
         cleanup();
     return false;
+}
+
+// The copy a save about to change leaves, once what an earlier run left
+// unfinished has its place.
+bool publish_history(const fs::path& folder, const std::string& bytes) {
+    recover_history_stages(folder);
+    return publish_copy(folder, bytes);
+}
+
+// The earlier save the player picked in the settings menu, put back before
+// the game looks (platform/earlier_saves.hpp). What is there now goes into
+// the history first, so that this can be taken back the same way. All of its
+// files or none.
+void put_earlier_save_back(const fs::path& data) {
+    const auto asked = platform::restore_asked(data);
+    if (!asked) return;
+    std::string why;
+    const auto files = platform::earlier_files(data, *asked, &why);
+    platform::cancel_restore(data);  // (once: a copy that can't be put back isn't tried at every start)
+    if (!files) {
+        std::fprintf(stderr, "qilin: the earlier save asked for wasn't put back: %s\n", why.c_str());
+        return;
+    }
+    const fs::path root = data / "partition1", history = data / "save-history" / "partition1";
+    struct Was {
+        fs::path file;
+        bool there;
+        std::string bytes;
+    };
+    std::vector<Was> written;
+    bool ok = true;
+    for (const auto& [name, bytes] : *files) {
+        std::error_code ec;
+        Was was{root / name, fs::exists(root / name, ec), {}};
+        if (was.there && (!platform::read_file(was.file, was.bytes) || !publish_history(history / name, was.bytes))) ok = false;
+        if (ok) fs::create_directories(was.file.parent_path(), ec), ok = platform::atomic_write(was.file, bytes);
+        if (!ok) break;
+        written.push_back(std::move(was));
+    }
+    if (ok) {
+        std::printf("qilin: the save %s is back as it was until %s (%zu files)\n", asked->folder.c_str(), asked->when.c_str(), files->size());
+        return;
+    }
+    for (const Was& was : written) {
+        std::error_code ec;
+        if (was.there) platform::atomic_write(was.file, was.bytes);
+        else fs::remove(was.file, ec);
+    }
+    std::fprintf(stderr, "qilin: the earlier save asked for couldn't be put back; the save is as it was\n");
 }
 
 // The status the change waits on: kSuccess, or the refusal (the disk full,
@@ -1955,7 +2028,7 @@ constexpr IoFn kIo[] = {
 // (which it makes on the thread that draws) don't wait for the disk. On a
 // hard disk that wait is 15-20 ms a read (GBTGhoulies' measurement, its
 // 0.43.0, where this comes from): three dropped frames at 144 Hz.
-void warm_disc(fs::path disc) {
+void warm_disc(fs::path disc) try {
     std::thread([disc = std::move(disc)] {
         const auto t0 = std::chrono::steady_clock::now();
         // A quarter megabyte at a time, and none while the game is reading
@@ -1988,6 +2061,8 @@ void warm_disc(fs::path disc) {
         std::fprintf(stderr, "qilin: the disc's %zu files (%.0f MB) read into the system's memory in %.1f s\n", files.size(), double(total) / 1e6,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }).detach();
+} catch (const std::system_error&) {
+    // (no thread to be had: the game reads the disc itself)
 }
 
 uint64_t take_file_read_ns() { return g_io_ns.exchange(0); }
@@ -2002,6 +2077,7 @@ void register_kernel_io(const IoConfig& cfg) {
     links().clear();
     handles().clear();
     made_roots().clear();
+    put_earlier_save_back(cfg.data);
     devices().push_back({"\\device\\cdrom0", cfg.disc, false, -1, {}});
     devices().push_back({"\\device\\harddisk0\\partition0", cfg.data / "partition0.bin", true, 0, {}});
     for (int p = 1; p <= 6; ++p)
@@ -2019,7 +2095,11 @@ void register_kernel_io(const IoConfig& cfg) {
 
 void add_disc_fallback(const std::string& missing, const std::string& stand_in) { disc_fallbacks()[lower(missing)] = stand_in; }
 
-void finish_file_work() { closer().wait_closed({}); }
+// (And the settings and the window's place, still being written.)
+void finish_file_work() {
+    closer().wait_closed({});
+    platform::file_writes().wait();
+}
 void settle_file_work() {
     for (int k = 0; k < 400 && g_file_work.load() > 0; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
 }

@@ -76,6 +76,8 @@ struct Settings {
     // textures/dump, once.
     bool texture_packs = true;
     bool dump_textures = false;
+    // The graphics card, by its name; empty: the best one. From the next start.
+    std::string graphics_card;
     // The picture's shape, width:height: 4:3 the original, wider ones show more
     // at the sides (up to 4:1); 0:0 is "auto", the screen's own shape.
     uint32_t aspect_w = 0, aspect_h = 0;
@@ -99,6 +101,11 @@ struct Settings {
     // [controller]: which of the controller's controls (in the Xbox layout)
     // presses each control; by default each its own.
     PadMap pad = default_pad_map();
+    // [game]: the game pauses, under the settings menu, when another window
+    // takes the focus or controller 1 is unplugged; and once the computer is
+    // awake again after it slept.
+    bool auto_pause = false;
+    bool pause_asleep = true;
     // [sound]
     uint32_t volume = 100;             // 0-100
     bool mute_unfocused = false;       // silent while another window has the focus
@@ -106,6 +113,8 @@ struct Settings {
     std::string sound_device;          // the playback device by its name; empty: the system's default, followed when it changes
     // [console]: what the game reads as the Xbox's own settings
     uint32_t language = 1;             // XC_LANGUAGE: 1 English, 3 German, 4 French, 5 Spanish, 6 Italian
+    // The settings file wasn't there and was made now: the hint shows.
+    bool first_start = false;
 };
 
 // How many times smaller FSR 3 draws the scene in each mode (1 off and native).
@@ -136,6 +145,9 @@ Settings load_settings(const std::filesystem::path& folder);
 // Write it back (through a temporary file, so a failure leaves the old one);
 // false if it can't be written.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
+// The file's lines that aren't the defaults ("vsync = off"), but for the
+// player's own sound device's name.
+std::vector<std::string> changed_settings(const Settings& s);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 // The game's data folder (the settings, saves, the pipeline cache): the
 // platform's per-user data directory, under qilin/wildhorserescue.

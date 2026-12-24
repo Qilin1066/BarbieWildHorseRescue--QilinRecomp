@@ -59,7 +59,9 @@
 #include "hud_placement.hpp"
 #include "polygon_offset.hpp"
 #include "scene_motion.hpp"
+#include "stop_notice.hpp"
 #include "sched.hpp"
+#include "start_up.hpp"
 #include "window.hpp"
 #include "input.hpp"
 #include "menu.hpp"
@@ -213,6 +215,7 @@ struct Device {
     uint32_t memory_epoch = 0;
     std::chrono::steady_clock::time_point frame_began{};  // for the long-frame log
     mutable std::chrono::steady_clock::time_point epoch;  // vblank 0
+    std::chrono::nanoseconds slept_seen{0};              // of the computer's sleep, as Swap last saw it (the menu's pause)
     mutable std::chrono::nanoseconds slept{0};            // of the computer's sleep, what epoch has left out (vblanks_elapsed)
     uint8_t gamma[3][256];
     uint32_t heap = 0, heap_used = 0, heap_size = 0;  // guest memory for resource headers
@@ -397,6 +400,7 @@ struct Device {
         uint32_t seen = 0;  // the write-tracking generation that comparison vouches for (texture_since; 0 for none)
     };
     std::map<uint32_t, TargetTexture> targets;
+    uint32_t scale_x = 0, scale_y = 0;  // the render resolution the targets' copies were last made at (update_aspect)
     // Depth surfaces other than the device's, as the renderer's depth
     // targets, by the guest address of their data.
     struct DepthTarget {
@@ -757,6 +761,11 @@ void stop_run(const Device& d) {
 void deliver_frame(Device& d) {
     const uint64_t n = ++d.frames_shown;
     frame_shown();
+    start_done();
+    if (!d.config.window && quit_asked()) {  // (with one, pump_window looks)
+        std::printf("qilin_run: the system asked the game to end, after %llu frames\n", (unsigned long long)n);
+        stop_run(d);
+    }
     static const char* trace_dir = std::getenv("QILIN_TRACE_DUMP");
     if ((!d.config.dump_dir.empty() && !d.config.dump_ms && n % d.config.dump_every == 0) || (trace_dir && trace_draws(d) && std::exchange(g_trace_matched, false))) {
         gfx::Image im = d.renderer->read_front_buffer();
@@ -891,6 +900,7 @@ void create_device(rt::Context& c) {
     gc.back_buffers = count;
     gc.depth_stencil = auto_depth != 0;
     gc.gpu = d->config.gpu;
+    if (d->config.settings) gc.card = d->config.settings->graphics_card;
     gc.pipeline_cache = d->config.pipeline_cache;
     if (platform::Window* w = d->config.window) {
         gc.surface.instance_extensions = w->vulkan_instance_extensions();
@@ -911,6 +921,7 @@ void create_device(rt::Context& c) {
 #if defined(QILIN_IOS)
         platform::ios::show_fatal(("The game can't draw: " + error).c_str());
 #endif
+        qilin::notify_stop(("The game can't draw: " + error).c_str());
         std::exit(3);
     }
     // Its work on a thread of its own (gfx::make_threaded): this thread
@@ -1812,7 +1823,8 @@ void apply_settings(Device& d, const platform::Settings& s) {
 // looked at as often), the renderer's images made again at it when it changes.
 void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     const platform::Settings* s = d.config.settings;
-    if (!s || (!settings_changed && d.aspect && d.swaps % 64)) return;
+    const bool rescaled = d.renderer->resolution_scale_x() != d.scale_x || d.renderer->resolution_scale_y() != d.scale_y;
+    if (!s || (!settings_changed && !rescaled && d.aspect && d.swaps % 64)) return;
     const float screen = d.config.window ? d.config.window->screen_aspect() : 0.0f;
     if (settings_changed) set_game_draw_distance(mem(c), s->draw_distance, true);
     const float aspect = game_aspect_ratio(platform::aspect_ratio(*s, screen));
@@ -1833,8 +1845,16 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     }
     uint32_t sx = 1, sy = 1;
     platform::resolution_scale(*s, aspect, shown, &sx, &sy);
-    if (sx == d.renderer->resolution_scale_x() && sy == d.renderer->resolution_scale_y()) return;
-    d.renderer->set_resolution_scale(sx, sy);
+    const auto& current = d.renderer->config();
+    // More than the graphics card's images or memory hold: refused, or less
+    // in use. Not asked for again (each time stopped the render thread) until
+    // another is.
+    const gfx::Renderer::Refusals refused = d.renderer->refusals();
+    const bool settled = refused.scale_x ? sx == refused.scale_x && sy == refused.scale_y : sx == current.scale_x && sy == current.scale_y;
+    if (!settled) d.renderer->set_resolution_scale(sx, sy);
+    // Changed here, or by the renderer itself since the last look.
+    if (current.scale_x == d.scale_x && current.scale_y == d.scale_y) return;
+    d.scale_x = current.scale_x, d.scale_y = current.scale_y;
     for (auto& [data, target] : d.targets) target.guest_current = false;
 }
 
@@ -1872,12 +1892,14 @@ void pump_window(const Device& d) {
     if (!w || !host::sched::on_main_thread()) return;  // SDL's events belong to the first thread (macOS)
     if (ui::Menu* m = d.menu.get()) w->pump(d.config.input, [m](const SDL_Event& e) { return m->handle(e); });
     else w->pump(d.config.input);
-    if (g_stop_asked || w->quit_requested() || (d.menu && d.menu->quit_requested())) {
+    const bool asked = quit_asked();
+    if (g_stop_asked || asked || w->quit_requested() || (d.menu && d.menu->quit_requested())) {
         // The window closed with the menu open: its changes are saved as
         // its own close saves them (they were lost).
         if (d.menu && d.menu->open()) d.menu->close_and_save();
         std::fflush(stderr);
-        if (!g_stop_asked) std::printf("qilin_run: the window was closed after %u frames\n", d.swaps);
+        if (!g_stop_asked)
+            std::printf(asked ? "qilin_run: the system asked the game to end, after %u frames\n" : "qilin_run: the window was closed after %u frames\n", d.swaps);
         std::fflush(stdout);
         host::shutdown_player();
         std::exit(0);
@@ -2065,9 +2087,10 @@ void swap(rt::Context& c) {
                                             [&d](const platform::Settings& s) {
                                                 apply_settings(d, s);
                                                 d.settings_changed = true;
-                                            });
+                                            }, d.config.input);
         if (m->ok()) d.menu = std::move(m);
     }
+    if (const auto slept = host::game_clock_slept(host::clock::now()); std::exchange(d.slept_seen, slept) != slept && d.menu) d.menu->computer_slept();
     // The menu open: the game stands still under it. Its frame is shown again
     // with the menu over it until it closes; the time it was open is taken off
     // the game's clock (its vblanks) and the sound's, so nothing jumps.
@@ -3210,6 +3233,7 @@ uint64_t cpu_frame_hash(const rt::Context& c, const Device& d, uint32_t index) {
 }
 void cpu_frame_to_guest(rt::Context& c, Device& d, uint32_t index) {
     const gfx::Image im = d.renderer->read_frame_buffer(index);
+    if (im.rgba.empty()) return;  // no memory to read it back: the game's copy stays as it was
     const auto [data, pitch] = cpu_frame_memory(c, d, index, im.width, im.height);
     for (uint32_t y = 0; y < im.height; ++y)
         for (uint32_t x = 0; x < im.width; ++x) {
@@ -3277,6 +3301,7 @@ void image_to_guest(rt::Context& c, uint32_t data, bool linear, uint32_t pitch, 
 
 void read_target_to_guest(rt::Context& c, Device& d, uint32_t data, const Device::TargetTexture& t) {
     const gfx::Image pixels = d.renderer->read_render_target(t.texture.id);
+    if (pixels.rgba.empty()) return;  // no memory to read it back: the game's copy stays as it was
     image_to_guest(c, data, t.texture.linear, t.pitch, pixels);
     // A cached sampling view may predate the render target. Record the
     // readback as a memory write without changing the resource's lock state.
@@ -6324,6 +6349,7 @@ void shutdown_d3d() {
     // objects, the surface before the window.
     std::unique_ptr<Device> owned(std::exchange(g_device, nullptr));
     if (!owned) return;
+    start_done();  // (an end in order)
     if (owned->config.input) owned->config.input->stop_rumble();
     // What the render thread still has queued, done while the device's
     // members are all here (they go before the renderer).

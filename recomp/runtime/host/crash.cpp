@@ -16,13 +16,20 @@
 // Runtime code: no std::format.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <initializer_list>
+#include <new>
+#include <string>
+#include <system_error>
+#include <thread>
 
 #include "build_line.hpp"
+#include "file_worker.hpp"
 #include "host.hpp"
 
 #if defined(_WIN32)
@@ -48,8 +55,64 @@
 
 namespace qilin::host {
 namespace {
+std::atomic<std::thread::id> g_reporting{};  // the thread whose report is being written
+std::atomic<bool> g_box_up{false};           // show_stop_reason's box waits for its OK
+}  // namespace
+
+bool claim_report() {
+    std::thread::id nobody{};
+    if (g_reporting.compare_exchange_strong(nobody, std::this_thread::get_id())) return true;
+    if (nobody == std::this_thread::get_id()) return false;
+    // Another thread's: it ends the process once it has said it all, perhaps
+    // after its box. For as long as a report can take, if it never does.
+    for (int k = 0; k < 100 || g_box_up.load(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::_Exit(3);
+}
+
+namespace {
 
 #if defined(_WIN32)
+// The calls that led to a crash, innermost first: each as the module and the
+// offset in it, and the game's function where it is one (the lifted code
+// has unwind data like any other). Last in the report: a damaged stack can
+// end the program here, with the rest said.
+void say_calls([[maybe_unused]] const CONTEXT& from) {
+#if defined(_M_X64) || defined(__x86_64__)
+    CONTEXT c = from;
+    std::fputs("  called from:\n", stderr);
+    for (int k = 0; k < 24 && c.Rip; ++k) {
+        DWORD64 image = 0;
+        if (PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &image, nullptr)) {
+            void* handler = nullptr;
+            DWORD64 frame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, f, &c, &handler, &frame, nullptr);
+        } else if (k == 0) {  // a function without a frame, or a call to a bad address: its caller is on the stack
+            DWORD64 back = 0;
+            SIZE_T read = 0;
+            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(c.Rsp), &back, sizeof back, &read) || read != sizeof back) break;
+            c.Rip = back;
+            c.Rsp += 8;
+        } else {
+            break;
+        }
+        if (!c.Rip) break;
+        HMODULE module = nullptr;
+        char path[MAX_PATH] = "?";
+        const char* base = path;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(c.Rip),
+                               &module) && module && GetModuleFileNameA(module, path, MAX_PATH) < MAX_PATH)
+            for (const char* p = path; *p; ++p)
+                if (*p == '\\' || *p == '/') base = p + 1;
+        uintptr_t past = 0;
+        const uint32_t fn = g_lifted_function_at ? g_lifted_function_at(uintptr_t(c.Rip), &past) : 0;
+        std::fprintf(stderr, "    %s+0x%llX", base, static_cast<unsigned long long>(c.Rip - uintptr_t(module)));
+        if (fn) std::fprintf(stderr, " (the game's %08X +0x%llX)", fn, static_cast<unsigned long long>(past));
+        std::fputs("\n", stderr);
+        std::fflush(stderr);
+    }
+#endif
+}
+
 // The filter this one replaced: the C runtime's own. A C++ exception nobody
 // caught reaches the filter first, as a Windows exception (Microsoft's code,
 // or GCC's and Clang's "GCC" ones), and it is the runtime's filter that turns
@@ -58,12 +121,11 @@ namespace {
 // here (a filter that returned without it ended the program before
 // std::terminate was reached).
 LPTOP_LEVEL_EXCEPTION_FILTER g_runtime_filter = nullptr;
-std::atomic<bool> g_crashed{false};
 
 LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
     const DWORD code = e->ExceptionRecord->ExceptionCode;
     const bool cpp_exception = code == 0xE06D7363 || (code & 0x20FFFFFF) == 0x20474343;
-    if (!cpp_exception && !g_crashed.exchange(true)) {
+    if (!cpp_exception && claim_report()) {
         // Where, as the module and the offset in it (what a debugger or the
         // build's PDB turns into a function), and for an access violation the
         // address it read or wrote. A stack overflow runs this on the stack's
@@ -84,30 +146,46 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
         }
         const unsigned long long offset = module ? static_cast<unsigned long long>(uintptr_t(at) - uintptr_t(module)) : 0;
         char access[96] = "";
+        // What the code is, for the common ones (a player pasting the line
+        // can't look a number up): the access's kind and address for an
+        // access violation.
+        if (code == EXCEPTION_STACK_OVERFLOW) std::snprintf(access, sizeof access, " (stack overflow)");
+        else if (code == EXCEPTION_INT_DIVIDE_BY_ZERO) std::snprintf(access, sizeof access, " (integer division by zero)");
+        else if (code == EXCEPTION_ILLEGAL_INSTRUCTION) std::snprintf(access, sizeof access, " (illegal instruction)");
+        else if (code == EXCEPTION_IN_PAGE_ERROR) std::snprintf(access, sizeof access, " (a mapped file's page couldn't be read)");
         if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2) {
             const ULONG_PTR kind = e->ExceptionRecord->ExceptionInformation[0];
             std::snprintf(access, sizeof access, " (%s host address %p)", kind == 0 ? "reading" : kind == 1 ? "writing" : "executing",
                           reinterpret_cast<void*>(e->ExceptionRecord->ExceptionInformation[1]));
         }
         say_build_line(stderr);
-        std::fprintf(stderr, "qilin: crashed: exception %08lX%s at %p (%s+0x%llX), thread %lu\n", static_cast<unsigned long>(code),
-                     code == EXCEPTION_STACK_OVERFLOW ? " (stack overflow)" : access, at, name, offset,
-                     static_cast<unsigned long>(GetCurrentThreadId()));
+        static char why[600];  // (not on what is left of the stack)
+        std::snprintf(why, sizeof why, "crashed: exception %08lX%s at %p (%s+0x%llX), thread %lu", static_cast<unsigned long>(code), access,
+                      at, name, offset, static_cast<unsigned long>(GetCurrentThreadId()));
+        std::fprintf(stderr, "qilin: %s\n", why);
         // The game's function the code was in, and the guest's registers.
         char where[512];
         std::fwrite(where, 1, describe_fault(where, sizeof where, uintptr_t(at)), stderr);
         std::fflush(stderr);
         settle_file_work();   // a save the game was writing keeps its history's copy
+        platform::file_writes().wait(std::chrono::seconds(2));  // and settings just changed are written
         std::fflush(stdout);  // the log's last lines: the system ends the process without the C runtime's exit
+        if (code != EXCEPTION_STACK_OVERFLOW) say_calls(*e->ContextRecord);  // (no room for it then)
+        show_stop_reason(why);
     }
     return g_runtime_filter ? g_runtime_filter(e) : EXCEPTION_CONTINUE_SEARCH;
 }
 #else
 // Only what a signal handler may call: the line is put together by hand and
-// written with write(). The handler is taken off as it's entered
-// (SA_RESETHAND), so returning runs the instruction again and the system
-// ends the program as it would have (with its core dump or crash report).
+// written with write(). The default is back as it ends, so returning runs the
+// instruction again and the system ends the program as it would have (with
+// its core dump or crash report). Not before: another thread falling
+// meanwhile must come here and wait, not end this one's report halfway.
 void crashed(int sig, siginfo_t* info, void* context) {
+    if (!claim_report()) {  // a fault in the report itself: what's written stands
+        signal(sig, SIG_DFL);
+        return;
+    }
     [[maybe_unused]] const ssize_t build = write(2, g_build_line, g_build_line_size);
     char line[160] = "\n";  // the build line's end (nothing written before announce_build)
     size_t n = g_build_line_size ? 1 : 0;
@@ -119,7 +197,15 @@ void crashed(int sig, siginfo_t* info, void* context) {
     };
     text("qilin: crashed: signal ");
     hex(static_cast<unsigned>(sig), 2);
-    text(" (hex) at host address ");
+    // Its name, which a player pasting the line can't look up for a number
+    // (SIGBUS is 7 on Linux and 10 on macOS).
+    text(sig == SIGSEGV   ? " (hex, SIGSEGV: a bad memory access)"
+         : sig == SIGBUS  ? " (hex, SIGBUS: a bad memory access)"
+         : sig == SIGILL  ? " (hex, SIGILL: an illegal instruction)"
+         : sig == SIGFPE  ? " (hex, SIGFPE: an arithmetic error)"
+         : sig == SIGTRAP ? " (hex, SIGTRAP: a check of the program's or the system's own)"
+                          : " (hex)");
+    text(" at host address ");
     hex(reinterpret_cast<unsigned long long>(info ? info->si_addr : nullptr), 16);
     text("\n");
     [[maybe_unused]] const ssize_t written = write(2, line, n);
@@ -132,28 +218,79 @@ void crashed(int sig, siginfo_t* info, void* context) {
     // memory and returns: the default taken back here, so the fault, coming
     // again, ends the process instead of coming back here.
     signal(sig, SIG_DFL);
+    if (sig == SIGTRAP) raise(sig);  // (an x86 processor goes on after the trap instead of coming to it again)
 }
 #endif
 
-// An exception nobody caught (a std::filesystem error, no memory): what it
-// says, before the program ends as it would have.
-[[noreturn]] void terminated() {
-    say_build_line(stderr);
+// What to do about the exceptions a computer short of memory brings.
+const char* advice(const std::exception& x) {
+    if (dynamic_cast<const std::bad_alloc*>(&x)) return ": the computer has no memory left for the game. Close other programs, then start it again";
+    if (const auto* s = dynamic_cast<const std::system_error*>(&x); s && s->code() == std::errc::resource_unavailable_try_again)
+        return ": the system can't start another thread, usually for want of memory. Close other programs, then start the game again";
+    return "";
+}
+
+// The last words of a program that ends itself: the exception nobody caught
+// (a std::filesystem error, no memory), if there is one. No allocation here:
+// there may be no memory.
+void last_words(const char* otherwise) {
+    if (!claim_report()) return;  // said already (terminated's abort, or a second failure here)
+    static char why[512];
+    std::snprintf(why, sizeof why, "%s", otherwise);
     if (const std::exception_ptr e = std::current_exception()) {
         try {
             std::rethrow_exception(e);
         } catch (const std::exception& x) {
-            std::fprintf(stderr, "qilin: stopped by an exception nobody caught: %s\n", x.what());
+            std::snprintf(why, sizeof why, "an exception nobody caught: %s%s", x.what(), advice(x));
         } catch (...) {
-            std::fprintf(stderr, "qilin: stopped by an exception nobody caught\n");
+            std::snprintf(why, sizeof why, "an exception nobody caught");
         }
-    } else {
-        std::fprintf(stderr, "qilin: std::terminate was called\n");
     }
-    std::fflush(nullptr);
+    say_build_line(stderr);
+    std::fprintf(stderr, "qilin: stopped by %s\n", why);
+    std::fflush(stdout);
+    std::fflush(stderr);
     settle_file_work();  // a save the game was writing keeps its history's copy
+    platform::file_writes().wait(std::chrono::seconds(2));  // and settings just changed are written
+    show_stop_reason(why);
+}
+
+[[noreturn]] void terminated() {
+    last_words("std::terminate, which was called");
     std::abort();
 }
+
+#if defined(_WIN32)
+// std::abort. Microsoft's runtime keeps std::set_terminate's function for
+// each thread by itself, so an exception on any thread but the first (the
+// renderer's, the mixer's, every guest thread's but the first) went to the
+// default one and the program ended with nothing said. That one aborts, and
+// abort's signal is the whole process's.
+void aborted(int) { last_words("an abort: the program or a library in it gave up"); }
+#else
+// The same as a signal's handler: abort() may be called with any lock held,
+// so nothing here but write().
+void aborted(int) {
+    if (!claim_report()) return;
+    [[maybe_unused]] const ssize_t build = write(2, g_build_line, g_build_line_size);
+    constexpr char kLine[] = "\nqilin: crashed: the program or a library in it gave up (abort)\n";
+    const size_t skip = g_build_line_size ? 0 : 1;
+    [[maybe_unused]] const ssize_t written = write(2, kLine + skip, sizeof kLine - 1 - skip);
+    settle_file_work();
+}
+#endif
+#if defined(_MSC_VER)
+// What Microsoft's C library ends the program over at once, past every
+// filter and signal.
+void __cdecl invalid_parameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    last_words("an invalid argument to the C library (a closed or null file, a size past a buffer)");
+    std::_Exit(3);
+}
+void __cdecl pure_call() {
+    last_words("a pure virtual function's call (an object used while it was made or destroyed)");
+    std::_Exit(3);
+}
+#endif
 
 }  // namespace
 
@@ -174,6 +311,11 @@ void announce_build(const char* title) {
 
 void report_crashes() {
     std::set_terminate(terminated);
+    std::signal(SIGABRT, aborted);
+#if defined(_MSC_VER)
+    (void)_set_invalid_parameter_handler(invalid_parameter);
+    (void)_set_purecall_handler(pure_call);
+#endif
 #if defined(_WIN32)
     const LPTOP_LEVEL_EXCEPTION_FILTER before = SetUnhandledExceptionFilter(crashed);
     if (before != crashed) g_runtime_filter = before;
@@ -182,11 +324,70 @@ void report_crashes() {
     action.sa_sigaction = crashed;
     // On the thread's alternate stack (guard_thread_stack): a stack overflow
     // faults with no room left on the thread's own stack to run the handler.
-    action.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
-    for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(sig, &action, nullptr);
+    // (SIGTRAP: how an ARM processor and Apple's libraries stop at a failed check.)
+    for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) sigaction(sig, &action, nullptr);
+#if !defined(QILIN_IOS)
+    // Whoever read the output gone (the launcher, a terminal's `| tee`): the
+    // line is lost, not the game with its unsaved progress.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 #endif
     guard_thread_stack();
+}
+
+bool stderr_seen() {
+#if defined(_WIN32)
+    const HANDLE out = GetStdHandle(STD_ERROR_HANDLE);
+    if (!out || out == INVALID_HANDLE_VALUE) return false;
+    DWORD mode = 0;
+    if (!GetConsoleMode(out, &mode)) return true;  // a file, a pipe, or thrown away on purpose
+    DWORD processes[2] = {};
+    return GetConsoleProcessList(processes, 2) > 1;
+#else
+    return true;
+#endif
+}
+
+#if defined(_WIN32)
+namespace {
+DWORD WINAPI stop_box(void* why) {
+    g_box_up = true;
+    // Not owned by the game's window, whose thread may be the one stopping
+    // or be waiting for it; above it, as it may fill the screen.
+    const auto wide = [](const std::string& s) {
+        std::wstring w(size_t(std::max(MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0), 0)), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), int(w.size()));
+        return w;
+    };
+    std::string text = static_cast<const char*>(why);
+    text += "\n\nThis version: ";
+    text += g_build_line;
+    MessageBoxW(nullptr, wide(text).c_str(), L"The game has stopped", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    return 0;
+}
+}  // namespace
+#endif
+
+void show_stop_reason(const char* why) {
+#if defined(_WIN32)
+    if (stderr_seen()) return;
+    // One box: another thread that stops meanwhile waits for the first to
+    // end the process, rather than ending it under the box.
+    static std::atomic<bool> shown{false};
+    if (shown.exchange(true)) Sleep(INFINITE);
+    // On a thread of its own: a box on the window's thread would run the
+    // window's messages, and with them the renderer that has just failed.
+    if (const HANDLE box = CreateThread(nullptr, 0, stop_box, const_cast<char*>(why), 0, nullptr)) {
+        // (A thread can't start while the one that failed holds the system's
+        // loader lock: then there's no box, and the game ends without it.)
+        if (WaitForSingleObject(box, 5000) == WAIT_TIMEOUT && g_box_up) WaitForSingleObject(box, INFINITE);
+        CloseHandle(box);
+    }
+#else
+    (void)why;
+#endif
 }
 
 void guard_thread_stack() {

@@ -28,6 +28,7 @@ struct Config {
     uint32_t scale_x = 1, scale_y = 1;
     bool depth_stencil = true;           // a 24-bit depth, 8-bit stencil buffer
     int gpu = -1;                        // index among the Vulkan devices; -1 picks the best one
+    std::string card;                    // with gpu -1: the one of this name (card_choice.hpp), where it can draw; empty: the best one
     bool validation = false;             // Vulkan validation layers, if installed (also QILIN_VK_VALIDATION=1)
     // Where compiled pipelines are kept between runs (Vulkan's pipeline
     // cache, saved as the driver gives it); empty for none.
@@ -202,6 +203,8 @@ public:
     virtual ~Renderer() = default;
 
     virtual const std::string& device_name() const = 0;  // "NVIDIA GeForce …", "llvmpipe (LLVM …)"
+    // The graphics cards that can draw the game, by the names Config::card takes (none for one that draws on the processor).
+    virtual const std::vector<std::string>& cards() const = 0;
     virtual const Config& config() const = 0;
 
     // Clears the back buffer and/or the depth and stencil buffers: all of
@@ -390,6 +393,17 @@ public:
     virtual void set_resolution_scale(uint32_t x, uint32_t y) = 0;
     virtual uint32_t resolution_scale_x() const = 0;
     virtual uint32_t resolution_scale_y() const = 0;
+    // What was asked for and the graphics card couldn't give: the settings
+    // menu says so beside each, or it would name what isn't running. The
+    // options stay off until the renderer is made again.
+    struct Refusals {
+        enum class Why : uint8_t { No, Memory, Device };  // running (or never tried), no memory for it, not to be had on this device
+        Why smaa = Why::No, fsr = Why::No, fsr3 = Why::No, fsr3_fg = Why::No;
+        uint32_t scale_x = 0, scale_y = 0;  // the render resolution asked for where less is in use (0: what was asked for is)
+        Why scale = Why::No;                // Device: larger than its images can be
+        bool operator==(const Refusals&) const = default;
+    };
+    virtual Refusals refusals() const = 0;
 
     // For make_threaded, before its render thread starts: from then on
     // arena_alloc and arena_attribute may be called on one thread while

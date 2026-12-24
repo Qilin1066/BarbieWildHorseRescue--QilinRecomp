@@ -1,6 +1,8 @@
 #include "host.hpp"
 #include "build_line.hpp"
 #include "clock.hpp"
+#include "short_memory.hpp"
+#include "stop_notice.hpp"
 #include "strf.hpp"
 
 #include <atomic>
@@ -268,7 +270,23 @@ void set_memory_map(MemoryMap m) { g_map = m; }
 
 void set_regions(std::vector<Region> r) { regions() = std::move(r); }
 void set_current(rt::Context* c) { g_current = c; }
-void at_stop(void (*action)()) { g_at_stop.store(action); }
+namespace {
+void stop_notice(const char* why) {
+    // The files the game wrote, closed, and the save history's copies still
+    // queued, written: a save the game has just begun rewriting is otherwise
+    // lost with its copy (kernel_io.cpp's Closer). For two seconds at most:
+    // the thread that stops may be the one that does that work.
+    settle_file_work();
+    // (Once: the action itself, or another thread meanwhile, may stop too.)
+    if (const auto action = g_at_stop.exchange(nullptr)) action();
+    show_stop_reason(why);
+}
+}  // namespace
+
+void at_stop(void (*action)()) {
+    g_at_stop.store(action);
+    g_stop_notice.store(action ? stop_notice : nullptr);
+}
 rt::Context* current_context() { return g_current; }
 
 namespace {
@@ -344,7 +362,10 @@ namespace {
 std::atomic<uint64_t> g_frames_shown{0};
 }
 uint64_t frames_shown() { return g_frames_shown.load(std::memory_order_relaxed); }
-void frame_shown() { g_frames_shown.fetch_add(1, std::memory_order_relaxed); }
+void frame_shown() {
+    g_frames_shown.fetch_add(1, std::memory_order_relaxed);
+    renew_reserve();
+}
 
 int xdk_ret_bytes(std::string_view name) {
     struct Pops {
@@ -450,14 +471,8 @@ void mmio_write32(uint32_t addr, uint32_t value, uint32_t at) {
     // Shown too: nobody sees an app's output (the log has the rest).
     platform::ios::show_fatal(strf("The game reached something this port doesn't do yet (at %08X): %s", guest_addr, why).c_str());
 #endif
-    // The files the game wrote, closed, and the save history's copies still
-    // queued, written: a save the game has just begun rewriting is otherwise
-    // lost with its copy (kernel_io.cpp's Closer).
-    host::finish_file_work();
-    // The controllers' motors stopped: a stop in the middle of a rumble left
-    // them going until the controller was switched off. (Once: the action
-    // itself, or another thread meanwhile, may stop too.)
-    if (const auto action = host::g_at_stop.exchange(nullptr)) action();
+    host::finish_file_work();  // (without a window too, where there's no notice)
+    notify_stop(strf("The game stopped at %08X: %s", guest_addr, why).c_str());
     std::_Exit(3);  // other guest threads may be blocked: no static destructors
 }
 

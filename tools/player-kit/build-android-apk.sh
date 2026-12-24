@@ -68,6 +68,12 @@ build_apk() {
         -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@")
 }
 
+# The app's save backup, tried here without a device.
+mkdir "$stage/java" "$stage/saves"
+"${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -d "$stage/java" "$(find "$here/android/app/src/main/java" -name SaveBackup.java)" \
+    "$root/tools/tests/android/SaveBackupTest.java"
+"${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$stage/java" io.github.qilin1066.wildhorserescue.SaveBackupTest "$stage/saves"
+
 build_apk arm64-v8a "$DEVICE_ZIG" assembleRelease
 apks=$stage/project-arm64-v8a/app/build/outputs/apk
 release=$apks/release/app-release.apk
