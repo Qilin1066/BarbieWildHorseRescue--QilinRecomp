@@ -1675,7 +1675,10 @@ Blocking::Blocking() {
     Thread* me = t_self;
     if (!me || !started() || clock::is_virtual()) return;
     std::lock_guard lk(s().mu);
-    if (s().current != me || irql() >= kDispatchLevel) return;
+    // (A DPC's routine on this thread, at DISPATCH_LEVEL, or one that
+    // lowered it: given up now the processor would never come back, as
+    // nothing is dispatched while DPCs run.)
+    if (s().current != me || s().dpc_running || irql() >= kDispatchLevel) return;
     me->exception_list = ld(mc(), kpcr());
     me->irql = irql();
     me->running = false;
@@ -1696,6 +1699,20 @@ void Blocking::end() {
     make_ready(me);  // (suspended meanwhile: NtResumeThread readies it)
     me->cv.wait(lk, [&] { return me->running; });
     set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
+}
+
+std::unique_lock<std::mutex> lock_without_processor(std::mutex& m) {
+    std::unique_lock lock(m, std::defer_lock);
+    // (Tried again with the processor back: another may have taken it first.)
+    while (!lock.try_lock()) {
+        Blocking wait;
+        if (!wait.released()) {
+            lock.lock();
+            break;
+        }
+        const std::lock_guard let_go(m);  // until its holder lets it go (then the processor is taken back)
+    }
+    return lock;
 }
 
 void set_event(uint32_t event, int increment) {

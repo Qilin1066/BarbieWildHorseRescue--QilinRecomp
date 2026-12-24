@@ -42,19 +42,24 @@ public:
     // An active stream accepts repeated requests only for the same configuration.
     bool start(uint32_t rate, uint32_t channels, const std::string& device = {});
     // Another device or layout (as start's) from now on, for the settings
-    // menu: opened at once, the old one playing until it has; retried during
-    // mixing if it can't be. Not while a push is under way on another thread.
+    // menu: asked for here, opened by the next maintain (on the mixer's
+    // thread, outside DirectSound's lock), the old one playing until it has;
+    // retried during mixing if it can't be. Any thread.
     void select_device(const std::string& device);
     void select_channels(uint32_t channels);
     // The playback devices' names, for the settings menu.
     static std::vector<std::string> playback_devices();
     ~AudioOut();
 
-    // Interleaved float frames, in the channel order given to start().
-    // No device work: frames without a device are dropped (maintain).
-    void push(const float* frames, uint32_t count);
-    // The device's upkeep, while mixing: a retry after a failure (each
-    // second) and the selected device's check (unplugged, or back). It can
+    // Interleaved float frames of `channels` channels (channels(), read
+    // when they were mixed), in the channel order given to start(). No
+    // device work: frames without a device are dropped (maintain), and so
+    // are frames mixed for a layout the device no longer has (the menu's
+    // change took effect between the mix and the push).
+    void push(const float* frames, uint32_t count, uint32_t channels);
+    // The device's upkeep, while mixing: the menu's device or layout, a
+    // retry after a failure (each second) and the selected device's check
+    // (unplugged, or back). It can
     // take as long as opening a device, so DirectSound calls it outside its
     // lock: push, on another thread meanwhile, goes on to the old stream
     // until the new one has opened. One call at a time; another returns.
@@ -80,17 +85,17 @@ public:
     uint64_t dropped() const;
 
 private:
-    bool open(bool auto_layout);
+    bool open(bool auto_layout, uint32_t channels);
     void reopen();
-    bool open_device(uint32_t id, bool auto_layout);
+    bool open_device(uint32_t id, bool auto_layout, uint32_t channels);
     void close_device();
     void failed();
     int queued_frames_locked() const;
     void install(::SDL_AudioStream* stream, uint32_t id, uint32_t channels);
-    // device_mu_: the device's work (start, select_*, maintain), held for
-    // all of it; mu_: what push uses too (the stream, the trim, the counts,
-    // the failure's state), held only briefly by the device's work, never
-    // across opening a device. Fields the device's work alone writes, with
+    // device_mu_: the device's work (start, maintain), held for all of it;
+    // mu_: what push and select_* use too (the stream, the trim, the counts,
+    // the failure's state, the menu's requests), held only briefly by the
+    // device's work, never across opening a device. Fields the device's work alone writes, with
     // both held where push reads them, are read under either.
     std::mutex device_mu_;
     mutable std::mutex mu_;
@@ -104,8 +109,14 @@ private:
     std::string device_;
     ::SDL_AudioStream* stream_ = nullptr;
     uint32_t rate_ = 0;
-    std::atomic<uint32_t> channels_{0};  // changed by start and select_channels only (under DirectSound's lock)
+    // The layout of the stream that plays (install, with it), or the one
+    // the next opens with; push takes only frames mixed for it.
+    std::atomic<uint32_t> channels_{0};
     uint32_t asked_channels_ = 0;  // 0: the device's own
+    // The menu's selections not yet taken up by maintain (mu_).
+    bool device_requested_ = false, channels_requested_ = false;
+    std::string requested_device_;
+    uint32_t requested_channels_ = 0;
     uint32_t target_frames_ = 0;  // the cushion held queued
     float ratio_ = 1.0f;
     uint64_t pushed_ = 0, dropped_ = 0;

@@ -231,13 +231,15 @@ bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
 namespace {
 // The load folder's replacements by name: regular files, recursively. For
 // duplicate names, a stable relative-path order independent of the
-// directory enumeration's. (On the worker.)
-std::unordered_map<std::string, std::filesystem::path> index_folder(const std::filesystem::path& load) {
+// directory enumeration's. (On the worker.) Given up when `stop` is set: a
+// quit, or a reload that makes it obsolete, doesn't wait for a whole pack.
+std::unordered_map<std::string, std::filesystem::path> index_folder(const std::filesystem::path& load, const std::atomic<bool>& stop) {
     std::unordered_map<std::string, std::filesystem::path> found;
     std::error_code ec;
     if (!std::filesystem::is_directory(load, ec)) return found;
     for (auto it = std::filesystem::recursive_directory_iterator(load, std::filesystem::directory_options::skip_permission_denied, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (stop.load(std::memory_order_relaxed)) return {};
         std::error_code entry_error;
         if (!it->is_regular_file(entry_error)) continue;
         uint32_t w = 0, h = 0;
@@ -267,6 +269,7 @@ TexturePacks::~TexturePacks() {
         // Finish requested dumps before joining; obsolete loads need no shutdown I/O.
         std::erase_if(queue_, [](const Job& job) { return !job.save; });
         stop_ = true;
+        cancel_index_ = true;
     }
     work_.notify_all();
     thread_.join();
@@ -326,6 +329,7 @@ bool TexturePacks::update() {
                 {
                     const std::lock_guard jobs(m_);
                     indexed_ready_ = false;
+                    cancel_index_ = true;  // an earlier reload's, still under way (cleared when this one starts)
                     queue_.push_front(Job{generation_, {}, load_, false, false, 0, 0, {}, true});
                 }
                 work_.notify_one();
@@ -450,9 +454,10 @@ void TexturePacks::run() {
             job = std::move(queue_.front());
             queue_.pop_front();
             busy_ = true;
+            if (job.index && !stop_) cancel_index_ = false;
         }
         if (job.index) {
-            auto found = index_folder(job.file);
+            auto found = index_folder(job.file, cancel_index_);
             const std::lock_guard lock(m_);
             indexed_ = std::move(found);
             indexed_generation_ = job.generation;

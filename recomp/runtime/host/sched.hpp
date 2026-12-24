@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <initializer_list>
+#include <mutex>
 
 #include "guest.hpp"
 
@@ -78,6 +79,16 @@ public:
 private:
     bool released_ = false;
 };
+
+// A lock that a thread may hold while it has given the processor up (the
+// I/O manager's, held through a file's host read), taken by a guest thread
+// without holding the processor while it waits: the others run meanwhile.
+// It waits in Blocking until the lock is free, takes the processor back and
+// tries again, so it never holds the lock while it waits for the processor
+// (the thread running then may be waiting for the lock). Where Blocking
+// keeps the processor (virtual time, DISPATCH_LEVEL, off a guest thread),
+// a plain lock.
+std::unique_lock<std::mutex> lock_without_processor(std::mutex& m);
 
 // Sets a KEVENT in guest memory from runtime code (a DirectSound packet's
 // completion event, a critical section's hand-over, an I/O's completion),

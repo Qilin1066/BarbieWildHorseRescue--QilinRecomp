@@ -342,10 +342,10 @@ int main() {
         SDL_Delay(1100);
         // push does no device work (it runs under DirectSound's lock): its
         // frames are dropped until maintain has opened the device again.
-        output.push(samples, 480);
+        output.push(samples, 480, 2);
         CHECK(output.pushed() == 0 && output.dropped() == 480 && output.queued_frames() < 0);
         output.maintain();
-        output.push(samples, 480);
+        output.push(samples, 480, 2);
         CHECK(output.channels() == 2 && output.pushed() == 480 && output.queued_frames() >= 0);
         // A one-second mixer catch-up retains its newest 60 ms, not the
         // earliest frames that happen to fill the old output queue first.
@@ -353,12 +353,12 @@ int main() {
         output.prepare_catch_up(48000);
         const std::vector<float> catch_up(48000 * 2, 0.25f);
         for (uint32_t at = 0; at < 48000; at += 256)
-            output.push(catch_up.data() + at * 2, std::min(256u, 48000 - at));
+            output.push(catch_up.data() + at * 2, std::min(256u, 48000 - at), 2);
         CHECK(output.pushed() - pushed == 2880);
         CHECK(output.dropped() - dropped >= 45120);
         CHECK(output.queued_frames() >= 0 && output.queued_frames() <= 2880);
         output.prepare_catch_up(480);
-        output.push(samples, 480);
+        output.push(samples, 480, 2);
         CHECK(output.pushed() - pushed == 3360);
         // Once the queue has played out, prime() puts the cushion back
         // (silence, not counted as pushed); a full queue is left alone.
@@ -367,6 +367,23 @@ int main() {
         CHECK(output.queued_frames() >= 1800 && output.queued_frames() <= 2880);
         output.prime();
         CHECK(output.queued_frames() <= 2880 && output.pushed() - pushed == 3360);
+        // The menu's layout: only noted (the caller holds DirectSound's
+        // lock), opened by maintain. Frames mixed for the old layout and
+        // pushed after are dropped, not read as the new one's.
+        output.select_channels(6);
+        CHECK(output.channels() == 2);
+        output.push(samples, 480, 2);
+        CHECK(output.pushed() - pushed == 3840);
+        output.maintain();
+        CHECK(output.channels() == 6);
+        const uint64_t dropped_before = output.dropped();
+        output.push(samples, 480, 2);
+        CHECK(output.dropped() - dropped_before == 480 && output.pushed() - pushed == 3840);
+        output.push(samples, 160, 6);
+        CHECK(output.pushed() - pushed == 4000);
+        output.select_channels(5);  // not a layout: ignored
+        output.maintain();
+        CHECK(output.channels() == 6);
     }
     CHECK(!SDL_WasInit(SDL_INIT_AUDIO));
     if (failures) return 1;

@@ -13,6 +13,7 @@
 // that can't be read is said in the log and the game's own texture drawn.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -132,6 +133,8 @@ private:
     std::unordered_map<std::string, std::filesystem::path> indexed_;
     uint64_t indexed_generation_ = 0;
     bool indexed_ready_ = false;
+    // An index under way given up: the program ending, or a newer reload's queued.
+    std::atomic<bool> cancel_index_{false};
     bool stop_ = false, busy_ = false;
     std::thread thread_;  // last: it starts once the rest is made
 };

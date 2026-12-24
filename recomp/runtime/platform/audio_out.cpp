@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace qilin::platform {
@@ -85,20 +86,21 @@ bool AudioOut::start(uint32_t rate, uint32_t channels, const std::string& device
         rejected_device_id_ = 0;
         discard_ = 0;
     }
-    return open(channels == 0);
+    return open(channels == 0, channels_);
 }
 
+// Only noted: the menu's thread doesn't wait for a device to open, nor for
+// a maintain under way (device_mu_), which DirectSound's lock was held across.
 void AudioOut::select_device(const std::string& device) {
-    const std::lock_guard work(device_mu_);
-    if (!rate_ || device == device_) return;
-    device_ = device;
-    reopen();
+    const std::lock_guard lock(mu_);
+    requested_device_ = device;
+    device_requested_ = true;
 }
 void AudioOut::select_channels(uint32_t channels) {
-    const std::lock_guard work(device_mu_);
-    if (!rate_ || channels == asked_channels_ || (channels != 0 && channels != 2 && channels != 6)) return;
-    asked_channels_ = channels;
-    reopen();
+    if (channels != 0 && channels != 2 && channels != 6) return;
+    const std::lock_guard lock(mu_);
+    requested_channels_ = channels;
+    channels_requested_ = true;
 }
 void AudioOut::reopen() {
     // What earlier failures led to is no guide to what was chosen now.
@@ -109,17 +111,21 @@ void AudioOut::reopen() {
         discard_ = 0;
     }
     retrying_quietly_ = false;
+    // The layout changes with the stream that has it (install): push, on
+    // the mixer's thread meanwhile, goes on giving the old stream its frames.
     const uint32_t playing = channels_;
-    if (asked_channels_) channels_ = asked_channels_;
-    if (open(asked_channels_ == 0)) return;
-    // Nothing opened: the old stream takes only the old layout's frames.
-    if (channels_ != playing) {
+    const uint32_t want = asked_channels_ ? asked_channels_ : playing;
+    if (open(asked_channels_ == 0, want)) return;
+    // Nothing opened: the old stream takes only the old layout's frames;
+    // for another layout it's closed, and the mix and the retries are the new one's.
+    if (want != playing) {
         const std::lock_guard lock(mu_);
         close_device();
+        channels_ = want;
     }
 }
 
-bool AudioOut::open(bool auto_layout) {
+bool AudioOut::open(bool auto_layout, uint32_t layout) {
     // After an active named device fails, give the default one recovery attempt
     // before trying the selected one again. An open failure also tries the default.
     bool try_default_first;
@@ -139,11 +145,11 @@ bool AudioOut::open(bool auto_layout) {
         audio_initialized_ = true;
     }
     const SDL_AudioDeviceID system_default = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-    if (try_default_first && open_device(system_default, auto_layout)) return true;
+    if (try_default_first && open_device(system_default, auto_layout, layout)) return true;
     if (!device_.empty()) {
         const SDL_AudioDeviceID id = find_playback_device(device_);
         if (id) {
-            if (open_device(id, auto_layout)) return true;
+            if (open_device(id, auto_layout, layout)) return true;
             const std::lock_guard lock(mu_);
             rejected_device_id_ = id;
         }
@@ -151,7 +157,7 @@ bool AudioOut::open(bool auto_layout) {
             std::printf("qilin_run: the selected sound device (%s) is unavailable; trying the system's default\n",
                         device_.c_str());
     }
-    if (!try_default_first && open_device(system_default, auto_layout)) return true;
+    if (!try_default_first && open_device(system_default, auto_layout, layout)) return true;
     // With no device to play on (unplugged, or the sound service stopped),
     // the retries every second would log the same failure each time.
     if (!retrying_quietly_) std::printf("qilin_run: no sound device yet; still trying every second\n");
@@ -159,10 +165,10 @@ bool AudioOut::open(bool auto_layout) {
     return false;
 }
 
-bool AudioOut::open_device(uint32_t id, bool auto_layout) {
+bool AudioOut::open_device(uint32_t id, bool auto_layout, uint32_t layout) {
     // Once the mixer has produced frames, a reopened device must accept the
     // same layout, even when the new physical device has a different layout.
-    uint32_t channels = channels_;
+    uint32_t channels = layout;
     SDL_AudioSpec dev{};
     const bool known = SDL_GetAudioDeviceFormat(id, &dev, nullptr);
     if (auto_layout) channels = known && dev.channels >= 6 ? 6 : 2;
@@ -290,6 +296,18 @@ void AudioOut::prepare_catch_up(uint64_t frames) {
 void AudioOut::maintain() {
     const std::unique_lock work(device_mu_, std::try_to_lock);
     if (!work.owns_lock() || !rate_) return;
+    // The menu's selections first: the device or layout it chose opened now.
+    bool reselect = false;
+    {
+        const std::lock_guard lock(mu_);
+        if (std::exchange(device_requested_, false) && requested_device_ != device_) device_ = requested_device_, reselect = true;
+        if (std::exchange(channels_requested_, false) && requested_channels_ != asked_channels_)
+            asked_channels_ = requested_channels_, reselect = true;
+    }
+    if (reselect) {
+        reopen();
+        return;
+    }
     const uint64_t now = SDL_GetTicks();
     bool retry = false, check = false;
     {
@@ -298,7 +316,7 @@ void AudioOut::maintain() {
         check = stream_ && !device_.empty() && now >= next_device_check_;
     }
     if (retry) {
-        open(false);
+        open(false, channels_);
         return;
     }
     if (!check) return;
@@ -324,16 +342,16 @@ void AudioOut::maintain() {
         if (!id) rejected_device_id_ = 0;
         rejected = rejected_device_id_;
     }
-    if (id && id != rejected && !open_device(id, false)) {
+    if (id && id != rejected && !open_device(id, false, channels_)) {
         const std::lock_guard lock(mu_);
         rejected_device_id_ = id;
     }
 }
 
-void AudioOut::push(const float* frames, uint32_t count) {
+void AudioOut::push(const float* frames, uint32_t count, uint32_t channels) {
     if (!count) return;
     const std::lock_guard lock(mu_);
-    if (!frames) {
+    if (!frames || channels != channels_) {
         discard_ -= std::min<uint64_t>(discard_, count);
         dropped_ += count;
         return;

@@ -1462,6 +1462,18 @@ int main() {
             CHECK(packs.replacement(name, false) == nullptr);
             packs.wait_idle();
             CHECK(!packs.update() && !packs.ready(name) && packs.replacement(name, false) == nullptr);
+            // Two reloads, the second before the first's index is taken up:
+            // only the newer index is (the older dropped, or given up).
+            const uint64_t before = packs.generation();
+            packs.reload();
+            CHECK(packs.update() && packs.generation() == before + 1);
+            packs.reload();
+            CHECK(packs.update() && !packs.has(name) && packs.generation() == before + 2);
+            packs.wait_idle();
+            CHECK(packs.update() && packs.has(name) && packs.generation() == before + 3);
+            CHECK(!packs.update());
+            packs.reload();
+            CHECK(packs.update());  // and the program ending with an index queued or under way
         }
         std::filesystem::remove_all(dir, ec);
     }

@@ -137,9 +137,12 @@ void rename_held(const fs::path& from, const fs::path& to, std::error_code& ec) 
 // save that just isn't there later) gives a player asking for help nothing
 // to pass on. By its name on the console's disk, which holds no profile path.
 void note_failure(const std::string& object, const char* act, const std::string& why) {
-    static std::mutex mutex;
-    static std::set<std::string> said;
-    const std::lock_guard lock(mutex);
+    // Never destroyed: a read or write that gave the processor up may fail
+    // after the guest has ended the program (std::exit).
+    static auto* mutex = new std::mutex;
+    static auto* said_once = new std::set<std::string>;
+    std::set<std::string>& said = *said_once;
+    const std::lock_guard lock(*mutex);
     if (said.size() < 200 && said.insert(std::string(act) + "|" + object).second)
         std::fprintf(stderr, "qilin: %s %s failed: %s\n", act, object.c_str(), why.c_str());
 }
@@ -1185,7 +1188,7 @@ void transfer(rt::Context& c, bool write, const char* fn) {
     }
     if (event_object) st(c, event_object + 4, 0);  // Record acceptance only after validating the file request.
     uint32_t done = 0, status = kSuccess;
-    std::optional<sched::Blocking> blocking;  // a file read's host read, without the processor
+    std::optional<sched::Blocking> blocking;  // the host read or write, without the processor
     if (write) {
         // After a failed write the handle's writes fail on (the file is in a
         // state the guest doesn't know); before its first, a save's history.
@@ -1195,6 +1198,11 @@ void transfer(rt::Context& c, bool write, const char* fn) {
             if (status) note_failure(h->object, "keeping the save history's copy of", "the file is left unchanged");
         }
         if (!status) {
+            // The host's write without the processor, as a read's (a save:
+            // the system's cache, or the disk itself when that is full). The
+            // save history's copy above stays on the processor: it queues
+            // work for the closer, which the program's end takes down.
+            if (len) blocking.emplace();
             errno = 0;
             if (file_io::write(*h->file, off, reinterpret_cast<const char*>(c.mem + buf), len)) {
                 done = len;
@@ -1252,7 +1260,7 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         }
     }
     if (status == kSuccess) h->position = off + done;
-    // Done with the handle. A read that gave the processor up lets the lock
+    // Done with the handle. A transfer that gave the processor up lets the lock
     // go before it waits for the processor again: the thread running now may
     // be waiting for the lock. The completion (status block, event, APC, the
     // return) then comes on the processor, as before.
@@ -1890,7 +1898,9 @@ struct IoFn {
 };
 template <HleFn F>
 void serialised(rt::Context& c) {
-    std::unique_lock lock(io_lock());
+    // A read holding the lock without the processor: this call waits for it
+    // without the processor too, so the game's other threads run meanwhile.
+    std::unique_lock lock = sched::lock_without_processor(io_lock());
     t_io_lock = &lock;
     F(c);
     t_io_lock = nullptr;

@@ -2,7 +2,9 @@
 // on virtual time, where it never gives the processor up): a guest thread in
 // a host call lets another of its priority run, has the processor back with
 // the disk's priority increment after, and a file read through it completes
-// as before (its bytes, status block, event and file position).
+// as before (its bytes, status block, event and file position), as does a
+// save's write; a lock held by a thread without the processor is waited
+// for without it too.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -13,6 +15,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -30,8 +33,9 @@ int failures = 0;
         }                                                                                \
     } while (0)
 
-constexpr uint32_t kWorker = 0x12340000;  // a made-up start routine: the call below stands in for it
-std::atomic<bool> g_worker_ran{false};
+// Made-up start routines: the call below stands in for them. Each notes it ran.
+constexpr uint32_t kWorker = 0x12340000, kLockWorker = 0x12340010, kWriteWorker = 0x12340020, kReadWorker = 0x12340030;
+std::atomic<bool> g_worker_ran{false}, g_lock_worker_ran{false}, g_write_worker_ran{false}, g_read_worker_ran{false};
 
 struct Guest {
     std::unique_ptr<uint8_t[]> ram = std::make_unique<uint8_t[]>(0x100000);
@@ -103,6 +107,9 @@ int main() {
     }
     host::sched::init_main(g.c, map.kthread(), [](rt::Context&, uint32_t fn, std::initializer_list<uint32_t>) {
         if (fn == kWorker) g_worker_ran = true;
+        if (fn == kLockWorker) g_lock_worker_ran = true;
+        if (fn == kWriteWorker) g_write_worker_ran = true;
+        if (fn == kReadWorker) g_read_worker_ran = true;
     });
     const rt::Mem mem{g.c.mem, g.c.mem_size};
     const uint32_t out = g.alloc(4), immediate = g.alloc(8);
@@ -135,6 +142,31 @@ int main() {
     }
     CHECK(g.call("NtWaitForSingleObject", {worker, 0, immediate}) == 0);  // the worker ended
 
+    // A lock that a thread without the processor holds (the I/O lock, held
+    // through a host read): waited for without the processor, so a thread
+    // that is ready runs meanwhile; then the lock is taken, the processor back.
+    {
+        std::mutex m;
+        std::atomic<bool> held{false};
+        std::thread holder([&] {
+            const std::lock_guard hold(m);
+            held = true;
+            for (int k = 0; k < 400 && !g_lock_worker_ran; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        });
+        while (!held) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, kLockWorker, 0, 0, 0, 0}) == 0);
+        const uint32_t lock_worker = g.u32(out);
+        {
+            std::unique_lock taken = host::sched::lock_without_processor(m);
+            CHECK(taken.owns_lock() && g_lock_worker_ran);
+        }
+        holder.join();
+        CHECK(g.call("NtWaitForSingleObject", {lock_worker, 0, immediate}) == 0);
+        // Uncontended: taken at once, nothing given up.
+        std::unique_lock free_lock = host::sched::lock_without_processor(m);
+        CHECK(free_lock.owns_lock());
+    }
+
     // A file read that gives the processor up completes as before: its
     // bytes, its status block, its event set again, the file position on.
     constexpr uint32_t kDos = 0xFFFFFFFD;  // ObDosDevicesDirectory()
@@ -146,13 +178,40 @@ int main() {
     const uint32_t event = g.u32(out);
     std::memset(g.ram.get() + off, 0, 8);
     std::memcpy(g.ram.get() + off, "\x04", 1);
+    CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, kReadWorker, 0, 0, 0, 0}) == 0);
+    const uint32_t read_worker = g.u32(out);
     CHECK(g.call("NtReadFile", {file, event, 0, 0, iosb, buf, 6, off}) == 0);
     CHECK(g.u32(iosb) == 0 && g.u32(iosb + 4) == 6 && std::memcmp(g.ram.get() + buf, "456789", 6) == 0);
+    CHECK(g_read_worker_ran);  // it ran during the host read
+    CHECK(g.call("NtWaitForSingleObject", {read_worker, 0, immediate}) == 0);
     CHECK(g.call("NtWaitForSingleObject", {event, 0, immediate}) == 0);
     CHECK(g.call("NtReadFile", {file, 0, 0, 0, iosb, buf, 32, 0}) == 0);  // from the file position
     CHECK(g.u32(iosb + 4) == 6 && std::memcmp(g.ram.get() + buf, "abcdef", 6) == 0);
     CHECK(g.call("NtReadFile", {file, 0, 0, 0, iosb, buf, 32, 0}) == 0xC0000011);  // STATUS_END_OF_FILE
     CHECK(g.call("NtClose", {file}) == 0 && g.call("NtClose", {event}) == 0);
+
+    // A save's write gives the processor up too, and completes as before:
+    // the bytes on the disk, the status block, the file position on, the
+    // save history's copy of what it replaced.
+    fs::create_directories(root / "hdd" / "partition1", ec);
+    std::ofstream(root / "hdd" / "partition1" / "save.dat", std::ios::binary) << "old";
+    CHECK(g.call("NtCreateFile", {out, 0xC0100000, g.attributes("\\Device\\Harddisk0\\Partition1\\save.dat", 0), iosb, 0, 0x80, 0, 3, 0x60}) == 0);
+    const uint32_t save = g.u32(out);
+    std::memcpy(g.ram.get() + buf, "new save", 8);
+    CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, kWriteWorker, 0, 0, 0, 0}) == 0);
+    const uint32_t write_worker = g.u32(out);
+    CHECK(g.call("NtWriteFile", {save, 0, 0, 0, iosb, buf, 8, 0}) == 0);
+    CHECK(g.u32(iosb) == 0 && g.u32(iosb + 4) == 8);
+    CHECK(g_write_worker_ran);  // it ran during the host write
+    CHECK(g.call("NtWaitForSingleObject", {write_worker, 0, immediate}) == 0);
+    CHECK(g.call("NtWriteFile", {save, 0, 0, 0, iosb, buf, 4, 0}) == 0);  // at the file position: after the first
+    CHECK(g.call("NtClose", {save}) == 0);
+    host::finish_file_work();
+    std::string written, kept;
+    std::getline(std::ifstream(root / "hdd" / "partition1" / "save.dat", std::ios::binary), written);
+    std::getline(std::ifstream(root / "hdd" / "save-history" / "partition1" / "save.dat" / "1.bin", std::ios::binary), kept);
+    CHECK(written == "new savenew ");
+    CHECK(kept == "old");
 
     fs::remove_all(root, ec);
     if (!failures) std::printf("sched blocking tests passed\n");

@@ -387,10 +387,10 @@ void mix_block(DirectSound& d, uint32_t n) {
             o[0] = fl[i], o[1] = fr[i], o[2] = fc[i], o[3] = lfe[i], o[4] = bl[i], o[5] = br[i];
         }
         d.gain.process(d.speakers.data(), n, 6, d.volume);
-        d.out->push(d.speakers.data(), n);
+        d.out->push(d.speakers.data(), n, 6);
     } else if (d.out) {
         d.gain.process(d.stereo.data(), n, 2, d.volume);
-        d.out->push(d.stereo.data(), n);
+        d.out->push(d.stereo.data(), n, 2);
     }
 }
 
@@ -1810,8 +1810,8 @@ void pause_audio(bool paused) {
         d.paused = true;
         // Down to silence over a few milliseconds, not cut off mid-wave.
         if (d.out)
-            if (const std::vector<float>& tail = d.gain.stop(); tail.size() == size_t(audio::OutputGain::kRamp) * d.out->channels())
-                d.out->push(tail.data(), audio::OutputGain::kRamp);
+            if (const std::vector<float>& tail = d.gain.stop(); !tail.empty() && tail.size() % audio::OutputGain::kRamp == 0)
+                d.out->push(tail.data(), audio::OutputGain::kRamp, uint32_t(tail.size() / audio::OutputGain::kRamp));
     } else {
         d.epoch += host::clock::now() - d.paused_at;
         d.paused = false;
@@ -1819,15 +1819,34 @@ void pause_audio(bool paused) {
     }
 }
 
-// The sound's device or layout changed in the settings menu: opened again at
-// once (under the mixer's lock: a block is mixed whole for one layout).
+// The sound's device or layout changed in the settings menu: asked for
+// here and opened by the mixer thread's next upkeep (AudioOut::maintain),
+// outside the mixer's lock. Opening a device takes as long as the system's
+// sound service, and every DirectSound call of the game waited for it, and
+// for an upkeep already under way. A block mixed for the old layout and
+// pushed after the change is dropped (AudioOut::push). Without a mixer
+// thread (virtual time, or before DirectSoundCreate) the upkeep is here,
+// still outside the lock.
+namespace {
+template <class Select>
+void select_audio(const Select& select) {
+    platform::AudioOut* out = nullptr;
+    bool mixer = false;
+    {
+        Lock lock_(ds().m);
+        out = ds().out;
+        mixer = ds().mixer.joinable();
+        if (out) select(*out);
+        ds().wake.notify_all();
+    }
+    if (out && !mixer) out->maintain();
+}
+}  // namespace
 void set_audio_device(const std::string& device) {
-    Lock lock_(ds().m);
-    if (ds().out) ds().out->select_device(device);
+    select_audio([&](platform::AudioOut& out) { out.select_device(device); });
 }
 void set_audio_channels(uint32_t channels) {
-    Lock lock_(ds().m);
-    if (ds().out) ds().out->select_channels(channels);
+    select_audio([&](platform::AudioOut& out) { out.select_channels(channels); });
 }
 
 void pump_audio(rt::Context& c) {
