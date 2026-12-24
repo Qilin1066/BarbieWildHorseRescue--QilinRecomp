@@ -476,6 +476,15 @@ void mixer_thread() {
     Lock l(d.m);
     while (!d.quit) {
         catch_up_locked();
+        // The device's upkeep (a retry, a device unplugged or back) without
+        // the lock: opening a device takes as long as the system's sound
+        // service does, and every DirectSound call of the game waited for it.
+        if (d.out) {
+            l.unlock();
+            d.out->maintain();
+            l.lock();
+            if (d.quit) break;
+        }
         d.wake.wait_for(l, std::chrono::milliseconds(4));
     }
 }
@@ -1865,6 +1874,9 @@ void pump_audio(rt::Context& c) {
             d.peak = 0;
         }
     }
+    // Without a mixer thread (virtual time) the device's upkeep is here,
+    // outside the lock too.
+    if (host::clock::is_virtual() && ds().out && ds().object) ds().out->maintain();
     deliver(c);
 }
 

@@ -72,43 +72,63 @@ std::vector<std::string> AudioOut::playback_devices() {
 
 bool AudioOut::start(uint32_t rate, uint32_t channels, const std::string& device) {
     if (!rate || rate > 384000 || (channels != 0 && channels != 2 && channels != 6)) return false;
-    if (stream_) return rate == rate_ && (!channels || channels == channels_) && device == device_;
-    rate_ = rate;
-    asked_channels_ = channels;
-    channels_ = channels ? channels : 2;
-    device_ = device;
-    target_frames_ = std::max(rate * kCushionMs / 1000, 1u);
-    fallback_on_retry_ = false;
-    rejected_device_id_ = 0;
-    discard_ = 0;
+    const std::lock_guard work(device_mu_);
+    {
+        const std::lock_guard lock(mu_);
+        if (stream_) return rate == rate_ && (!channels || channels == channels_) && device == device_;
+        rate_ = rate;
+        asked_channels_ = channels;
+        channels_ = channels ? channels : 2;
+        device_ = device;
+        target_frames_ = std::max(rate * kCushionMs / 1000, 1u);
+        fallback_on_retry_ = false;
+        rejected_device_id_ = 0;
+        discard_ = 0;
+    }
     return open(channels == 0);
 }
 
 void AudioOut::select_device(const std::string& device) {
+    const std::lock_guard work(device_mu_);
     if (!rate_ || device == device_) return;
     device_ = device;
     reopen();
 }
 void AudioOut::select_channels(uint32_t channels) {
+    const std::lock_guard work(device_mu_);
     if (!rate_ || channels == asked_channels_ || (channels != 0 && channels != 2 && channels != 6)) return;
     asked_channels_ = channels;
     reopen();
 }
 void AudioOut::reopen() {
     // What earlier failures led to is no guide to what was chosen now.
-    fallback_on_retry_ = false;
-    rejected_device_id_ = 0;
+    {
+        const std::lock_guard lock(mu_);
+        fallback_on_retry_ = false;
+        rejected_device_id_ = 0;
+        discard_ = 0;
+    }
     retrying_quietly_ = false;
-    discard_ = 0;
     const uint32_t playing = channels_;
     if (asked_channels_) channels_ = asked_channels_;
     if (open(asked_channels_ == 0)) return;
     // Nothing opened: the old stream takes only the old layout's frames.
-    if (channels_ != playing) close_device();
+    if (channels_ != playing) {
+        const std::lock_guard lock(mu_);
+        close_device();
+    }
 }
 
 bool AudioOut::open(bool auto_layout) {
-    retry_at_ = SDL_GetTicks() + kDeviceCheckMs;
+    // After an active named device fails, give the default one recovery attempt
+    // before trying the selected one again. An open failure also tries the default.
+    bool try_default_first;
+    {
+        const std::lock_guard lock(mu_);
+        retry_at_ = SDL_GetTicks() + kDeviceCheckMs;
+        try_default_first = fallback_on_retry_;
+        fallback_on_retry_ = false;
+    }
     if (!audio_initialized_) {
         const std::lock_guard lock(audio_subsystem_mutex);
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
@@ -119,15 +139,12 @@ bool AudioOut::open(bool auto_layout) {
         audio_initialized_ = true;
     }
     const SDL_AudioDeviceID system_default = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-    // After an active named device fails, give the default one recovery attempt
-    // before trying the selected one again. An open failure also tries the default.
-    const bool try_default_first = fallback_on_retry_;
-    fallback_on_retry_ = false;
     if (try_default_first && open_device(system_default, auto_layout)) return true;
     if (!device_.empty()) {
         const SDL_AudioDeviceID id = find_playback_device(device_);
         if (id) {
             if (open_device(id, auto_layout)) return true;
+            const std::lock_guard lock(mu_);
             rejected_device_id_ = id;
         }
         if (!try_default_first && !retrying_quietly_)
@@ -170,31 +187,48 @@ bool AudioOut::open_device(uint32_t id, bool auto_layout) {
         SDL_DestroyAudioStream(stream);
         return false;
     }
-    // Keep the existing stream until its replacement has opened and started.
-    close_device();
-    stream_ = stream;
+    // (Named before it's handed over: push may close it after a failure.)
+    const char* name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream));
+    const std::string device_name = name ? name : "the default device";
+    // The existing stream kept until its replacement has opened and started.
+    install(stream, id, channels);
     retrying_quietly_ = false;
-    channels_ = channels;
-    ratio_ = 1.0f;
-    full_since_ = 0;
-    const bool uses_default = id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-    selected_device_id_ = uses_default ? 0 : id;
-    if (!uses_default) rejected_device_id_ = 0;
     next_device_check_ = SDL_GetTicks() + kDeviceCheckMs;
-    const char* name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream_));
-    std::printf("qilin_run: sound: %u Hz, %u channels, to %s%s\n", rate_, channels, name ? name : "the default device",
+    const bool uses_default = id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    std::printf("qilin_run: sound: %u Hz, %u channels, to %s%s\n", rate_, channels, device_name.c_str(),
                 uses_default ? " (the system's default: followed if it changes)" : " (as the settings say)");
     return true;
 }
 
+// The new stream in the old one's place (closed after, outside the lock).
+void AudioOut::install(SDL_AudioStream* stream, uint32_t id, uint32_t channels) {
+    SDL_AudioStream* old = nullptr;
+    {
+        const std::lock_guard lock(mu_);
+        old = stream_;
+        stream_ = stream;
+        channels_ = channels;
+        ratio_ = 1.0f;
+        full_since_ = 0;
+        const bool uses_default = id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+        selected_device_id_ = uses_default ? 0 : id;
+        if (!uses_default) rejected_device_id_ = 0;
+    }
+    if (old) SDL_DestroyAudioStream(old);
+}
+
 AudioOut::~AudioOut() {
-    close_device();
+    {
+        const std::lock_guard lock(mu_);
+        close_device();
+    }
     if (audio_initialized_) {
         const std::lock_guard lock(audio_subsystem_mutex);
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
 }
 
+// (mu_ held, as in failed.)
 void AudioOut::close_device() {
     if (!stream_) return;
     SDL_DestroyAudioStream(stream_);
@@ -209,19 +243,37 @@ void AudioOut::failed() {
 }
 
 void AudioOut::prime() {
-    const int queued = queued_frames();
+    const std::lock_guard lock(mu_);
+    const int queued = queued_frames_locked();
     if (queued < 0 || uint32_t(queued) >= target_frames_) return;
     const std::vector<float> silence(size_t(target_frames_ - uint32_t(queued)) * channels_, 0.0f);
     if (!SDL_PutAudioStreamData(stream_, silence.data(), int(silence.size() * sizeof(float)))) failed();
 }
 
 int AudioOut::queued_frames() const {
+    const std::lock_guard lock(mu_);
+    return queued_frames_locked();
+}
+int AudioOut::queued_frames_locked() const {
     if (!stream_) return -1;
     const int bytes = SDL_GetAudioStreamQueued(stream_);
     return bytes < 0 ? -1 : bytes / int(channels_ * sizeof(float));
 }
+float AudioOut::trim() const {
+    const std::lock_guard lock(mu_);
+    return ratio_;
+}
+uint64_t AudioOut::pushed() const {
+    const std::lock_guard lock(mu_);
+    return pushed_;
+}
+uint64_t AudioOut::dropped() const {
+    const std::lock_guard lock(mu_);
+    return dropped_;
+}
 
 void AudioOut::prepare_catch_up(uint64_t frames) {
+    const std::lock_guard lock(mu_);
     discard_ = 0;
     const uint32_t cushion = target_frames_;
     if (!cushion || frames <= uint64_t(cushion) * 4) return;
@@ -235,8 +287,52 @@ void AudioOut::prepare_catch_up(uint64_t frames) {
     full_since_ = 0;
 }
 
+void AudioOut::maintain() {
+    const std::unique_lock work(device_mu_, std::try_to_lock);
+    if (!work.owns_lock() || !rate_) return;
+    const uint64_t now = SDL_GetTicks();
+    bool retry = false, check = false;
+    {
+        const std::lock_guard lock(mu_);
+        retry = !stream_ && now >= retry_at_;
+        check = stream_ && !device_.empty() && now >= next_device_check_;
+    }
+    if (retry) {
+        open(false);
+        return;
+    }
+    if (!check) return;
+    next_device_check_ = now + kDeviceCheckMs;
+    if (const uint32_t selected = selected_device_id_) {
+        // SDL can retain a removed device's logical stream and accept samples.
+        if (!still_connected(selected)) {
+            const std::lock_guard lock(mu_);
+            if (stream_ && selected_device_id_ == selected) {  // (not failed meanwhile)
+                SDL_SetError("the selected playback device was disconnected");
+                failed();
+                rejected_device_id_ = 0;
+            }
+        }
+        return;
+    }
+    // Recover the explicit selection after a device reappears. A device
+    // that is still present after a failure waits for a fresh connection.
+    const SDL_AudioDeviceID id = find_playback_device(device_);
+    uint32_t rejected = 0;
+    {
+        const std::lock_guard lock(mu_);
+        if (!id) rejected_device_id_ = 0;
+        rejected = rejected_device_id_;
+    }
+    if (id && id != rejected && !open_device(id, false)) {
+        const std::lock_guard lock(mu_);
+        rejected_device_id_ = id;
+    }
+}
+
 void AudioOut::push(const float* frames, uint32_t count) {
     if (!count) return;
+    const std::lock_guard lock(mu_);
     if (!frames) {
         discard_ -= std::min<uint64_t>(discard_, count);
         dropped_ += count;
@@ -251,24 +347,6 @@ void AudioOut::push(const float* frames, uint32_t count) {
         if (!count) return;
     }
     const uint64_t now = SDL_GetTicks();
-    if (!stream_ && rate_ && now >= retry_at_) open(false);
-    if (stream_ && !device_.empty() && now >= next_device_check_) {
-        next_device_check_ = now + kDeviceCheckMs;
-        if (selected_device_id_) {
-            // SDL can retain a removed device's logical stream and accept samples.
-            if (!still_connected(selected_device_id_)) {
-                SDL_SetError("the selected playback device was disconnected");
-                failed();
-                rejected_device_id_ = 0;
-            }
-        } else {
-            // Recover the explicit selection after a device reappears. A device
-            // that is still present after a failure waits for a fresh connection.
-            const auto id = find_playback_device(device_);
-            if (!id) rejected_device_id_ = 0;
-            else if (id != rejected_device_id_ && !open_device(id, false)) rejected_device_id_ = id;
-        }
-    }
     if (!stream_) { dropped_ += count; return; }
     // Bound ordinary queue growth if the device falls behind. Long mixer
     // stalls discard obsolete frames through prepare_catch_up instead.

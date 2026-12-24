@@ -56,6 +56,29 @@ void precise_wait_until(Clock::time_point t);
 // its turn. Nothing elsewhere. In precise_wait.cpp.
 void run_above_background();
 
+// A host call that blocks (a file read): for its length the calling guest
+// thread gives up the processor, as a thread waiting on a transfer does on
+// the console, and the others run. At the end it is ready again with the
+// disk's priority increment (1, the disc's and the hard disk's) and has the
+// processor back before end() returns. Only in real time, on a guest thread
+// holding the processor below DISPATCH_LEVEL; otherwise (virtual time, so
+// deterministic runs stay so; before the scheduler starts; a DPC; at
+// DISPATCH_LEVEL) the call holds the processor as before. While given up,
+// the thread runs no guest code and touches no guest memory but what the
+// transfer fills; kernel state it uses needs a lock of its own.
+class Blocking {
+public:
+    Blocking();
+    ~Blocking() { end(); }
+    Blocking(const Blocking&) = delete;
+    Blocking& operator=(const Blocking&) = delete;
+    bool released() const { return released_; }
+    void end();  // the processor taken back (once; the destructor's otherwise)
+
+private:
+    bool released_ = false;
+};
+
 // Sets a KEVENT in guest memory from runtime code (a DirectSound packet's
 // completion event, a critical section's hand-over, an I/O's completion),
 // waking what waits on it, as KeSetEvent with that priority increment.

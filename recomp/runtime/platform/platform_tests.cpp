@@ -336,8 +336,15 @@ int main() {
         CHECK(!output.start(48000, 4));
         CHECK(!output.start(48000, 2));  // no device to start with
         SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
-        SDL_Delay(1100);
         float samples[960] = {};
+        output.maintain();  // before the retry's second: nothing tried yet
+        CHECK(output.queued_frames() < 0);
+        SDL_Delay(1100);
+        // push does no device work (it runs under DirectSound's lock): its
+        // frames are dropped until maintain has opened the device again.
+        output.push(samples, 480);
+        CHECK(output.pushed() == 0 && output.dropped() == 480 && output.queued_frames() < 0);
+        output.maintain();
         output.push(samples, 480);
         CHECK(output.channels() == 2 && output.pushed() == 480 && output.queued_frames() >= 0);
         // A one-second mixer catch-up retains its newest 60 ms, not the

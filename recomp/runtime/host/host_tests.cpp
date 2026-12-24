@@ -1432,7 +1432,12 @@ int main() {
             std::filesystem::create_directories(dir / "load" / "sub", ec);
             std::filesystem::copy_file(dir / "dump" / name, dir / "load" / "sub" / name, ec);
             packs.configure(dir / "load", {});
-            CHECK(packs.update() && packs.has(name) && !packs.dumping());
+            // The folder is indexed on the worker: nothing replaced until
+            // its index is taken up, at an update after (a change: 3).
+            CHECK(packs.update() && !packs.has(name) && !packs.dumping() && packs.generation() == 2);
+            packs.wait_idle();
+            CHECK(packs.update() && packs.has(name) && packs.generation() == 3);
+            CHECK(!packs.update());
             CHECK(packs.replacement(name, true) == nullptr);  // asked for
             packs.wait_idle();
             CHECK(!packs.update() && packs.ready(name));
@@ -1441,7 +1446,9 @@ int main() {
             CHECK(packs.replaced() == 1);
             // Reload: what was read is dropped, the folder read again.
             packs.reload();
-            CHECK(packs.update() && packs.has(name) && !packs.ready(name) && packs.generation() == 3);
+            CHECK(packs.update() && !packs.has(name) && !packs.ready(name) && packs.generation() == 4);
+            packs.wait_idle();
+            CHECK(packs.update() && packs.has(name) && !packs.ready(name) && packs.generation() == 5);
             // A file that isn't a PNG: said in the log, the game's own texture stays.
             std::filesystem::remove(dir / "load" / "sub" / name, ec);
             if (std::FILE* f = qilin::open_file(dir / "load" / name, "wb")) {
@@ -1449,6 +1456,8 @@ int main() {
                 std::fclose(f);
             }
             packs.reload();
+            CHECK(packs.update());
+            packs.wait_idle();
             CHECK(packs.update() && packs.has(name));
             CHECK(packs.replacement(name, false) == nullptr);
             packs.wait_idle();

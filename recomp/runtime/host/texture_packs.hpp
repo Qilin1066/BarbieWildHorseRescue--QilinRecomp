@@ -64,9 +64,11 @@ public:
     void reload();
 
     // ---- Direct3D's thread ----
-    // Takes up a change: the load folder indexed again, what was read dropped.
-    // True when anything changed (every texture is then looked at again:
-    // generation()).
+    // Takes up a change: what was read dropped, the load folder indexed
+    // again on the worker (a pack of thousands of files took a frame's time
+    // and more, on this thread), taken up at an update after. True when
+    // anything changed: the settings, or the folder's index arrived (every
+    // texture is then looked at again: generation()).
     bool update();
     uint64_t generation() const { return generation_; }
     bool active() const { return !index_.empty() || !dump_.empty(); }
@@ -111,10 +113,11 @@ private:
     struct Job {
         uint64_t generation;
         std::string name;
-        std::filesystem::path file;
+        std::filesystem::path file;  // (an index job: the load folder)
         bool mipmapped = false, save = false;
         uint32_t width = 0, height = 0;
         std::vector<uint32_t> pixels;
+        bool index = false;  // the load folder (file) indexed
     };
     std::mutex m_;
     std::condition_variable work_, idle_;
@@ -125,6 +128,10 @@ private:
     size_t dump_bytes_ = 0; // Queued PNG snapshots and the active write.
     std::vector<std::pair<std::string, std::unique_ptr<PackImage>>> done_;
     std::vector<uint64_t> done_generation_;
+    // The load folder's index, made on the worker for a generation.
+    std::unordered_map<std::string, std::filesystem::path> indexed_;
+    uint64_t indexed_generation_ = 0;
+    bool indexed_ready_ = false;
     bool stop_ = false, busy_ = false;
     std::thread thread_;  // last: it starts once the rest is made
 };

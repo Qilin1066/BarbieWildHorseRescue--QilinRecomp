@@ -9,7 +9,9 @@
 // drift between the device's clock and the host's.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -49,7 +51,14 @@ public:
     ~AudioOut();
 
     // Interleaved float frames, in the channel order given to start().
+    // No device work: frames without a device are dropped (maintain).
     void push(const float* frames, uint32_t count);
+    // The device's upkeep, while mixing: a retry after a failure (each
+    // second) and the selected device's check (unplugged, or back). It can
+    // take as long as opening a device, so DirectSound calls it outside its
+    // lock: push, on another thread meanwhile, goes on to the old stream
+    // until the new one has opened. One call at a time; another returns.
+    void maintain();
 
     // Before a mixer catch-up: after a long stall, discard stale output and
     // play only the last cushion of newly mixed frames. Captures are separate.
@@ -60,15 +69,15 @@ public:
     // an empty queue and crackle while the slow trim rebuilds it.
     void prime();
 
-    uint32_t channels() const { return channels_; }
+    uint32_t channels() const { return channels_.load(std::memory_order_relaxed); }
     // For the sound log: frames queued for the device (-1 if unknown), and
     // the playback-rate trim.
     int queued_frames() const;
-    float trim() const { return ratio_; }
+    float trim() const;
     // Frames given to the device's queue so far, and frames dropped because
     // output was unavailable, its queue was full, or a catch-up was stale.
-    uint64_t pushed() const { return pushed_; }
-    uint64_t dropped() const { return dropped_; }
+    uint64_t pushed() const;
+    uint64_t dropped() const;
 
 private:
     bool open(bool auto_layout);
@@ -76,6 +85,15 @@ private:
     bool open_device(uint32_t id, bool auto_layout);
     void close_device();
     void failed();
+    int queued_frames_locked() const;
+    void install(::SDL_AudioStream* stream, uint32_t id, uint32_t channels);
+    // device_mu_: the device's work (start, select_*, maintain), held for
+    // all of it; mu_: what push uses too (the stream, the trim, the counts,
+    // the failure's state), held only briefly by the device's work, never
+    // across opening a device. Fields the device's work alone writes, with
+    // both held where push reads them, are read under either.
+    std::mutex device_mu_;
+    mutable std::mutex mu_;
     uint64_t retry_at_ = 0, full_since_ = 0;
     uint64_t next_device_check_ = 0;
     uint32_t selected_device_id_ = 0;
@@ -85,7 +103,8 @@ private:
     bool retrying_quietly_ = false;  // a retry has failed: the next ones aren't logged until one succeeds
     std::string device_;
     ::SDL_AudioStream* stream_ = nullptr;
-    uint32_t rate_ = 0, channels_ = 0;
+    uint32_t rate_ = 0;
+    std::atomic<uint32_t> channels_{0};  // changed by start and select_channels only (under DirectSound's lock)
     uint32_t asked_channels_ = 0;  // 0: the device's own
     uint32_t target_frames_ = 0;  // the cushion held queued
     float ratio_ = 1.0f;

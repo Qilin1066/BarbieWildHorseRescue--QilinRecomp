@@ -228,6 +228,37 @@ bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
     return true;
 }
 
+namespace {
+// The load folder's replacements by name: regular files, recursively. For
+// duplicate names, a stable relative-path order independent of the
+// directory enumeration's. (On the worker.)
+std::unordered_map<std::string, std::filesystem::path> index_folder(const std::filesystem::path& load) {
+    std::unordered_map<std::string, std::filesystem::path> found;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(load, ec)) return found;
+    for (auto it = std::filesystem::recursive_directory_iterator(load, std::filesystem::directory_options::skip_permission_denied, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        std::error_code entry_error;
+        if (!it->is_regular_file(entry_error)) continue;
+        uint32_t w = 0, h = 0;
+        uint64_t hash = 0;
+        const std::string file = qilin::utf8_path(it->path().filename());
+        if (!pack_hash(file, w, h, hash)) continue;
+        const std::string name = pack_name(w, h, hash);
+        if (const auto [at, fresh] = found.emplace(name, it->path()); !fresh) {
+            auto ignored = it->path();
+            if (ignored.lexically_relative(load).generic_u8string() < at->second.lexically_relative(load).generic_u8string())
+                std::swap(at->second, ignored);
+            std::fprintf(stderr, "qilin: texture packs: using %s for %s; ignoring %s\n", qilin::utf8_path(at->second).c_str(), name.c_str(),
+                         qilin::utf8_path(ignored).c_str());
+        }
+    }
+    if (ec) std::fprintf(stderr, "qilin: texture packs: can't read all of %s: %s\n", qilin::utf8_path(load).c_str(), ec.message().c_str());
+    std::fprintf(stderr, "qilin: texture packs: %zu replacements in %s\n", found.size(), qilin::utf8_path(load).c_str());
+    return found;
+}
+}  // namespace
+
 TexturePacks::TexturePacks(size_t keep_bytes) : keep_bytes_(keep_bytes), thread_([this] { run(); }) {}
 
 TexturePacks::~TexturePacks() {
@@ -290,32 +321,16 @@ bool TexturePacks::update() {
             }
 
             index_.clear(), ready_.clear(), requested_.clear(), gone_.clear(), ready_bytes_ = 0;
-            // Index regular files recursively. For duplicate names, use a
-            // stable relative-path order independent of directory enumeration.
             std::error_code ec;
-            if (!load_.empty() && std::filesystem::is_directory(load_, ec)) {
-                for (auto it = std::filesystem::recursive_directory_iterator(load_, std::filesystem::directory_options::skip_permission_denied, ec);
-                     !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-                    std::error_code entry_error;
-                    if (!it->is_regular_file(entry_error)) continue;
-                    uint32_t w = 0, h = 0;
-                    uint64_t hash = 0;
-                    const std::string file = qilin::utf8_path(it->path().filename());
-                    if (!pack_hash(file, w, h, hash)) continue;
-                    const std::string name = pack_name(w, h, hash);
-                    if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
-                        auto ignored = it->path();
-                        if (ignored.lexically_relative(load_).generic_u8string() < at->second.lexically_relative(load_).generic_u8string())
-                            std::swap(at->second, ignored);
-                        std::fprintf(stderr, "qilin: texture packs: using %s for %s; ignoring %s\n",
-                                     qilin::utf8_path(at->second).c_str(), name.c_str(), qilin::utf8_path(ignored).c_str());
-                    }
+            if (!load_.empty()) {
+                {
+                    const std::lock_guard jobs(m_);
+                    indexed_ready_ = false;
+                    queue_.push_front(Job{generation_, {}, load_, false, false, 0, 0, {}, true});
                 }
-                if (ec) std::fprintf(stderr, "qilin: texture packs: can't read all of %s: %s\n", qilin::utf8_path(load_).c_str(), ec.message().c_str());
-                std::fprintf(stderr, "qilin: texture packs: %zu replacements in %s\n", index_.size(), qilin::utf8_path(load_).c_str());
+                work_.notify_one();
             }
             if (!dump_.empty()) {
-                ec.clear();
                 std::filesystem::create_directories(dump_, ec);
                 if (ec) {
                     std::fprintf(stderr, "qilin: texture packs: can't make %s: %s; not dumping\n", qilin::utf8_path(dump_).c_str(), ec.message().c_str());
@@ -330,9 +345,22 @@ bool TexturePacks::update() {
     // Replacements read since: kept for their names (those read for an earlier generation dropped).
     std::vector<std::pair<std::string, std::unique_ptr<PackImage>>> done;
     std::vector<uint64_t> generations;
+    bool indexed = false;
     {
         const std::lock_guard lock(m_);
         done.swap(done_), generations.swap(done_generation_);
+        if (indexed_ready_ && indexed_generation_ == generation_) {
+            index_.swap(indexed_);
+            indexed = true;
+        }
+        indexed_ready_ = false;
+        indexed_.clear();
+    }
+    if (indexed) {
+        // Nothing was asked for before it (nothing was in the index): what is
+        // drawn from now on is looked at again.
+        ++generation_;
+        return true;
     }
     for (size_t i = 0; i < done.size(); ++i)
         if (generations[i] == generation_ && done[i].second) {
@@ -422,6 +450,14 @@ void TexturePacks::run() {
             job = std::move(queue_.front());
             queue_.pop_front();
             busy_ = true;
+        }
+        if (job.index) {
+            auto found = index_folder(job.file);
+            const std::lock_guard lock(m_);
+            indexed_ = std::move(found);
+            indexed_generation_ = job.generation;
+            indexed_ready_ = true;
+            continue;
         }
         std::string error;
         if (job.save) {

@@ -127,6 +127,7 @@ struct Thread {
     bool running = false, terminated = false, ready = false;
     bool yielding = false;  // in yield_until: its wait ends when the processor would go idle
     bool pacing = false;    // in pace_until: its wait's end takes the processor from its own priority
+    bool blocked = false;   // in a host call that gave the processor up (Blocking): neither waiting nor ready
     int suspend = 0;
     std::condition_variable cv;
     // A wait: the objects, any or all, until when; the status it ends with.
@@ -279,7 +280,7 @@ void dispatch() {
 }
 
 void make_ready(Thread* t) {
-    if (t->terminated || t->ready || t->running || t->suspend) return;
+    if (t->terminated || t->ready || t->running || t->suspend || t->blocked) return;
     s().ready[t->priority].push_back(t);
     t->ready = true;
     if (!s().current) dispatch();
@@ -1668,6 +1669,33 @@ void yield_until(Clock::time_point t) {
     s().waiting.push_back(me);
     switch_out(me, lk);
     me->yielding = false;  // (its deadline may have ended it first)
+}
+
+Blocking::Blocking() {
+    Thread* me = t_self;
+    if (!me || !started() || clock::is_virtual()) return;
+    std::lock_guard lk(s().mu);
+    if (s().current != me || irql() >= kDispatchLevel) return;
+    me->exception_list = ld(mc(), kpcr());
+    me->irql = irql();
+    me->running = false;
+    me->blocked = true;
+    s().current = nullptr;
+    dispatch();
+    s().clock_cv.notify_one();
+    released_ = true;
+}
+
+void Blocking::end() {
+    if (!released_) return;
+    released_ = false;
+    Thread* me = t_self;
+    std::unique_lock lk(s().mu);
+    me->blocked = false;
+    boost(me, 1);
+    make_ready(me);  // (suspended meanwhile: NtResumeThread readies it)
+    me->cv.wait(lk, [&] { return me->running; });
+    set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
 }
 
 void set_event(uint32_t event, int increment) {

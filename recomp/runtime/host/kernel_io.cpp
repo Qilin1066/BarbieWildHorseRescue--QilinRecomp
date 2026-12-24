@@ -235,8 +235,8 @@ struct Device {
     fs::path header;     // partitions 1-6: the FATX volume header the last format wrote
 };
 std::vector<Device>& devices() {
-    static std::vector<Device> d;
-    return d;
+    static auto* d = new std::vector<Device>;  // never destroyed: a read may still be under way at exit (io_lock)
+    return *d;
 }
 std::set<fs::path>& made_roots() {  // partition folders made this run (resolve)
     static std::set<fs::path> m;
@@ -411,9 +411,22 @@ struct Handle {
     std::string mask;
 };
 std::map<uint32_t, Handle>& handles() {
-    static std::map<uint32_t, Handle> h;
-    return h;
+    static auto* h = new std::map<uint32_t, Handle>;  // never destroyed: a read may still be under way at exit (io_lock)
+    return *h;
 }
+
+// The I/O manager's state (the handles, the devices, the links) belonged to
+// whichever thread held the processor. A file read now gives the processor
+// up for the host's read (sched::Blocking), so another guest thread can make
+// an I/O call meanwhile: every one takes this lock (serialised, kIo), and the
+// read keeps it until it is done with its handle. A thread that holds it
+// never waits for the processor (the read lets it go first), so a call that
+// waits for it, holding the processor, waits only for the host's read.
+std::mutex& io_lock() {
+    static auto* m = new std::mutex;  // never destroyed, as handles()
+    return *m;
+}
+thread_local std::unique_lock<std::mutex>* t_io_lock = nullptr;  // the calling thread's, in a serialised call
 uint32_t new_handle(Handle h) {
     uint32_t v = 4;
     while (handles().contains(v)) v += 4;
@@ -1172,6 +1185,7 @@ void transfer(rt::Context& c, bool write, const char* fn) {
     }
     if (event_object) st(c, event_object + 4, 0);  // Record acceptance only after validating the file request.
     uint32_t done = 0, status = kSuccess;
+    std::optional<sched::Blocking> blocking;  // a file read's host read, without the processor
     if (write) {
         // After a failed write the handle's writes fail on (the file is in a
         // state the guest doesn't know); before its first, a save's history.
@@ -1202,6 +1216,10 @@ void transfer(rt::Context& c, bool write, const char* fn) {
             char* const data = reinterpret_cast<char*>(c.mem + buf);
             const uint64_t tail = off + done;
             if (done < len && tail < size) {
+                // The other guest threads run meanwhile (the game's sound
+                // streaming, its loading thread), as during a console's
+                // transfer.
+                blocking.emplace();
                 // Keep buffered input across consecutive disc reads (no seek,
                 // which drops the stream's buffer). A writable stream can also
                 // be repositioned by a write or flush.
@@ -1234,6 +1252,14 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         }
     }
     if (status == kSuccess) h->position = off + done;
+    // Done with the handle. A read that gave the processor up lets the lock
+    // go before it waits for the processor again: the thread running now may
+    // be waiting for the lock. The completion (status block, event, APC, the
+    // return) then comes on the processor, as before.
+    if (blocking) {
+        if (t_io_lock && t_io_lock->owns_lock()) t_io_lock->unlock();
+        blocking.reset();
+    }
     io_status(c, iosb, status, done);
     if (event_object) sched::set_event(event_object, 1);  // the disc's and the hard disk's increment
     if (apc && !file_io::failed_at_once(status)) sched::queue_apc_self(apc, apc_context, iosb, 0);
@@ -1862,25 +1888,32 @@ struct IoFn {
     uint16_t arg_bytes;
     HleFn fn;
 };
+template <HleFn F>
+void serialised(rt::Context& c) {
+    std::unique_lock lock(io_lock());
+    t_io_lock = &lock;
+    F(c);
+    t_io_lock = nullptr;
+}
 constexpr IoFn kIo[] = {
-    {"FscSetCacheSize", 4, fsc_set_cache_size},
-    {"NtCreateFile", 36, nt_create_file},
-    {"NtOpenFile", 24, nt_open_file},
-    {"NtClose", 4, nt_close},
-    {"NtReadFile", 32, nt_read_file},
-    {"NtWriteFile", 32, nt_write_file},
-    {"NtFlushBuffersFile", 8, nt_flush_buffers_file},
-    {"NtQueryInformationFile", 20, nt_query_information_file},
-    {"NtSetInformationFile", 20, nt_set_information_file},
-    {"NtQueryFullAttributesFile", 8, nt_query_full_attributes_file},
-    {"NtQueryVolumeInformationFile", 20, nt_query_volume_information_file},
-    {"NtQueryDirectoryFile", 40, nt_query_directory_file},
-    {"NtDeviceIoControlFile", 40, nt_device_io_control_file},
-    {"NtFsControlFile", 40, nt_fs_control_file},
-    {"IoCreateSymbolicLink", 8, io_create_symbolic_link},
-    {"IoDeleteSymbolicLink", 4, io_delete_symbolic_link},
-    {"NtOpenSymbolicLinkObject", 8, nt_open_symbolic_link_object},
-    {"NtQuerySymbolicLinkObject", 12, nt_query_symbolic_link_object},
+    {"FscSetCacheSize", 4, serialised<fsc_set_cache_size>},
+    {"NtCreateFile", 36, serialised<nt_create_file>},
+    {"NtOpenFile", 24, serialised<nt_open_file>},
+    {"NtClose", 4, serialised<nt_close>},
+    {"NtReadFile", 32, serialised<nt_read_file>},
+    {"NtWriteFile", 32, serialised<nt_write_file>},
+    {"NtFlushBuffersFile", 8, serialised<nt_flush_buffers_file>},
+    {"NtQueryInformationFile", 20, serialised<nt_query_information_file>},
+    {"NtSetInformationFile", 20, serialised<nt_set_information_file>},
+    {"NtQueryFullAttributesFile", 8, serialised<nt_query_full_attributes_file>},
+    {"NtQueryVolumeInformationFile", 20, serialised<nt_query_volume_information_file>},
+    {"NtQueryDirectoryFile", 40, serialised<nt_query_directory_file>},
+    {"NtDeviceIoControlFile", 40, serialised<nt_device_io_control_file>},
+    {"NtFsControlFile", 40, serialised<nt_fs_control_file>},
+    {"IoCreateSymbolicLink", 8, serialised<io_create_symbolic_link>},
+    {"IoDeleteSymbolicLink", 4, serialised<io_delete_symbolic_link>},
+    {"NtOpenSymbolicLinkObject", 8, serialised<nt_open_symbolic_link_object>},
+    {"NtQuerySymbolicLinkObject", 12, serialised<nt_query_symbolic_link_object>},
 };
 
 }  // namespace
