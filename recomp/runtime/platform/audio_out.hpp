@@ -17,6 +17,13 @@ struct SDL_AudioStream;
 
 namespace qilin::platform {
 
+// The calling thread (DirectSound's mixer) raised above the game's threads,
+// as SDL raises the device's own thread: the mixer holds the sound's lock
+// while it mixes, so at the usual priority a busy machine both starved the
+// device's queue (crackles) and kept every DirectSound call of the game
+// waiting behind a preempted mixer. False where the system refuses.
+bool raise_mixer_priority();
+
 class AudioOut {
 public:
     AudioOut() = default;

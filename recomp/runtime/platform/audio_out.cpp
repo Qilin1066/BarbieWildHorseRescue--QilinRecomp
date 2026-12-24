@@ -48,6 +48,10 @@ bool still_connected(SDL_AudioDeviceID id) {
 }
 }  // namespace
 
+// High, not time-critical: after a stall the mixer catches up to a second of
+// sound in one go, and that mustn't take the processor from the game outright.
+bool raise_mixer_priority() { return SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH); }
+
 std::vector<std::string> AudioOut::playback_devices() {
     std::vector<std::string> names;
     const std::lock_guard lock(audio_subsystem_mutex);

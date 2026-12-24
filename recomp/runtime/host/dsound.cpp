@@ -468,8 +468,10 @@ void catch_up_locked() {
 void catch_up(rt::Context&) { catch_up_locked(); }
 
 // The mixer's own thread: it keeps the mix (and the device's queue) up to
-// the clock between the game's DirectSound calls.
+// the clock between the game's DirectSound calls, above the game's threads'
+// priority (platform::raise_mixer_priority says why).
 void mixer_thread() {
+    if (!platform::raise_mixer_priority()) std::printf("qilin_run: sound: the mixer's thread stays at the usual priority\n");
     DirectSound& d = ds();
     Lock l(d.m);
     while (!d.quit) {

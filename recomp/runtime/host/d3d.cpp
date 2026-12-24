@@ -57,6 +57,7 @@
 #include "host.hpp"
 #include "build_line.hpp"
 #include "hud_placement.hpp"
+#include "polygon_offset.hpp"
 #include "scene_motion.hpp"
 #include "sched.hpp"
 #include "window.hpp"
@@ -2948,6 +2949,8 @@ enum Rs : uint32_t {
     kRsStencilRef = 71, kRsStencilMask = 72, kRsStencilWriteMask = 73, kRsBlendOp = 74, kRsBlendColor = 75,
     kRsPsTextureModes = 136, kRsFogColor = 138, kRsFillMode = 139, kRsBackFillMode = 140, kRsZEnable = 143, kRsStencilEnable = 144, kRsStencilFail = 145, kRsCullMode = 147,
     kRsZBias = 149, kRsLogicOp = 150, kRsMultiSampleAntiAlias = 152, kRsLineWidth = 157,
+    kRsShadeMode = 66, kRsPolygonOffsetZSlopeScale = 77, kRsPolygonOffsetZOffset = 78, kRsPointOffsetEnable = 79,
+    kRsWireFrameOffsetEnable = 80, kRsSolidOffsetEnable = 81, kRsWrap0 = 98,
 };
 
 // A texture stage's texture, decoded and uploaded once (and again when its
@@ -4570,6 +4573,14 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     for (const uint32_t fill : {rs(139), rs(140)})
         if (fill && fill != 0x1B02u) notice_once(d, "point or wireframe fill (D3DRS_FILLMODE, D3DRS_BACKFILLMODE: drawn solid)");
     if (rs(150)) notice_once(d, "a logic op (D3DRS_LOGICOP: blended as without)");
+    // Never translated before, and said nowhere: flat shading (D3DSHADE_FLAT
+    // 0x1D00: colours interpolated as Gouraud's) and texture coordinate
+    // wrapping (D3DRS_WRAP0-3: D3DWRAP_U/V/W, wrapped the short way round;
+    // drawn the long way, a seam's triangles smear the whole texture).
+    if (rs(kRsShadeMode) == 0x1D00u) notice_once(d, "flat shading (D3DRS_SHADEMODE D3DSHADE_FLAT: colours interpolated)");
+    for (uint32_t stage = 0; stage < 4; ++stage)
+        if (rs(kRsWrap0 + stage) && (cs.texture_modes >> (5 * stage) & 0x1F))
+            notice_once(d, "texture coordinate wrapping (D3DRS_WRAP0-3: coordinates interpolated without it)");
     for (uint32_t stage = 0; stage < 4; ++stage) {
         if (!(cs.texture_modes >> (5 * stage) & 0x1F)) continue;
         if (ld(c, g_texture_state + 4 * (32 * stage + 0x9))) notice_once(d, "colour keys (D3DTSS_COLORKEYOP: texels kept)");
@@ -4593,13 +4604,14 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     // D3DCULL_CW culls clockwise triangles, D3DCULL_CCW counter-clockwise
     // ones. (Checked on the attract sequence's books: the other way round,
     // pages read mirrored and the desk behind them vanishes.)
-    // D3DRS_ZBIAS, as SetRenderState_ZBias (0x171660) gives the GPU: a
-    // polygon offset of factor -ZBias/4 and units -ZBias (toward the eye
-    // for a positive bias), for points, lines and fills alike.
-    if (const int32_t zbias = int32_t(ld(c, g_render_state + 4 * kRsZBias))) {
-        cmd.depth_bias = -float(zbias);
-        cmd.depth_slope = -float(zbias) * 0.25f;
-    }
+    // The polygon offset (polygon_offset.hpp): D3DRS_ZBIAS (toward the eye
+    // for a positive bias, every primitive), else the simple states' own
+    // offset for polygons whose fill mode's enable is on.
+    const auto offset = polygon_offset::for_draw(int32_t(rs(kRsZBias)), rs(kRsPolygonOffsetZSlopeScale), rs(kRsPolygonOffsetZOffset),
+                                                 rs(kRsPointOffsetEnable), rs(kRsWireFrameOffsetEnable), rs(kRsSolidOffsetEnable),
+                                                 rs(kRsFillMode), prim);
+    cmd.depth_bias = offset.bias;
+    cmd.depth_slope = offset.slope;
     // D3DRS_LINEWIDTH, as SetRenderState_LineWidth (0x171570) gives the
     // GPU: the width times the supersampling scale, in eighths of a pixel
     // up to 63.875. The renderer draws at the guest's resolution, so the

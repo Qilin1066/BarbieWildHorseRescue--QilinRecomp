@@ -41,6 +41,7 @@
 #include "host.hpp"
 #include "input.hpp"
 #include "hud_placement.hpp"
+#include "polygon_offset.hpp"
 #include "scene_motion.hpp"
 #include "texture_packs.hpp"
 
@@ -2100,6 +2101,29 @@ int main() {
         CHECK(used[0] == (uint64_t(1) << 2) && used[1] == (uint64_t(1) << 6) && used[2] == 0 && used[3] == 0);
         p.code[0].relative = true;
         CHECK(host::scene_motion::position_constants(p)[3] == ~0ull);
+    }
+
+    // A draw's polygon offset (polygon_offset.hpp): ZBias for every
+    // primitive; else the simple states' slope and units, for polygons only,
+    // through the enable their fill mode names.
+    {
+        namespace po = host::polygon_offset;
+        const uint32_t slope = std::bit_cast<uint32_t>(-1.5f), units = std::bit_cast<uint32_t>(-4.0f);
+        constexpr uint32_t kSolid = 0x1B02, kWire = 0x1B01, kPoint = 0x1B00, kTriangles = 5, kLines = 2;
+        auto o = po::for_draw(8, slope, units, 1, 1, 1, kSolid, kLines);
+        CHECK(o.bias == -8.0f && o.slope == -2.0f);
+        o = po::for_draw(0, slope, units, 0, 0, 1, kSolid, kTriangles);
+        CHECK(o.bias == -4.0f && o.slope == -1.5f);
+        o = po::for_draw(0, slope, units, 0, 0, 0, kSolid, kTriangles);  // not enabled
+        CHECK(o.bias == 0 && o.slope == 0);
+        o = po::for_draw(0, slope, units, 1, 1, 1, kSolid, kLines);  // a line isn't a polygon
+        CHECK(o.bias == 0 && o.slope == 0);
+        o = po::for_draw(0, slope, units, 0, 1, 0, kWire, kTriangles);
+        CHECK(o.bias == -4.0f && o.slope == -1.5f);
+        o = po::for_draw(0, slope, units, 0, 0, 1, kPoint, kTriangles);  // point fill: POINTOFFSETENABLE's
+        CHECK(o.bias == 0 && o.slope == 0);
+        o = po::for_draw(0, 0x7FC00000u, units, 0, 0, 1, kSolid, 8);  // a NaN slope left out
+        CHECK(o.bias == -4.0f && o.slope == 0);
     }
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
