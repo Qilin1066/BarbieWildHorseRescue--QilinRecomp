@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-25
+
 - The launcher is new (40): the big files can go to another folder or drive, split disc images are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the game once in full.
 - Saves: an earlier state of a save can be put back from the settings menu (Game, "Saves"), from the history kept beside it; it happens at the next start, and the save as it is now is kept too.
 - Saves: a copy for the save history that a power cut left unfinished is no longer lost when it can't be published at once.
