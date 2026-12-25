@@ -7,7 +7,7 @@
     {
       "id": "game",
       "label": "Barbie Horse Adventures: Wild Horse Rescue (VU-042) — USA",
-      "help": "Select an Xbox ISO/XISO, an extracted disc folder, or its default.xbe with the game files beside it.",
+      "help": "Select an Xbox ISO/XISO (the first part, if it is split), an extracted disc folder, or its default.xbe with the game files beside it.",
       "role": "game",
       "formats": [
         {
@@ -18,6 +18,7 @@
           "extensions": [
             "iso",
             "xiso",
+            "001",
             "xbe"
           ]
         }

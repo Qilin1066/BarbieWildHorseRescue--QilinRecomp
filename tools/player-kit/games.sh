@@ -67,7 +67,7 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
         printf 'build=%s\nproduct=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        printf 'input=either\ninput_extensions=iso,xiso\ninput_inside=default.xbe\ninput_noun=disc\nextract_disc_images=1\n'
+        printf 'input=either\ninput_extensions=iso,xiso,001\ninput_inside=default.xbe\ninput_noun=disc\nextract_disc_images=1\n'
         printf 'input_hint=Choose your Xbox disc image (.iso or .xiso), the extracted default.xbe, or the folder containing default.xbe and the Packages and Video folders. Disc images are extracted locally on first use.\n'
         printf 'identify={qilin} identify {input} --json --build {game:build} --allow-disc-image\n'
         printf 'step.1={qilin} lift {input} --out {gen}\n'

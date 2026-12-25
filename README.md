@@ -42,6 +42,7 @@ In F1, tick **Original** to compare the original picture with your current displ
 - **Higher render resolution** — 1× to 4× the original 480 lines, or matched to the window's size.
 - **SMAA, AMD FSR 1 and FSR 3** — SMAA anti-aliasing, FSR 1 upscaling with adjustable sharpness, and FSR 3's temporal anti-aliasing and upscaling of the 3D scene (the HUD drawn whole after it), with frame generation.
 - **Anisotropic filtering** — up to whatever the graphics card offers, for sharper textures at an angle.
+- **Colours** — brightness, contrast, gamma and saturation, and a colour blindness aid.
 - **CRT look** — optional scanlines and phosphor stripes, besides sharp whole-multiple scaling, fit or fill.
 - **Texture packs** — replacement textures loaded from the data folder, and the game's own textures saved out to make them.
 
@@ -98,7 +99,7 @@ Each release on the [Releases page](https://github.com/Qilin1066/BarbieWildHorse
 | macOS 14.5 or later, Apple silicon or Intel | `BarbieWildHorseRescue--QilinRecomp-<version>-macos.dmg` | drag the app onto Applications and open it; the first time, Privacy & Security's **Open Anyway** |
 | Android 13 or newer, ARM64, Vulkan 1.3 | `BarbieWildHorseRescue--QilinRecomp-<version>-android.apk` | install it, choose your disc folder, tap **Build game** (**On Android**, below) |
 
-Choose an Xbox disc image or its extracted folder, or drag either onto the window. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); [`docs/platforms.md`](docs/platforms.md) describes the downloads.
+Choose an Xbox disc image or its extracted folder, or drag either onto the window. An image split in parts (`.1.iso` and `.2.iso`, or `.001`, `.002` and so on) works too: keep the parts together in one folder and choose the first. An image inside a `.zip`, `.7z` or `.rar`, or in a compressed format such as CSO, CCI or CHD, has to be unpacked to an ISO first. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); [`docs/platforms.md`](docs/platforms.md) describes the downloads.
 
 ### On Android
 

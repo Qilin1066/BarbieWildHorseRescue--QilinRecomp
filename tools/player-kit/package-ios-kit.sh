@@ -61,12 +61,6 @@ if [ "$(lipo -archs "$moltenvk")" != arm64 ]; then
     moltenvk="$build/libMoltenVK-arm64.a"
 fi
 
-# shellcheck disable=SC2086
-cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS "-DCMAKE_OSX_SYSROOT=$sysroot" \
-      -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 "-DQILIN_MOLTENVK_STATIC=$moltenvk" \
-      -DQILIN_PLAYER_KIT=ON -DQILIN_SYSTEM_SDL=OFF -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
-cmake --build "$build" --target wildhorse_ios_kit --parallel
-
 # Put the kit together beside its destination before touching the previous copy.
 stage=$(mktemp -d "$(dirname "$destination")/.qilin-ios-kit.XXXXXXXX")
 out="$stage/kit"
@@ -81,6 +75,14 @@ cleanup() {
     rm -rf "$stage"
 }
 trap cleanup EXIT
+
+# (configure, games.sh: again where SDL's download failed.)
+# shellcheck disable=SC2086
+configure -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS "-DCMAKE_OSX_SYSROOT=$sysroot" \
+      -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 "-DQILIN_MOLTENVK_STATIC=$moltenvk" \
+      -DQILIN_PLAYER_KIT=ON -DQILIN_SYSTEM_SDL=OFF -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
+cmake --build "$build" --target wildhorse_ios_kit --parallel
+
 mkdir -p "$out/lib" "$out/include" "$out/xcode"
 cp "$build/ios-kit/lib/lib${game}_ios_kit.a" "$out/lib/"
 cp "$build/ios-kit/build-flags.txt" "$out/"
