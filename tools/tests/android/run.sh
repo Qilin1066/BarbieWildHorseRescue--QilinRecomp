@@ -24,3 +24,7 @@ case $(uname -s) in MINGW*|MSYS*) separator=';' ;; *) separator=: ;; esac
 run() { "${JAVA_HOME:+$JAVA_HOME/bin/}java" -Dfile.encoding=UTF-8 -cp "$work/classes$separator$android" "$package.$@"; }
 run SaveBackupTest "$work/saves"
 run CompilesTest "$work/builds"
+for python in python3 python; do ! "$python" -c '' 2> /dev/null || break; done
+status=0
+"$python" "$root/tools/tests/android/build_test.py" --javac "${JAVA_HOME:+$JAVA_HOME/bin/}javac" --java "${JAVA_HOME:+$JAVA_HOME/bin/}java" || status=$?
+[ $status -eq 0 ] || [ $status -eq 77 ]  # (77: no C compiler here)
