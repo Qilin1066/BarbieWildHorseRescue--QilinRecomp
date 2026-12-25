@@ -334,7 +334,8 @@ AsyncReads async_reads();
 // copy under way, before the process ends (shutdown_player).
 void finish_file_work();
 // The same from a fault handler or a crash, where nothing may lock: waits up
-// to two seconds for that work, which another thread is doing, to be done.
+// to two seconds for that work, which another thread is doing, and for the
+// settings still being written.
 void settle_file_work();
 // Something to do once as the runtime stops at an error (rt::trap): the
 // controllers' motors stopped (run.cpp), which otherwise kept going. With it

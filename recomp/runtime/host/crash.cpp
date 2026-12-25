@@ -167,8 +167,7 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
         char where[512];
         std::fwrite(where, 1, describe_fault(where, sizeof where, uintptr_t(at)), stderr);
         std::fflush(stderr);
-        settle_file_work();   // a save the game was writing keeps its history's copy
-        platform::file_writes().wait(std::chrono::seconds(2));  // and settings just changed are written
+        settle_file_work();   // a save the game was writing keeps its history's copy, and settings just changed are written
         std::fflush(stdout);  // the log's last lines: the system ends the process without the C runtime's exit
         if (code != EXCEPTION_STACK_OVERFLOW) say_calls(*e->ContextRecord);  // (no room for it then)
         show_stop_reason(why);
@@ -250,8 +249,7 @@ void last_words(const char* otherwise) {
     std::fprintf(stderr, "qilin: stopped by %s\n", why);
     std::fflush(stdout);
     std::fflush(stderr);
-    settle_file_work();  // a save the game was writing keeps its history's copy
-    platform::file_writes().wait(std::chrono::seconds(2));  // and settings just changed are written
+    settle_file_work();  // a save the game was writing keeps its history's copy, and settings just changed are written
     show_stop_reason(why);
 }
 

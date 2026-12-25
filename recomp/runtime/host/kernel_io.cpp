@@ -2109,7 +2109,10 @@ void finish_file_work() {
     platform::file_writes().wait();
 }
 void settle_file_work() {
-    for (int k = 0; k < 400 && g_file_work.load() > 0; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // (Neither's lock is taken, which the thread that failed may hold; one limit for both.)
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((g_file_work.load() > 0 || !platform::file_writes().looks_idle()) && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
 }
 
 }  // namespace qilin::host

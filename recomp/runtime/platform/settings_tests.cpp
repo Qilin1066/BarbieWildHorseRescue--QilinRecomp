@@ -535,6 +535,10 @@ int main() {
             fs::path damaged = settings_file(base);
             damaged += ".damaged";
             CHECK(fs::is_regular_file(damaged, ec));
+            // The second is kept beside the first.
+            std::string first;
+            CHECK(qilin::platform::read_file(damaged, first) && first == std::string(4096, '\0'));
+            CHECK(fs::exists(fs::path(damaged) += ".1") == ruined.empty() && !fs::exists(fs::path(damaged) += ".2"));
         }
         fs::remove_all(base, ec);
         // The settings that differ, for the log: not the name of the player's own device.

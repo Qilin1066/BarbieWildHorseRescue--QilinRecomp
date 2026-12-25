@@ -45,6 +45,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Graphics: with low latency on, the game waits for each frame to reach the screen where the graphics card can tell, so none queue behind it; `QILIN_NO_PRESENT_WAIT=1` turns that off.
 - Graphics: when the graphics card chosen isn't the one that draws, the menu says why; the log says in plain words when there is no graphics driver and the processor draws, slowly.
 - Settings: a settings file that a power cut left empty or full of zeros is replaced by the last good one, and the damaged one kept beside it.
+- Settings: a second damaged settings file is kept beside the first one's copy (`wildhorserescue.ini.damaged.1` and on), and so is the copy of a file with lines that couldn't be read (`.bak`, `.bak.1`): the newer one replaced the older.
+- A crash waits for the settings being written as for a save, two seconds at most for both, and can no longer hang there.
 - Pause: the pause after the computer has slept works on Linux too.
 - Disc input: the list of files to choose from shows the first part of a split image (`.001`).
 - Building the game: the size of a jump table is read from the jump behind its comparison, and a function listed for the game right behind such a table is no longer missed.
