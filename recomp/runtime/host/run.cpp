@@ -589,6 +589,7 @@ int main(int argc, char** argv) {
     std::printf("qilin_run: disc %s, hard disk %s\n", qilin::utf8_path(disc).c_str(), qilin::utf8_path(data).c_str());
 
     host::catch_quit_requests(!headless);
+    if (!headless) host::watch_session_end();
 
     // The first thread: its information block (fs:[0] = end of the exception
     // chain) and the x87 control word the kernel starts a thread with. The

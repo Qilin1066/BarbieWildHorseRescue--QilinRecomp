@@ -64,6 +64,7 @@
 #include "start_up.hpp"
 #include "window.hpp"
 #include "input.hpp"
+#include "file_worker.hpp"
 #include "menu.hpp"
 #include "path.hpp"
 #include "profiler.hpp"
@@ -6374,6 +6375,8 @@ void shutdown_player() {
     if (platform::Input* input = config_storage().input) input->stop_rumble();
     shutdown_dsound();  // the mixer joined and a --dump-audio file finished, before the sound device goes
     shutdown_d3d();     // before the window and the controllers
+    platform::file_writes().wait();  // (settings the menu's close just changed)
+    quit_done();        // a Windows sign-out waits no longer for the game
 }
 
 namespace {

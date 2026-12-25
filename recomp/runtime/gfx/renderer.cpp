@@ -542,6 +542,9 @@ private:
     bool make_swapchain(uint32_t width, uint32_t height);
     bool recreate_surface();                         // after VK_ERROR_SURFACE_LOST_KHR
     void presented(VkResult shown);                  // what vkQueuePresentKHR's answer asks for
+    // vkQueueSubmit2, tried again for some seconds while memory is short.
+    void queue_submit(const VkSubmitInfo2& info, VkFence fence);
+    std::optional<std::chrono::steady_clock::time_point> submit_refused_;  // when the log last said so
     void not_shown(const std::string& why);          // a frame that didn't get as far as the window
     void suboptimal();                               // the swapchain still works but no longer matches the surface
     void create_draw_objects();
@@ -2032,7 +2035,7 @@ void VulkanRenderer::submit(VkSemaphore wait, VkSemaphore signal) {
         info.signalSemaphoreInfoCount = 1;
         info.pSignalSemaphoreInfos = &sg;
     }
-    check(vkQueueSubmit2(queue_, 1, &info, fence_), "vkQueueSubmit2");
+    queue_submit(info, fence_);
     // In flight: what it uses is kept with its slot, and the next slot
     // (once its own submission is done) takes the recording.
     Slot& done = slots_[slot_];
@@ -2188,6 +2191,30 @@ void VulkanRenderer::present_again() {
     show(color_[front_]);
 }
 
+// On Windows a submission is where a card another program has filled says so:
+// what it draws with doesn't fit all at once. Nothing of it has run then, and
+// it may go through once the frames before are done, or in a moment.
+void VulkanRenderer::queue_submit(const VkSubmitInfo2& info, VkFence fence) {
+    constexpr int kTries = 60;
+    VkResult r = vkQueueSubmit2(queue_, 1, &info, fence);
+    for (int k = 0; (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) && k < kTries; ++k) {
+        if (!k) {
+            // (It can be so at every frame for as long as another program holds the card's memory.)
+            if (const auto now = std::chrono::steady_clock::now(); !submit_refused_ || now - *submit_refused_ >= std::chrono::minutes(1)) {
+                submit_refused_ = now;
+                std::fprintf(stderr, "qilin: %s has no memory for a frame's work just now: trying again for %d seconds (said once a minute)\n",
+                             device_name_.c_str(), kTries / 20);
+            }
+            wait_idle();
+            drop_spare_targets();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        r = vkQueueSubmit2(queue_, 1, &info, fence);
+    }
+    check(r, "vkQueueSubmit2");
+}
+
 // The image acquire_early took isn't wanted (the swapchain is made again):
 // its semaphore will be signalled, and a semaphore must be waited on before
 // it's signalled again, so a submission of nothing waits on it.
@@ -2199,7 +2226,7 @@ void VulkanRenderer::drop_early_image() {
     VkSubmitInfo2 info{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     info.waitSemaphoreInfoCount = 1;
     info.pWaitSemaphoreInfos = &w;
-    check(vkQueueSubmit2(queue_, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit2");
+    queue_submit(info, VK_NULL_HANDLE);
     check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");  // the wait has run: the semaphore is free again (a swapchain made again is rare)
     acquire_free_.push_back(early_signal_);
     early_index_ = -1;

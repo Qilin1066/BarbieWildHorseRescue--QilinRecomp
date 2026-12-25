@@ -1018,6 +1018,14 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
         // limited to its requested access even when the host creates the file.
         mode |= std::ios::out | std::ios::trunc;
     }
+    // A save marked read-only (copied from a disc or by some backups) could never be saved again: the
+    // game's own files on its hard disk are never so, it has no way to mark them (kernel_io's file
+    // attributes don't reach the host's).
+    if ((truncate || writable) && exists && (object.permissions() & fs::perms::owner_write) == fs::perms::none) {
+        std::error_code marked;
+        fs::permissions(r->host, fs::perms::owner_write, fs::perm_options::add, marked);
+        if (!marked) std::fprintf(stderr, "qilin: %s was marked read-only: it no longer is, so the game can save\n", r->object.c_str());
+    }
     std::unique_ptr<std::fstream> f;
     int why = 0;
     if (!retry_while_held(

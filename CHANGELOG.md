@@ -31,6 +31,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Settings: "Sound output" and "Sound device" no longer say "from the next start": they work at once.
 - Sound: the sound kept ready follows the device's own needs, grows by itself when the device runs dry and comes down again, and comes back in without a click.
 - Quitting: Ctrl+C, closing the console window, and the computer shutting down end the game as its close button does, with everything written.
+- Quitting (Windows): signing out, restarting or shutting down while the game runs waits for its save and settings to be written, up to five seconds.
+- Saves: a save or a settings file marked read-only (copied from a disc, an archive or another PC) can be written again; every later save failed.
+- Graphics: a card whose memory another program has filled gets three seconds to take a frame's work before the game gives up; it ended at the first refusal.
+- Memory: when the computer has no memory for the game for a moment it waits up to two seconds for some, and says so in a window if none comes.
+- Screenshots: a full disk leaves no half-written picture, and the game goes on when the system can't start the thread that writes them.
 - Errors: a stop in the game or its driver, too little memory and a failed thread are said in a window with the reason, and files being written are finished first.
 - Log: the computer, the driver's version and the settings that aren't the defaults; and, when the game draws nothing for 15 seconds, what each of its threads waits for.
 - Recompiler: `cpuid`, `leave`, `xlat` and `cmpxchg8b` count as writing their registers, and a few x87 results (the sign of zero, NaN in `fprem`, tiny numbers in `fxam`) are the processor's own. The game is built again once.
