@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-25
+
 - Android: the game stays in landscape, either way up. Held upright, it turned with the phone and was a strip across the middle of the screen.
 - Android: after a call or a look at another app the game goes on where it was. Its clocks and sounds had run on meanwhile, and the controller went on rumbling.
 - Android and iPad: changes made in the settings menu are kept when you leave the app with the menu open and the system ends it.
