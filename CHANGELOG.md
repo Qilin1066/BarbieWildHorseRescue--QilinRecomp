@@ -5,6 +5,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ## [Unreleased]
 
 - Sound on a headset whose microphone is in use (Bluetooth "hands-free", as during a call) and on other devices with a low sample rate no longer has a harsh hiss and whistling in the treble. Every other device plays exactly what it did.
+- RecompLauncher shows a whole disc image that matches Redump's record of the USA disc as verified.
 
 ## [0.21.1] - 2026-12-25
 
