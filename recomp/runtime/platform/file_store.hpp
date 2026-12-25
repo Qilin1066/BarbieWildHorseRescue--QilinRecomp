@@ -16,6 +16,9 @@
 namespace qilin::platform {
 // All of a regular file; false (and `bytes` untouched) if it can't be read.
 bool read_file(const std::filesystem::path& path, std::string& bytes);
+// The same, waiting up to half a second while another program (a sync client, a backup, a virus scanner) holds the
+// file without sharing it, as the writes here do: for a file read once, where a failure lasts the whole run.
+bool read_file_waiting(const std::filesystem::path& path, std::string& bytes);
 // `text` as the whole of `destination`, through the checked replacement.
 bool atomic_write(const std::filesystem::path& destination, std::string_view text);
 // Publish a complete new file only if no entry already exists at the destination.

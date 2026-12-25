@@ -767,7 +767,7 @@ bool damaged_text(const std::string& text) {
 Settings load_settings(const std::filesystem::path& folder) {
     const std::filesystem::path path = settings_file(folder);
     std::string text;
-    if (!read_file(path, text)) {
+    if (!read_file_waiting(path, text)) {
         Settings defaults = default_settings();
         std::error_code ec;
         // Check the entry itself, including dangling links.
@@ -781,7 +781,7 @@ Settings load_settings(const std::filesystem::path& folder) {
             }
         }
         // Another process may have published its settings while this one started.
-        if (!read_file(path, text)) {
+        if (!read_file_waiting(path, text)) {
             const bool there = std::filesystem::symlink_status(path, ec).type() != std::filesystem::file_type::not_found;
             if (there) {
                 std::lock_guard lock(g_unreadable_mutex);
@@ -845,7 +845,7 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     const std::filesystem::path file = settings_file(folder);
     if (unreadable(file)) return false;  // said on screen as not saved (the menu)
     const std::string text = settings_text(s);
-    if (std::string there; read_file(file, there)) {
+    if (std::string there; read_file_waiting(file, there)) {
         // Nothing changed: not written again each time the menu closes (a
         // synced folder sent it anew, and a read-only file was reported as
         // unsaved with nothing to save).
