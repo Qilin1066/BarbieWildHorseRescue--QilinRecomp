@@ -49,6 +49,7 @@
 
 #include "capture.hpp"
 #include "gfx.hpp"
+#include "held_save.hpp"
 #include "nv2a_shaders.hpp"
 #include "spirv.hpp"
 #include "texture.hpp"
@@ -2081,6 +2082,10 @@ void swap(rt::Context& c) {
     if (n_fb > 2) roles.push_back(d.frame_buffers[(was_back + 1) % n_fb]);
     if (!d.cpu_frames.empty()) flush_cpu_frames(c, d);
     d.cpu_frames.clear();  // a lock lasts until the next Swap
+    if (std::string note = saves::unread_saves().take_note(); !note.empty()) {  // a save another program holds
+        std::fprintf(stderr, "qilin: %s\n", note.c_str());
+        if (d.menu) d.menu->banner(std::move(note));
+    }
     if (d.menu) d.menu->tick();  // what's drawn over this frame (the hint, the frame rate counter)
     const auto present_from = std::chrono::steady_clock::now();
     next_fsr3_frame(d);

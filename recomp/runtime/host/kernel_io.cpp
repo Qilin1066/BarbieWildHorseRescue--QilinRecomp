@@ -49,6 +49,7 @@
 
 #include "host.hpp"
 #include "file_io.hpp"
+#include "held_save.hpp"
 #include "earlier_saves.hpp"
 #include "file_store.hpp"
 #include "file_worker.hpp"
@@ -748,6 +749,9 @@ uint32_t preserve_save(const Device& device, const fs::path& path, bool deleting
     const bool exists = fs::exists(path, ec);
     if (ec) return kAccessDenied;
     if (!exists) return kSuccess;
+    // One the game couldn't read, as another program held it, isn't changed
+    // before it has: the game may take it for damaged and make a new one.
+    if (saves::unread_saves().refuses(path)) return kAccessDenied;
     // A save about to be rewritten on a disk without room for it and its
     // copy is refused as the game's "disk full" while it's still whole: it
     // was truncated first and then its bytes didn't fit, an empty save.
@@ -764,7 +768,10 @@ uint32_t preserve_save(const Device& device, const fs::path& path, bool deleting
     fs::create_directories(folder, ec);
     if (ec) return ec == std::errc::no_space_on_device ? kDiskFull : kAccessDenied;
     std::string bytes;
-    if (!retry_while_held([&] { return platform::read_file(path, bytes); }, open_was_held)) return kAccessDenied;
+    if (!retry_while_held([&] { return platform::read_file(path, bytes); }, open_was_held)) {
+        if (saves::held_by_another(path)) saves::unread_saves().not_written(path);
+        return kAccessDenied;
+    }
     if (g_history_failed.load()) {
         // After a failed publication: this copy before the change, or no change.
         closer().wait_closed({});  // the closer's publications done (one may have failed meanwhile)
@@ -1028,14 +1035,37 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
     }
     std::unique_ptr<std::fstream> f;
     int why = 0;
-    if (!retry_while_held(
-            [&] {
-                errno = 0;
-                f = std::make_unique<std::fstream>(r->host, mode);
-                why = errno;
-                return bool(*f);
-            },
-            open_was_held)) {
+    const auto open = [&] {
+        errno = 0;
+        f = std::make_unique<std::fstream>(r->host, mode);
+        why = errno;
+        return bool(*f);
+    };
+    // A save already there, asked for as it is, is waited for longer than the
+    // rest (held_save.hpp), the game's other threads running meanwhile: told
+    // it can't be opened, a game may take it for damaged and make a new one.
+    bool held = false, opened = false;
+    if (exists && !truncate && r->device->partition == 1) {
+        opened = open();
+        if (!opened && saves::held_by_another(r->host, writable)) {
+            std::optional<sched::Blocking> blocking;
+            blocking.emplace();
+            opened = saves::open_waiting(r->host, writable, &held, open);
+            // (Done with the lock before the processor is waited for, as a read is; then taken again.)
+            const bool locked = t_io_lock && t_io_lock->owns_lock();
+            if (locked) t_io_lock->unlock();
+            blocking.reset();
+            if (locked) *t_io_lock = sched::lock_without_processor(io_lock());
+            if (delete_pending(r->host)) return kDeletePending;  // (meanwhile)
+        } else if (!opened) {
+            opened = open();  // (let go between the two)
+        }
+    } else {
+        opened = retry_while_held(open, open_was_held);
+    }
+    if (!opened) {
+        if (held && (granted_access & kFileReadData)) saves::unread_saves().add(r->host);
+        else if (held) saves::unread_saves().not_written(r->host);
         note_failure(r->object, truncate || writable ? "opening for writing" : "opening", reason(why));
         return truncate || writable ? stream_failure(why, r->host, 0) : kAccessDenied;
     }
@@ -1362,6 +1392,7 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         const ReadResult r = read_file(*h, off, len, reinterpret_cast<char*>(c.mem + buf), blocking);
         status = r.status, done = r.done;
     }
+    if (!write && h->device->partition == 1 && (status == kSuccess || status == kEndOfFile)) saves::unread_saves().read(h->host);
     if (status == kSuccess) h->position = off + done;
     // Done with the handle. A transfer that gave the processor up lets the lock
     // go before it waits for the processor again: the thread running now may
@@ -1476,6 +1507,7 @@ uint32_t rename_file(const rt::Context& c, Handle& h, uint32_t in) {
     if (!h.device->writable) return kWriteProtected;
     if (!(h.granted_access & kDelete)) return kAccessDenied;
     if (h.host.empty() || h.host == h.device->root) return kAccessDenied;
+    if (saves::unread_saves().refuses(h.host)) return kAccessDenied;  // (moved away it is gone for the game too)
     const bool replace = rt::ld8(mem(c), in, 0) != 0;
     uint32_t status = kSuccess;
     const auto base = root_object(ld(c, in + 4), &status);
@@ -1598,6 +1630,7 @@ void nt_set_information_file(rt::Context& c) {
                 if (ec) { status = filesystem_status(ec, kNameNotFound); break; }
                 if (!empty) { status = kDirectoryNotEmpty; break; }
             }
+            if (saves::unread_saves().refuses(h->host)) { status = kAccessDenied; break; }  // not read yet (held_save.hpp)
             h->delete_on_close = h->delete_requested = true;
             break;
         case 4: {  // FileBasicInformation: the timestamp callers compare when copying and caching a file
