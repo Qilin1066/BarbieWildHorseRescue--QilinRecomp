@@ -102,6 +102,10 @@ bool start_video(std::string* error) {
     // The system's Back opens the settings menu (menu.cpp): it ended the
     // game's activity, the whole game, with one touch.
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    // Without it SDL lets a window that can be resized turn with the phone,
+    // whatever the app's manifest says: held upright, the game was a strip
+    // across the middle.
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #endif
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
         *error = std::string("can't start SDL's video: ") + SDL_GetError();
@@ -112,7 +116,25 @@ bool start_video(std::string* error) {
     return true;
 }
 
-#if defined(QILIN_IOS)
+// The app went to the background since pump last looked. Only watchers are
+// told; what a finger or key held must be let go all the same.
+std::atomic<bool> g_left{false};
+
+#if !defined(QILIN_IOS)
+std::atomic<void (*)(bool)> g_away{nullptr};
+
+// The app's coming and going, which SDL gives to watchers alone (they are
+// never queued), from inside SDL_PollEvent.
+bool SDLCALL on_away_event(void*, SDL_Event* e) {
+    if (e->type != SDL_EVENT_DID_ENTER_BACKGROUND && e->type != SDL_EVENT_DID_ENTER_FOREGROUND) return true;
+    const bool away = e->type == SDL_EVENT_DID_ENTER_BACKGROUND;
+    if (away) g_left.store(true);
+    std::printf("qilin_run: the app is %s\n", away ? "in the background: the game is paused" : "in front again: the game goes on");
+    std::fflush(stdout);
+    if (const auto action = g_away.load()) action(away);
+    return true;
+}
+#else
 SDL_MetalView g_metal_view = nullptr;
 std::atomic<bool> g_background{false}, g_parked{false};
 std::atomic<void (*)()> g_park_pause{nullptr};
@@ -122,6 +144,7 @@ std::atomic<void (*)()> g_park_pause{nullptr};
 bool SDLCALL on_app_event(void*, SDL_Event* e) {
     switch (e->type) {
     case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        g_left.store(true);
         if (!g_background.exchange(true)) {
             std::printf("qilin_run: the app is in the background: the game is paused\n");
             std::fflush(stdout);
@@ -225,14 +248,18 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
     }
     SDL_SetWindowMinimumSize(w->window_, 160, 120);
     w->pointer_until_ = SDL_GetTicks() + kPointerRestMs;
+    SDL_AddEventWatch(on_away_event, nullptr);
     return w;
 #endif
 }
 
 #if !defined(QILIN_IOS)
 Window::~Window() {
+    SDL_RemoveEventWatch(on_away_event, nullptr);
     if (window_) SDL_DestroyWindow(window_);
 }
+
+void Window::set_away(void (*away)(bool)) { g_away.store(away); }
 
 std::vector<const char*> Window::vulkan_instance_extensions() const {
     Uint32 n = 0;
@@ -474,8 +501,16 @@ void Window::note_place() {
 
 void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hook) {
     const SDL_WindowID window_id = SDL_GetWindowID(window_);
+    // (The app left: said before any event of its coming back.)
+    const auto tell_left = [&hook] {
+        if (!g_left.exchange(false) || !hook) return;
+        SDL_Event left{};
+        left.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+        hook(left);
+    };
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+        tell_left();
         if (!for_window(e, window_id)) continue;
         if (input) input->on_event(e);  // controller changes and our window's focus
         // (A move of nothing comes with the window's own changes, not the mouse's.)
@@ -518,6 +553,7 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         default: break;
         }
     }
+    tell_left();
     if (input) input->keep_rumbling();
 #if !defined(QILIN_IOS)
     // (SDL hides it only over this window.)

@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Android: the game stays in landscape, either way up. Held upright, it turned with the phone and was a strip across the middle of the screen.
+- Android: after a call or a look at another app the game goes on where it was. Its clocks and sounds had run on meanwhile, and the controller went on rumbling.
+- Android and iPad: changes made in the settings menu are kept when you leave the app with the menu open and the system ends it.
+- Android: when the game is closed it gets up to five seconds to finish what it is writing. After one second a save or the settings still being written could be cut off.
+- Linux: the launcher builds the game properly where it was started from another program's AppImage or in a shell with a developer's compiler settings (NixOS, say), and says plainly when the system's security rules (SELinux, AppArmor) refuse a program. On Bazzite and Silverblue its advice on Vulkan drivers names the right command.
+- Messages about other releases of the disc say plainly that they aren't officially supported.
+
 ## [0.21.0] - 2026-12-25
 
 - The launcher is new (40): the big files can go to another folder or drive, split disc images are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the game once in full.

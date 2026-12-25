@@ -870,6 +870,9 @@ void init_device_state(rt::Context& c) {
 }
 
 void guest_pause(std::chrono::milliseconds t);
+#if !defined(QILIN_IOS)
+void app_away(bool away);
+#endif
 
 void create_device(rt::Context& c) {
     const uint32_t pp = arg(c, 4), out = arg(c, 5);
@@ -947,6 +950,8 @@ void create_device(rt::Context& c) {
     // From here the app's going to the background waits for the game to
     // park (window.hpp), giving it the processor to get there.
     if (platform::Window* w = d->config.window) w->set_park_pause([] { guest_pause(std::chrono::milliseconds(5)); });
+#else
+    if (platform::Window* w = d->config.window) w->set_away(app_away);
 #endif
     for (int k = 0; k < 3; ++k)
         for (int i = 0; i < 256; ++i) d->gamma[k][i] = uint8_t(i);
@@ -1945,6 +1950,7 @@ bool parked_now(Device& d) {
     if (w->in_background()) {
         if (!parked) {
             d.renderer->park(true);
+            if (d.menu) d.menu->keep();
             parked = true;
             w->set_parked(true);
         }
@@ -1980,6 +1986,38 @@ void park_in_background(Device& d) {
     d.last_shown = {};
     d.frame_began = {};
     if (d.menu) d.menu->restart_frame_times();
+}
+#else
+// Android (Window::set_away): SDL holds the pumping thread, and so the whole
+// game, while the app is in the background, and pauses the sound device; but
+// the clocks went on. A game back after a call found the time gone from its
+// clocks at once, its sounds played out, and the controller had gone on
+// rumbling meanwhile (the window's loss of focus is only read after the
+// return). So the time away is taken off, as for the settings menu, which
+// may be open: then its own pause covers this one.
+void app_away(bool away) {
+    if (!g_device) return;
+    Device& d = *g_device;
+    static bool gone = false, clocks = false;
+    static host::clock::Clock::time_point since;
+    if (away == std::exchange(gone, away)) return;
+    if (away) {
+        if (d.menu) d.menu->keep();
+        clocks = !host::game_clock_paused();
+        if (!clocks) return;
+        if (d.config.input) d.config.input->stop_rumble();
+        since = host::clock::now();
+        host::game_clock_pause(true);
+        pause_audio(true);
+    } else if (clocks) {
+        pause_audio(false);
+        host::game_clock_pause(false);
+        if (d.config.input) d.config.input->resume_rumble();
+        d.epoch += host::clock::now() - since;
+        d.last_shown = {};
+        d.frame_began = {};
+        if (d.menu) d.menu->restart_frame_times();
+    }
 }
 #endif
 

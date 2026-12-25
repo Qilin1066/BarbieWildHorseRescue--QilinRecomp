@@ -473,8 +473,8 @@ void test_identify() {
               !i.checked);
         CHECK(i.message.starts_with("This is Barbie Horse Adventures: Wild Horse Rescue (Europe), VU-042 version 0: a release this port knows by its "
                                     "certificate (SHA-256 " + sha256_hex(europe) +
-                                    ", timestamp 1068050583 (built 5 November 2003), title ID 5655002A, regions 4 (Europe)), but has only been "
-                                    "checked against the USA release. It can't be built yet"));
+                                    ", timestamp 1068050583 (built 5 November 2003), title ID 5655002A, regions 4 (Europe)); it officially "
+                                    "supports the USA release. It can't be built yet"));
         CHECK(i.message.ends_with("This download supports the USA release of Barbie Horse Adventures: Wild Horse Rescue (VU-042)."));
         // The USA certificate on other bytes: changed or damaged, refused.
         auto changed = right;
