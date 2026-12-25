@@ -248,8 +248,15 @@ std::chrono::nanoseconds game_clock_stopped(std::chrono::steady_clock::time_poin
 // The time the computer slept is left out too. game_clock_look: the
 // scheduler's clock thread, each millisecond (a gap of seconds between two
 // looks is a sleep). game_clock_slept: the sleep left out up to `now`, for the
-// clocks kept elsewhere (the display's vblanks).
-void game_clock_look(std::chrono::steady_clock::time_point now);
+// clocks kept elsewhere (the display's vblanks). Linux's and Android's steady
+// clock stands still in a sleep, so there is nothing to leave out there, and
+// `boot_ahead` (boot_clock_ahead) tells of it. times_slept: how often the
+// computer has slept in the middle of the game, for the pause after one.
+void game_clock_look(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds boot_ahead = {});
+// How far the clock that goes on while the computer sleeps is ahead of the
+// steady one, on Linux and Android; elsewhere 0.
+std::chrono::nanoseconds boot_clock_ahead();
+uint32_t times_slept(std::chrono::steady_clock::time_point now);
 std::chrono::nanoseconds game_clock_slept(std::chrono::steady_clock::time_point now);
 void add_idle_hook(void (*hook)(rt::Context&));
 

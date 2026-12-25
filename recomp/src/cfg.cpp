@@ -231,10 +231,30 @@ void Cfg::resolve_jt(const std::vector<const Insn*>& hist, const XbeSection& sec
     std::optional<uint32_t> btable;
     ZydisRegister idx_reg = reg;
     // Walk back (excluding the jmp itself) for: [movzx reg, byte [r2 + T2]] ...
-    // then a bound on the index: `cmp idx, N` (N + 1 entries) or `and idx, 2^k - 1`.
+    // then a bound on the index: `cmp idx, N` and `ja` (N + 1 entries) or `jae` (N), or `and idx, 2^k - 1`.
     // Stop at anything else that writes the tracked register: an older bound
     // would describe a different value.
     std::optional<uint64_t> n;  // number of valid index values
+    // How many values below or at `limit` the jump after the compare at `cmp`
+    // lets go on to the table: `ja` limit + 1, `jae` limit. Any other jump
+    // (this path is the one that isn't taken), or none before the flags are
+    // written again, is no bound: left to the value ranges.
+    const auto let_by = [&](auto cmp, uint64_t limit) -> std::optional<uint64_t> {
+        for (auto next = cmp.base(); next != hist.end(); ++next) {
+            switch ((*next)->mnem) {
+            case ZYDIS_MNEMONIC_JNBE: return limit + 1;
+            case ZYDIS_MNEMONIC_JNB: return limit;
+            case ZYDIS_MNEMONIC_MOV:
+            case ZYDIS_MNEMONIC_MOVZX:
+            case ZYDIS_MNEMONIC_MOVSX:
+            case ZYDIS_MNEMONIC_LEA:
+            case ZYDIS_MNEMONIC_PUSH:
+            case ZYDIS_MNEMONIC_POP: break;  // (the flags stay)
+            default: return std::nullopt;
+            }
+        }
+        return std::nullopt;
+    };
     for (auto it = hist.rbegin() + 1; it != hist.rend(); ++it) {
         const Insn& i = **it;
         // [ebp + T2] is SS-relative by default, and flat all the same on the
@@ -250,8 +270,8 @@ void Cfg::resolve_jt(const std::vector<const Insn*>& hist, const XbeSection& sec
                             i.op[1].kind == Operand::Kind::Imm;
         if (on_idx && i.mnem == ZYDIS_MNEMONIC_CMP) {
             // The immediate is sign-extended by the decoder; the bound is unsigned at the register's width.
-            n = (i.op[1].imm & width_mask(i.op[0].size)) + 1;
-            out.how = "cmp";
+            n = let_by(it, i.op[1].imm & width_mask(i.op[0].size));
+            if (n) out.how = "cmp";
             break;
         }
         // `cmp idx, reg` with reg a constant pushed and popped just before
@@ -279,8 +299,8 @@ void Cfg::resolve_jt(const std::vector<const Insn*>& hist, const XbeSection& sec
                 if (writes_reg(j, k)) break;
             }
             if (constant) {
-                n = *constant + 1;
-                out.how = "cmp";
+                n = let_by(it, *constant);
+                if (n) out.how = "cmp";
             }
             break;
         }
@@ -1293,19 +1313,22 @@ void Cfg::run() {
     }
     imm_round();
     library_table_round();
-    {
-        // Declared entries nothing above found (no call, no pointer in a
-        // data section, no padding before them: a function right after
-        // another's ret, reached only through a table in a code section).
-        // Seeded last, so that one which is really a label of a function
-        // already found can't cut that function short: it is owned, and
-        // left for the caller to report.
+    // Declared entries nothing above found (no call, no pointer in a data
+    // section, no padding before them: a function right after another's ret,
+    // reached only through a table in a code section). Seeded last, so that
+    // one which is really a label of a function already found can't cut that
+    // function short: it is owned, and left for the caller to report.
+    // Returns whether any function was added.
+    auto seed_declared = [&] {
         std::vector<uint32_t> q;
         for (uint32_t e : declared_ | std::views::reverse)
             if (!funcs_.contains(e) && !owned_.contains(e) && xbe_.code_section_at(e)) q.push_back(e);
+        if (q.empty()) return false;
         known_.insert(q.begin(), q.end());
         run_queue(std::move(q), Origin::Reachable);
-    }
+        return true;
+    };
+    seed_declared();
 
     for (uint32_t s : strong_) evidence_.insert(s);
     evidence_.insert(declared_.begin(), declared_.end());
@@ -1402,6 +1425,10 @@ void Cfg::run() {
     // its gap (its bytes counted as owned while the gaps were seeded): seed
     // the gaps again over what survived, until that finds nothing.
     for (int pass = 0; pass < 4 && seed_gaps(); ++pass) settle();
+    // Or a declared entry: a weak seed at the jump table before one decoded
+    // on into it, and owned it until dropped as data (another game's table
+    // and entry, The Simpsons: Hit & Run's).
+    for (int pass = 0; pass < 4 && seed_declared(); ++pass) settle();
     compute_gaps();
     if (!cfg_.library_tables.empty())
         for (auto& s : xbe_.sections) {

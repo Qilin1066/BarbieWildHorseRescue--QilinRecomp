@@ -1097,6 +1097,52 @@ int main(int argc, char** argv) {
         }
     }
     {
+        // A declared entry right after a jump table that a weak seed (the
+        // table follows padding) decoded on through: it is owned when the
+        // declared ones are seeded, and is code again once that seed is
+        // dropped as data.
+        auto bytes = make_xbe();
+        std::memset(&bytes[0x102A], 0xCC, 0x16);  // up to 11010's table at 11040
+        put32(bytes, 0x1048, 0x11023);  // its bytes now decode to two-byte instructions, up to 1104C
+        const uint8_t setter[] = {
+            0x8B, 0x44, 0x24, 0x04,              // 1104C mov eax, [esp+4]
+            0x8B, 0x0D, 0x00, 0x20, 0x01, 0x00,  // 11050 mov ecx, [12000]
+            0x89, 0x41, 0x08,                    // 11056 mov [ecx+8], eax
+            0xC2, 0x04, 0x00,                    // 11059 ret 4
+        };
+        std::memcpy(&bytes[0x104C], setter, sizeof setter);
+        auto x5 = Xbe::parse(bytes);
+        CHECK(x5.has_value());
+        if (x5) {
+            Decoder d5(*x5);
+            CfgConfig declared = cc;
+            declared.entries = {0x1104C};
+            Cfg after_table(*x5, d5, declared);
+            after_table.run();
+            const auto& g = after_table.functions();
+            CHECK(!g.contains(0x11040));
+            CHECK(g.contains(0x1104C) && g.at(0x1104C).insns == (std::vector<uint32_t>{0x1104C, 0x11050, 0x11056, 0x11059}));
+        }
+    }
+    for (const uint8_t jump : {uint8_t(0x73), uint8_t(0x75)}) {
+        // 11010's switch with `jae` behind its `cmp eax, 2` has two entries,
+        // not three; with `jne`, which bounds nothing, the compare isn't believed.
+        auto bytes = make_xbe();
+        bytes[0x1017] = jump;
+        auto other = Xbe::parse(bytes);
+        CHECK(other.has_value());
+        if (!other) continue;
+        Decoder d(*other);
+        Cfg switches(*other, d, cc);
+        switches.run();
+        const auto& g = switches.functions();
+        CHECK(g.contains(0x11010) && g.at(0x11010).jtabs.size() == 1);
+        if (!g.contains(0x11010) || g.at(0x11010).jtabs.empty()) continue;
+        const JumpTable& t = g.at(0x11010).jtabs[0];
+        if (jump == 0x73) CHECK(t.how == "cmp" && t.bounded && t.entries == (std::vector<uint32_t>{0x11020, 0x11023}));
+        else CHECK(t.how != "cmp");
+    }
+    {
         // A table of pointers into unaligned library code (fmod's dispatch
         // table): an entry right after a jmp nothing owns is found only so
         // (one right after a ret already was, by the data-pointer sweep).

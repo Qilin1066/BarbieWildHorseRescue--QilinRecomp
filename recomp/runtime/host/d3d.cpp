@@ -216,7 +216,7 @@ struct Device {
     uint32_t memory_epoch = 0;
     std::chrono::steady_clock::time_point frame_began{};  // for the long-frame log
     mutable std::chrono::steady_clock::time_point epoch;  // vblank 0
-    std::chrono::nanoseconds slept_seen{0};              // of the computer's sleep, as Swap last saw it (the menu's pause)
+    uint32_t sleeps_seen = 0;                            // how often the computer slept, as Swap last saw it (the menu's pause)
     mutable std::chrono::nanoseconds slept{0};            // of the computer's sleep, what epoch has left out (vblanks_elapsed)
     uint8_t gamma[3][256];
     uint32_t heap = 0, heap_used = 0, heap_size = 0;  // guest memory for resource headers
@@ -2091,7 +2091,7 @@ void swap(rt::Context& c) {
                                             }, d.config.input);
         if (m->ok()) d.menu = std::move(m);
     }
-    if (const auto slept = host::game_clock_slept(host::clock::now()); std::exchange(d.slept_seen, slept) != slept && d.menu) d.menu->computer_slept();
+    if (const uint32_t sleeps = host::times_slept(host::clock::now()); std::exchange(d.sleeps_seen, sleeps) != sleeps && d.menu) d.menu->computer_slept();
     // The menu open: the game stands still under it. Its frame is shown again
     // with the menu over it until it closes; the time it was open is taken off
     // the game's clock (its vblanks) and the sound's, so nothing jumps.

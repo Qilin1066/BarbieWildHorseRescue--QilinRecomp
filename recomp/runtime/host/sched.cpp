@@ -552,7 +552,7 @@ void process_time(std::unique_lock<std::mutex>& lk, Clock::time_point now) {
     // game stood still under the settings menu (it stays put meanwhile).
     if (now >= s().next_ms + std::chrono::milliseconds(1)) {
         s().next_ms = now;
-        game_clock_look(now);
+        game_clock_look(now, boot_clock_ahead());
         write_tick_count(now);
         // A thread that gave way to one below it (NtYieldExecution) has the
         // processor back within this millisecond, as under virtual time,

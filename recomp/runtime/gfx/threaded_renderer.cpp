@@ -180,6 +180,7 @@ public:
 
     const std::string& device_name() const override { return device_name_; }
     const std::vector<std::string>& cards() const override { return cards_; }
+    const std::string& card_refused() const override { return r_->card_refused(); }  // (said once, as it is made)
     // (This side's copy: the render thread lowers the resolution where a target the game makes has no room at it.)
     const Config& config() const override { return config_; }
 

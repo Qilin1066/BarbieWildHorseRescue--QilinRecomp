@@ -1,7 +1,9 @@
 // The Xbox's time-stamp counter, from the host's clock: what lifted `rdtsc`
 // reads (XAPI's QueryPerformanceCounter, the engine's timers).
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <mutex>
 
 #include "clock.hpp"
@@ -29,6 +31,8 @@ constexpr int64_t kAsleep = 5'000'000'000;
 constexpr int64_t kKept = 50'000'000;
 std::atomic<int64_t> g_looked{0};  // the last look, ns on the clock; 0: none yet (or virtual time)
 std::atomic<int64_t> g_slept{0};   // ns left out for sleep (in g_skipped too)
+std::atomic<uint32_t> g_sleeps{0};  // how often it slept, not counting one in a pause (times_slept)
+std::atomic<int64_t> g_ahead{-1};   // boot_clock_ahead at the last look; -1: none yet
 
 int64_t ns_of(clock::Clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
@@ -48,6 +52,9 @@ void close_gap_locked(int64_t now) {
         if (!g_paused.load(std::memory_order_relaxed)) {
             g_slept.fetch_add(now - last - kKept, std::memory_order_relaxed);
             g_skipped.fetch_add(now - last - kKept, std::memory_order_relaxed);
+#if !defined(__linux__)  // (there the clock stood still: a gap is a process held up)
+            g_sleeps.fetch_add(1, std::memory_order_release);
+#endif
         }
         return;
     }
@@ -89,12 +96,35 @@ void game_clock_pause(bool on) {
     g_paused.store(on, std::memory_order_release);
 }
 
-void game_clock_look(clock::Clock::time_point now) {
+std::chrono::nanoseconds boot_clock_ahead() {
+#if defined(__linux__)
+    const auto read = [](clockid_t id) {
+        timespec t{};
+        clock_gettime(id, &t);
+        return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+    };
+    const int64_t steady = read(CLOCK_MONOTONIC);
+    return std::chrono::nanoseconds(std::max<int64_t>(read(CLOCK_BOOTTIME) - steady, 0));
+#else
+    return std::chrono::nanoseconds(0);
+#endif
+}
+
+void game_clock_look(clock::Clock::time_point now, std::chrono::nanoseconds boot_ahead) {
     if (clock::is_virtual()) return;
     close_gap(now);
     // (Another reader may have moved the look on past `now` meanwhile: kept.)
     int64_t last = g_looked.load(std::memory_order_relaxed);
     if (last < ns_of(now)) g_looked.compare_exchange_strong(last, ns_of(now), std::memory_order_acq_rel);
+    // (A second: more than lies between the readings of the two clocks.)
+    if (const int64_t before = g_ahead.exchange(boot_ahead.count(), std::memory_order_relaxed);
+        before >= 0 && boot_ahead.count() - before > 1'000'000'000 && !g_paused.load(std::memory_order_relaxed))
+        g_sleeps.fetch_add(1, std::memory_order_release);
+}
+
+uint32_t times_slept(clock::Clock::time_point now) {
+    close_gap(now);
+    return g_sleeps.load(std::memory_order_acquire);
 }
 
 std::chrono::nanoseconds game_clock_slept(clock::Clock::time_point now) {

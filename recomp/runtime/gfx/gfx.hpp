@@ -205,6 +205,8 @@ public:
     virtual const std::string& device_name() const = 0;  // "NVIDIA GeForce …", "llvmpipe (LLVM …)"
     // The graphics cards that can draw the game, by the names Config::card takes (none for one that draws on the processor).
     virtual const std::vector<std::string>& cards() const = 0;
+    // Why the card asked for (Config::card) isn't the one that draws; empty where it is, or none was.
+    virtual const std::string& card_refused() const = 0;
     virtual const Config& config() const = 0;
 
     // Clears the back buffer and/or the depth and stencil buffers: all of

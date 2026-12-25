@@ -22,6 +22,20 @@ int main() {
         game_clock_look(t + 20s);
         game_clock_pause(false);
         if (game_clock_slept(t + 20s) != 9950ms) return 13;
+        // How often it slept: the gap above where the steady clock runs on in
+        // a sleep (not the pause's); on Linux the other clock tells, once for each.
+#if defined(__linux__)
+        if (times_slept(t + 20s) != 0) return 14;
+#else
+        if (times_slept(t + 20s) != 1) return 14;
+#endif
+        game_clock_look(t + 21s, 100s);
+        const auto from_here = times_slept(t + 21s);
+        game_clock_look(t + 22s, 100s + 5ms);
+        if (times_slept(t + 22s) != from_here) return 15;
+        game_clock_look(t + 23s, 8h);
+        game_clock_look(t + 24s, 8h);
+        if (times_slept(t + 24s) != from_here + 1 || game_clock_slept(t + 24s) != 9950ms) return 16;
     }
     // The player's time zone from a system that only says its offset at a
     // moment (time.hpp), 2026's rules: the changes found, standard time the
