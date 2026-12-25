@@ -9,6 +9,8 @@
 // drift between the device's clock and the host's.
 #pragma once
 
+#include "../audio_band_limit.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -154,6 +156,7 @@ private:
     // (These too under mu_, but for set_target's first call.)
     uint32_t fade_in_ = 0;    // frames still to fade in, after a device opened or ran dry
     std::vector<float> faded_;
+    AudioBandLimit band_limit_;      // for a device of a low rate, on the samples as they are queued
     bool flowing_ = false;    // frames have gone to this stream: an empty queue now is a dry device
     GrownCushion grown_;
     uint32_t least_ms_ = 60;  // select_latency's

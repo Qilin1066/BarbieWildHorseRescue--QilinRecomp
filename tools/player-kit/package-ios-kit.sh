@@ -81,7 +81,7 @@ trap cleanup EXIT
 configure -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS "-DCMAKE_OSX_SYSROOT=$sysroot" \
       -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 "-DQILIN_MOLTENVK_STATIC=$moltenvk" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_SYSTEM_SDL=OFF -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
-cmake --build "$build" --target wildhorse_ios_kit --parallel
+cmake --build "$build" --target wildhorse_ios_kit --parallel "$(sysctl -n hw.ncpu)"  # (make takes no number for no limit)
 
 mkdir -p "$out/lib" "$out/include" "$out/xcode"
 cp "$build/ios-kit/lib/lib${game}_ios_kit.a" "$out/lib/"
