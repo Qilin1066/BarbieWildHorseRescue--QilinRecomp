@@ -202,12 +202,15 @@ float game_step();
 // The volume of what's played (0 to 1), and pausing the sound with the game
 // (the settings menu): nothing is mixed and the audio clock stands still.
 void set_output_volume(float volume);
+// Both sides the same, and the balance between them (-1 left only, 1 right only).
+void set_output_sides(bool mono, float balance);
 void pause_audio(bool paused);
 // The sound settings changed while the game runs: the output opened again on
 // the device named (empty: the system's default), or with 2 or 6 channels
 // (0: the device's own). Nothing without sound output.
 void set_audio_device(const std::string& device);
 void set_audio_channels(uint32_t channels);
+void set_audio_latency(uint32_t ms);  // sound kept ready, at least (platform::AudioOut::select_latency)
 
 // DirectSound (dsound.cpp), over the software mixer; dump_wav non-empty
 // writes everything mixed there (--dump-audio).

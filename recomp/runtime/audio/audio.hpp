@@ -409,6 +409,21 @@ private:
     std::vector<float> last_, tail_;
 };
 
+// The settings' mono and balance, on what goes to the device: interleaved
+// frames of 2 or 6 channels (front left, right, centre, LFE, back left,
+// right), in place. A new balance (-1 left only, 1 right only) comes in over
+// kRamp frames. Neither: nothing is touched.
+class Sides {
+public:
+    static constexpr uint32_t kRamp = kOutputRate / 200;  // frames
+    // `stereo`: the same frames folded to stereo (what mono is made of; 6
+    // channels play it from the front pair, the others silent).
+    void process(float* io, const float* stereo, uint32_t frames, uint32_t channels, bool mono, float balance);
+
+private:
+    float balance_ = 0;
+};
+
 // Xbox ADPCM: decodes one block (36 bytes per channel, channel headers then
 // interleaved 4-byte groups) into 64 samples per channel.
 void decode_xbox_adpcm_block(const uint8_t* block, uint32_t channels, int16_t out[][64]);

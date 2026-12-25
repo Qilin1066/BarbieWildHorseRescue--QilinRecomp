@@ -170,6 +170,7 @@ int main() {
         CHECK(settings_text(back) == text);
         for (const char* section : {"[display]", "[controls]", "[sound]", "[console]"}) CHECK(has(text, section));
         for (const char* key : {"fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =", "scanlines =", "mask =",
+                                "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "match_refresh =", "frame_limit = off", "menu_size =", "mono =", "balance =", "latency =",
                                 "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "dump_textures =", "graphics_card =", "auto_pause =", "pause_asleep =", "aspect =", "resolution =", "hud =", "rumble =",
                                 "hud_placement =", "hud_inset_x =", "hud_inset_y =",
                                 "volume =", "channels =", "language ="})
@@ -194,6 +195,10 @@ int main() {
         s.mask = 90;
         s.vsync = false;
         s.frame_rate = Settings::FrameRate::Unlimited;
+        s.brightness = 120, s.contrast = 85, s.gamma = 140, s.saturation = 0;
+        s.colour_aid = Settings::ColourAid::Tritanopia;
+        s.match_refresh = true, s.frame_limit = 90, s.menu_size = 150;
+        s.mono = true, s.balance = 35, s.sound_latency = 120;
         s.low_latency = false;
         s.performance_overlay = true;
         s.anisotropy = 16;
@@ -216,6 +221,8 @@ int main() {
         CHECK(warnings.empty());
         CHECK(b.fullscreen && b.scaling == Settings::Scaling::Integer && b.smooth && b.fsr && b.sharpness == 35 && b.smaa);
         CHECK(b.look == Settings::Look::Crt && b.scanlines == 10 && b.mask == 90 && !b.vsync);
+        CHECK(b.brightness == 120 && b.contrast == 85 && b.gamma == 140 && b.saturation == 0 && b.colour_aid == Settings::ColourAid::Tritanopia);
+        CHECK(b.match_refresh && b.frame_limit == 90 && b.menu_size == 150 && b.mono && b.balance == 35 && b.sound_latency == 120);
         CHECK(b.fsr3 == Settings::Fsr3::Off);
         // FSR 3 is the anti-aliasing, in its mode (either key first), and SMAA's off with it.
         const Settings f = parse_settings("[display]\nfsr3_mode = balanced\nantialiasing = fsr3\n", warnings);
@@ -443,22 +450,24 @@ int main() {
         // Each page of the menu back to its defaults, and only its own.
         Settings t = default_settings();
         t.vsync = false, t.draw_distance = 4, t.anisotropy = 16, t.fullscreen = true, t.volume = 10, t.rumble = false, t.language = 3;
+        t.gamma = 150, t.frame_limit = 90, t.balance = 0, t.colour_aid = Settings::ColourAid::Protanopia;
         t.keys[kCtlA] = {"Q"};
         bind_pad(t, kCtlA, kCtlB);
         Settings d = t;
         default_display(d);
         CHECK(d.vsync && d.draw_distance == 1 && d.anisotropy == 1 && d.fullscreen && d.volume == 10 && !d.rumble);
+        CHECK(d.gamma == 100 && !d.frame_limit && d.colour_aid == Settings::ColourAid::Off && d.balance == 0);
         d = t;
         default_controls(d);
         CHECK(d.rumble && d.keys[kCtlA] == default_settings().keys[kCtlA] && d.pad == default_pad_map() && !d.vsync && d.volume == 10);
         d = t;
         default_game(d);
-        CHECK(d.volume == 100 && d.language == 1 && !d.vsync && !d.rumble);
+        CHECK(d.balance == 50 && d.gamma == 150 && d.volume == 100 && d.language == 1 && !d.vsync && !d.rumble);
         // The Original comparison draws as far as the console, and gives the distance back after.
         set_original_display(t, true);
-        CHECK(t.draw_distance == 1);
+        CHECK(t.draw_distance == 1 && t.gamma == 100 && t.colour_aid == Settings::ColourAid::Protanopia);
         set_original_display(t, false);
-        CHECK(t.draw_distance == 4);
+        CHECK(t.draw_distance == 4 && t.gamma == 150);
     }
     {
         // The menu's text: never wider than about 70 characters fit, never
@@ -468,6 +477,14 @@ int main() {
         CHECK(menu_scale(640, 1400, 1) <= 640.0f / 490.0f);  // tall and narrow: by its width
         CHECK(menu_scale(1280, 720, 2) == 2.0f);             // a 200% display
         CHECK(menu_scale(100, 100, 1) == 0.75f);
+        // The player's own size, within the same bounds.
+        CHECK(menu_scale(1280, 720, 1, 100) == 1.25f && menu_scale(1280, 720, 1, 200) == 2.5f && menu_scale(1280, 720, 1, 75) == 0.9375f);
+        CHECK(menu_scale(640, 480, 1, 200) <= 640.0f / 490.0f && menu_scale(640, 480, 1, 75) == 0.75f);
+    }
+    {
+        // Refresh rates that show 60 frames a second evenly.
+        for (const double hz : {60.0, 59.94, 120.0, 119.88, 240.0, 359.99}) CHECK(even_refresh(hz));
+        for (const double hz : {0.0, 50.0, 75.0, 100.0, 144.0, 165.0}) CHECK(!even_refresh(hz));
     }
     {
         // The window's place: read back as written, refused when it can't be one,

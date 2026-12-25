@@ -60,6 +60,14 @@ struct Picture {
     float mask = 0.3f;       // CRT: the phosphor stripes' strength, 0..1
     bool vsync = true;       // at the display's refresh, no tearing; off: the lowest latency
     bool low_latency = true; // with vsync, the fewest swapchain images: at most one frame queued
+    // The picture's colours on their way to the window, after the game's
+    // gamma ramp; 1 leaves each as the game has it. Contrast is about the
+    // middle grey; gamma above 1 lightens the dark parts; saturation 0 is
+    // black and white.
+    float brightness = 1.0f, contrast = 1.0f, gamma = 1.0f, saturation = 1.0f;
+    // Colours that a kind of colour blindness confuses, moved apart: what of
+    // the picture that eye can't see goes into the colours it can.
+    enum class ColourAid : uint8_t { Off, Protanopia, Deuteranopia, Tritanopia } colour_aid = ColourAid::Off;
     // The shape the frame is shown at, width over height: 4:3, or 16:9 for a
     // game drawing for a widescreen TV (squeezed into the same frame).
     float aspect = 4.0f / 3.0f;

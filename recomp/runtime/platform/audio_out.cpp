@@ -11,7 +11,6 @@
 namespace qilin::platform {
 
 namespace {
-constexpr uint32_t kCushionMs = 60;     // queued ahead of the device: two of the game's 30 Hz frames, with room
 constexpr float kMaxTrim = 0.005f;      // the most the playback rate is trimmed by, either way
 constexpr uint64_t kDeviceCheckMs = 1000;
 constexpr uint32_t kFade = 240;           // frames the sound comes in over from silence after a device opens: 5 ms
@@ -73,10 +72,12 @@ bool GrownCushion::played(uint32_t frames, uint32_t rate) {
     return true;
 }
 
-uint32_t AudioOut::cushion_for(uint32_t frames, uint32_t rate) {
-    if (!frames || !rate) return kCushionMs;
+// (60 ms, the usual least: two of the game's 30 Hz frames, with room.)
+uint32_t AudioOut::cushion_for(uint32_t frames, uint32_t rate, uint32_t least) {
+    least = std::min(least, kMostCushionMs);
+    if (!frames || !rate) return least;
     const uint64_t turns_ms = uint64_t(frames) * 2000 / rate + 20;
-    return uint32_t(std::clamp<uint64_t>(turns_ms, kCushionMs, kMostCushionMs));
+    return uint32_t(std::clamp<uint64_t>(turns_ms, least, kMostCushionMs));
 }
 
 void AudioOut::set_target() { target_frames_ = std::max(uint32_t(uint64_t(rate_) * (base_ms_ + grown_.ms()) / 1000), 1u); }
@@ -87,7 +88,7 @@ void AudioOut::follow_device() {
     SDL_AudioSpec dev{};
     int frames = 0;
     if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &dev, &frames) || frames <= 0 || dev.freq <= 0) return;
-    const uint32_t ms = cushion_for(uint32_t(frames), uint32_t(dev.freq));
+    const uint32_t ms = cushion_for(uint32_t(frames), uint32_t(dev.freq), least_ms_);
     if (ms == base_ms_) return;
     base_ms_ = ms;
     set_target();
@@ -141,7 +142,7 @@ bool AudioOut::start(uint32_t rate, uint32_t channels, const std::string& device
         asked_channels_ = channels;
         channels_ = channels ? channels : 2;
         device_ = device;
-        base_ms_ = kCushionMs;
+        base_ms_ = least_ms_;
         set_target();
         fallback_on_retry_ = false;
         rejected_device_id_ = 0;
@@ -156,6 +157,10 @@ void AudioOut::select_device(const std::string& device) {
     const std::lock_guard lock(mu_);
     requested_device_ = device;
     device_requested_ = true;
+}
+void AudioOut::select_latency(uint32_t ms) {
+    const std::lock_guard lock(mu_);
+    if (std::exchange(least_ms_, std::clamp(ms, 20u, kMostCushionMs)) != least_ms_) next_format_check_ = 0;  // (taken up at the next push)
 }
 void AudioOut::select_channels(uint32_t channels) {
     if (channels != 0 && channels != 2 && channels != 6) return;

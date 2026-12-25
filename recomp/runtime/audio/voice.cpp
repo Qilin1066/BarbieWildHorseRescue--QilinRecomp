@@ -894,6 +894,27 @@ const std::vector<float>& OutputGain::stop() {
     return tail_;
 }
 
+void Sides::process(float* io, const float* stereo, uint32_t frames, uint32_t channels, bool mono, float balance) {
+    if (channels != 2 && channels != 6) return;
+    if (mono)
+        for (uint32_t i = 0; i < frames; ++i) {
+            float* f = io + size_t(i) * channels;
+            const float x = 0.5f * (stereo[2 * i] + stereo[2 * i + 1]);
+            f[0] = f[1] = x;
+            for (uint32_t ch = 2; ch < channels; ++ch) f[ch] = 0;
+        }
+    balance = std::clamp(balance, -1.0f, 1.0f);
+    if (balance == 0 && balance_ == 0) return;
+    constexpr float step = 2.0f / float(kRamp);
+    for (uint32_t i = 0; i < frames; ++i) {
+        balance_ = balance_ < balance ? std::min(balance_ + step, balance) : std::max(balance_ - step, balance);
+        const float left = 1.0f - std::max(balance_, 0.0f), right = 1.0f + std::min(balance_, 0.0f);
+        float* f = io + size_t(i) * channels;
+        f[0] *= left, f[1] *= right;
+        if (channels == 6) f[4] *= left, f[5] *= right;
+    }
+}
+
 void Limiter::process(float* io, uint32_t frames) {
     // Each frame waits kLookahead frames in the ring; slot pos_ holds the
     // one going out now, then pos_ + 1 … the ones after it, k frames from

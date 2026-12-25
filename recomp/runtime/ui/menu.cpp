@@ -127,12 +127,12 @@ struct Language {
 // language. The voices are English whatever the text.
 constexpr Language kLanguages[] = {{1, "English"}, {3, "Deutsch"}, {4, "Fran\xc3\xa7" "ais"}, {5, "Espa\xc3\xb1ol"}, {6, "Italiano"}};
 
-void apply_menu_size(SDL_Window* window) {
+void apply_menu_size(SDL_Window* window, unsigned percent) {
     int width = 0, height = 0;
     if (!SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0) return;
     // The display's own scale, less what the window's units already have of it (macOS, Wayland).
     const float shown = SDL_GetWindowDisplayScale(window), density = SDL_GetWindowPixelDensity(window);
-    const float scale = menu_scale(float(width), float(height), shown > 0 && density > 0 ? shown / density : 1.0f);
+    const float scale = menu_scale(float(width), float(height), shown > 0 && density > 0 ? shown / density : 1.0f, percent);
     auto& current = ImGui::GetStyle();
     if (current.FontScaleMain == scale) return;
     ImGuiStyle style;
@@ -160,7 +160,7 @@ Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;  // no layout file: the settings are wildhorserescue.ini
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    apply_menu_size(window_.sdl());
+    apply_menu_size(window_.sdl(), s_.menu_size);
     if (!ImGui_ImplSDL3_InitForVulkan(window_.sdl())) return;
     // Every controller works the menu, not only the first one SDL lists
     // (which can be a virtual pad, or a wheel's base).
@@ -468,7 +468,7 @@ void Menu::tick() {
         ImGui_ImplVulkan_CreateMainPipeline(&main);
     }
     ImGui_ImplVulkan_NewFrame();
-    apply_menu_size(window_.sdl());
+    apply_menu_size(window_.sdl(), s_.menu_size);
     // The pointer is ImGui's to show while the menu is up; otherwise the
     // window hides it once the mouse rests (the backend showed it again at
     // every frame of the hint or the frame times).
@@ -787,7 +787,27 @@ void Menu::display_page() {
         // kept as full screen for the next start.
         if (window_.set_fullscreen(full)) s_.fullscreen = full;
     }
+#if !defined(__ANDROID__)
+    {
+        int on = -1;
+        const std::vector<std::string> screens = window_.screens(&on);
+        if (screens.size() > 1 && ImGui::BeginCombo("Screen", on >= 0 ? screens[size_t(on)].c_str() : "?")) {
+            for (int k = 0; k < int(screens.size()); ++k)
+                if (ImGui::Selectable(screens[size_t(k)].c_str(), k == on) && k != on && !window_.move_to_screen(k))
+                    note_ = "The system refused the switch.";
+            ImGui::EndCombo();
+        }
+    }
 #endif
+#endif
+    {
+        const auto percent = [](uint32_t size) { return size == 100 ? std::string("100% (what suits the window)") : std::to_string(size) + "%"; };
+        if (ImGui::BeginCombo("Menu size", percent(s_.menu_size).c_str())) {
+            for (const uint32_t size : {75u, 100u, 125u, 150u, 175u, 200u})
+                if (ImGui::Selectable(percent(size).c_str(), s_.menu_size == size)) s_.menu_size = size, changed();
+            ImGui::EndCombo();
+        }
+    }
     if (ImGui::Button("Save a screenshot (F12)")) screenshot_wanted_ = true;
     dim_beside("(the picture without this menu, in the data folder)");
     ImGui::SeparatorText("Picture");
@@ -845,11 +865,48 @@ void Menu::display_page() {
         if (ImGui::SliderInt("Scanlines", &scan, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.scanlines = uint32_t(scan), changed();
         if (ImGui::SliderInt("Phosphor stripes", &mask, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.mask = uint32_t(mask), changed();
     }
+    ImGui::SeparatorText("Colours");
+    {
+        // In percent of the game's.
+        const auto percent = [&](const char* label, uint32_t& value, int least, int most) {
+            int v = int(value);
+            if (ImGui::SliderInt(label, &v, least, most, "%d%%", ImGuiSliderFlags_AlwaysClamp)) value = uint32_t(v), changed();
+        };
+        percent("Brightness", s_.brightness, 50, 150);
+        percent("Contrast", s_.contrast, 50, 150);
+        percent("Gamma (the dark parts' light)", s_.gamma, 50, 200);
+        percent("Saturation", s_.saturation, 0, 200);
+        if (ImGui::Button("Colours as the game's")) s_.brightness = s_.contrast = s_.gamma = s_.saturation = 100, changed();
+        static const char* const kAids[] = {"Off", "Red and green (protanopia)", "Red and green (deuteranopia)", "Blue and yellow (tritanopia)"};
+        int aid = int(s_.colour_aid);
+        if (ImGui::Combo("Colour blindness aid", &aid, kAids, 4)) s_.colour_aid = platform::Settings::ColourAid(uint8_t(aid)), changed();
+        dim_beside("(moves apart the colours that are easily confused)");
+    }
+    ImGui::SeparatorText("Frame rate");
     if (ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync)) changed();
     {
         static const char* const kRates[] = {"Original (the console's)", "60", "The display's refresh rate", "Unlimited"};
         int rate = int(s_.frame_rate);
         if (ImGui::Combo("Frame rate", &rate, kRates, 4)) s_.frame_rate = platform::Settings::FrameRate(rate), changed();
+        using Rate = platform::Settings::FrameRate;
+        if (s_.frame_rate == Rate::Display || s_.frame_rate == Rate::Unlimited) {
+            bool limit = s_.frame_limit != 0;
+            if (ImGui::Checkbox("At most", &limit)) s_.frame_limit = limit ? 90 : 0, changed();
+            if (limit) {
+                ImGui::SameLine();
+                int most = int(s_.frame_limit);
+                if (ImGui::SliderInt("frames a second", &most, 30, 1000, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic))
+                    s_.frame_limit = uint32_t(most), changed();
+            } else {
+                dim_beside("(a limit of your own, for a variable refresh screen or a cooler computer)");
+            }
+        }
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+        else if (s_.vsync) {
+            if (ImGui::Checkbox("Full screen at a multiple of 60 Hz", &s_.match_refresh)) changed();
+            dim_beside("(where the screen has one and the desktop's rate isn't)");
+        }
+#endif
     }
     if (ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency)) changed();
     if (ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay)) changed();
@@ -918,6 +975,7 @@ void Menu::display_page() {
                 if (ImGui::Selectable(name.c_str(), s_.graphics_card == name)) s_.graphics_card = name, changed();
             ImGui::EndCombo();
         }
+        if (const std::string& why = renderer_.card_refused(); !why.empty()) warn("The one chosen when the game started isn't in use: " + why + ".");
     }
     ImGui::Separator();
     if (confirmed_button("This page back to the defaults", "Every setting on this page but full screen goes back to its default.", "Reset")) {
@@ -941,6 +999,10 @@ void Menu::controls_page() {
         int strength = int(s_.rumble_strength);
         if (ImGui::SliderInt("Rumble strength", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp))
             s_.rumble_strength = uint32_t(strength), changed();
+        if (input_) {
+            beside(button_width("Try it"));
+            if (ImGui::Button("Try it")) input_->try_rumble();
+        }
     }
     int zone = int(s_.stick_deadzone);
     if (ImGui::SliderInt("Stick dead zone", &zone, 0, 50, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.stick_deadzone = uint32_t(zone), changed();
@@ -1022,6 +1084,13 @@ void Menu::game_page() {
     int volume = int(s_.volume);
     if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = uint32_t(volume), changed();
     if (ImGui::Checkbox("Mute when another window has the focus", &s_.mute_unfocused)) changed();
+    if (ImGui::Checkbox("Mono (the same from both sides)", &s_.mono)) changed();
+    int balance = int(s_.balance);
+    const std::string side = balance == 50 ? std::string("Middle") : (balance < 50 ? "Left " : "Right ") + std::to_string(2 * std::abs(balance - 50)) + "%%";
+    if (ImGui::SliderInt("Balance", &balance, 0, 100, side.c_str(), ImGuiSliderFlags_AlwaysClamp)) s_.balance = uint32_t(balance), changed();
+    int latency = int(s_.sound_latency);
+    if (ImGui::SliderInt("Sound latency", &latency, 20, 200, "%d ms", ImGuiSliderFlags_AlwaysClamp)) s_.sound_latency = uint32_t(latency), changed();
+    dim_beside("(less is sooner heard; more is safer on a slow computer)");
     static const char* kChannels[] = {"The device's own (5.1 where it has six speakers)", "Stereo", "5.1"};
     int channels = s_.channels == 2 ? 1 : s_.channels == 6 ? 2 : 0;
     if (ImGui::Combo("Sound output", &channels, kChannels, 3)) s_.channels = channels == 1 ? 2 : channels == 2 ? 6 : 0, changed();

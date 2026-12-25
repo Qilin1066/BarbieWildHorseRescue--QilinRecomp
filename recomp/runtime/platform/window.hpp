@@ -63,8 +63,15 @@ public:
     void keep_pointer(bool on) { keep_pointer_ = on; }
     // F11, or Alt with either Enter key: the keys that switch full screen.
     static bool fullscreen_keys(const SDL_Event& e);
+    // The screens by name, the one the window is on in *current (-1: not
+    // known), for the settings menu; none where there's no choice (phones).
+    std::vector<std::string> screens(int* current) const;
+    bool move_to_screen(int index);  // by screens' order; full screen stays full screen there
     bool fullscreen() const;
     bool set_fullscreen(bool on);  // false if the system refused (logged)
+    // Full screen at a refresh that is a whole multiple of 60 Hz, where the
+    // desktop's isn't and the screen has one at its size.
+    void set_even_refresh(bool on);
     // F11 or Alt+Enter switched full screen since the last call: true once,
     // with *on what was asked for (the window may still be on its way), so
     // the setting can follow it.
@@ -103,6 +110,7 @@ private:
     WindowPlace place_, seen_;
     bool place_kept_ = false;
     uint64_t seen_at_ = 0;
+    bool even_refresh_ = false;   // set_even_refresh
     uint32_t place_display_ = 0;  // SDL's display id, maximised or full screen
 };
 

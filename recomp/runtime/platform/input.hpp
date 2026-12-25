@@ -82,6 +82,10 @@ public:
     // for) and stick dead zone (stick_dead_zone, 0-50 percent).
     void set_rumble_strength(uint32_t percent);
     void set_stick_deadzone(uint32_t percent);
+    // Every controller's motors run for a moment at the settings' strength,
+    // paused or not: how strong that is, felt from the settings menu.
+    // keep_rumbling ends it.
+    void try_rumble();
     bool focused() const { return focused_; }  // the window has the keyboard focus (always, with no window)
     // The motors stopped while the game stands still (the settings menu, the
     // app in the background, a run ending); resume_rumble starts again what
@@ -129,6 +133,7 @@ private:
     std::array<Port, kPorts> ports_{};
     bool started_ = false;
     bool rumble_on_ = true;
+    uint64_t try_until_ = 0;  // try_rumble's end, in SDL's milliseconds (0: none under way)
     bool rumble_paused_ = false;  // stop_rumble until resume_rumble or the game's next request
     bool focused_ = true;  // the window has the keyboard focus (true with no window)
     uint32_t rumble_strength_ = 100, stick_deadzone_ = 0;

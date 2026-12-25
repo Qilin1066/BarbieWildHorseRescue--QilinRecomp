@@ -101,4 +101,11 @@ inline PlaceRect fit_place(const PlaceRect& saved, std::span<const PlaceRect> ar
     return r;
 }
 
+// Whether a refresh rate shows 60 frames a second evenly: a whole multiple of 60 Hz, or of 59.94.
+inline bool even_refresh(double hz) {
+    for (int k = 1; k <= 8; ++k)
+        if (const double each = hz / k; (each >= 59.7 && each <= 60.3) || (each >= 59.64 && each <= 60.24)) return true;
+    return false;
+}
+
 }  // namespace qilin::platform

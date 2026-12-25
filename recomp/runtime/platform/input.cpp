@@ -513,8 +513,14 @@ void Input::set_keys(const std::vector<std::string> (&names)[kControlCount]) {
     }
 }
 
+void Input::try_rumble() {
+    try_until_ = SDL_GetTicks() + 400;
+    for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
+}
+
 void Input::stop_rumble() {
     rumble_paused_ = true;
+    try_until_ = 0;
 #ifdef _WIN32
     xinput().stop_rumble();
 #endif
@@ -530,6 +536,10 @@ void Input::keep_rumbling() {
     // Asked again well inside SDL's longest (0xFFFF ms): the same speeds
     // only move the end on.
     const uint64_t now = SDL_GetTicks();
+    if (try_until_ && now >= try_until_) {
+        try_until_ = 0;
+        for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
+    }
     for (uint32_t n = 0; n < kPorts; ++n)
         if (const Port& p = ports_[n]; p.pad && p.sent_at && now - p.sent_at >= 30000) apply_rumble(n, true);
 }
@@ -582,11 +592,14 @@ void Input::rumble(uint32_t port, uint16_t left, uint16_t right) {
 
 void Input::apply_rumble(uint32_t port, bool again) {
     Port& slot = ports_[port];
-    const bool on = rumble_on_ && focused_ && !rumble_paused_;
+    const bool trying = try_until_ != 0;  // (its own speed, under the menu too)
+    const bool on = rumble_on_ && focused_ && (!rumble_paused_ || trying);
     const auto scale = [&](uint16_t speed) { return on ? uint16_t(uint32_t(speed) * rumble_strength_ / 100) : uint16_t(0); };
+    constexpr uint16_t kTried = 0xC000;  // a hard knock's, about
+    const uint16_t left = scale(trying ? kTried : slot.left), right = scale(trying ? kTried : slot.right);
 #ifdef _WIN32
     if (!any_sdl_pad()) {
-        xinput().vibrate(port, scale(slot.left), scale(slot.right));
+        xinput().vibrate(port, left, right);
         return;
     }
 #endif
@@ -596,7 +609,6 @@ void Input::apply_rumble(uint32_t port, bool again) {
     // allows (its longest, about 65 s) rather than ending after a moment:
     // a game that starts the motors and stops them later felt only a tap.
     constexpr uint32_t kUntilChanged = 0xFFFF;
-    const uint16_t left = scale(slot.left), right = scale(slot.right);
     if (!again && left == slot.sent_left && right == slot.sent_right && (left || right) == (slot.sent_at != 0)) return;
     SDL_RumbleGamepad(slot.pad, left, right, kUntilChanged);
     slot.sent_left = left, slot.sent_right = right;

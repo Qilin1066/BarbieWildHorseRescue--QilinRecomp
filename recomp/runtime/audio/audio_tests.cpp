@@ -1013,6 +1013,26 @@ int main() {
         CHECK(silent.stop().empty());  // nothing played: nothing to end
     }
 
+    // Sides: nothing at the defaults; mono the middle of both, from the front
+    // pair of 5.1; a balance reached within kRamp frames, without a step.
+    {
+        audio::Sides sides;
+        std::vector<float> io{1.0f, 0.5f, -0.25f, 0.75f};
+        const std::vector<float> was = io;
+        sides.process(io.data(), was.data(), 2, 2, false, 0);
+        CHECK(io == was);
+        sides.process(io.data(), was.data(), 2, 2, true, 0);
+        CHECK(io == std::vector<float>({0.75f, 0.75f, 0.25f, 0.25f}));
+        std::vector<float> six(6, 0.5f);
+        sides.process(six.data(), was.data(), 1, 6, true, 0);
+        CHECK(six == std::vector<float>({0.75f, 0.75f, 0, 0, 0, 0}));
+        std::vector<float> ones(size_t(audio::Sides::kRamp) * 2, 1.0f);
+        sides.process(ones.data(), ones.data(), audio::Sides::kRamp, 2, false, 1.0f);
+        CHECK(ones[0] > 0.98f && ones[1] == 1.0f && ones[ones.size() - 2] == 0.0f && ones.back() == 1.0f);
+        sides.process(io.data(), io.data(), 2, 2, false, 0);
+        CHECK(io[0] < 0.02f && io[1] == 0.75f);  // back again, without a step
+    }
+
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
     else std::printf("all audio tests passed\n");
     return failures != 0;

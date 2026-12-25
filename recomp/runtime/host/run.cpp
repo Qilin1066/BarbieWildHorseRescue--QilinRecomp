@@ -559,6 +559,7 @@ int main(int argc, char** argv) {
         static std::unique_ptr<platform::AudioOut> sound;
         if (!headless && !mute) {
             sound = std::make_unique<platform::AudioOut>();
+            sound->select_latency(settings.sound_latency);
             sound->start(audio::kOutputRate, audio_channels, settings.sound_device);
         }
         host::set_audio_surround(sound && sound->channels() == 6);

@@ -169,6 +169,9 @@ struct DirectSound {
     std::thread mixer;
     std::atomic<bool> quit{false};
     float volume = 1.0f;                                 // the settings' volume, on what goes to the device
+    bool mono = false;                                   // the settings' mono and balance (-1 to 1), likewise
+    float balance = 0;
+    audio::Sides sides;
     audio::OutputGain gain;                              // what applies it, without a step
     float peak = 0;                                      // the mix's loudest sample since the sound log last looked
     bool paused = false;                                 // the settings menu is up: nothing mixed, the clock stopped
@@ -387,9 +390,11 @@ void mix_block(DirectSound& d, uint32_t n) {
             float* o = &d.speakers[size_t(i) * 6];
             o[0] = fl[i], o[1] = fr[i], o[2] = fc[i], o[3] = lfe[i], o[4] = bl[i], o[5] = br[i];
         }
+        d.sides.process(d.speakers.data(), d.stereo.data(), n, 6, d.mono, d.balance);
         d.gain.process(d.speakers.data(), n, 6, d.volume);
         d.out->push(d.speakers.data(), n, 6);
     } else if (d.out) {
+        d.sides.process(d.stereo.data(), d.stereo.data(), n, 2, d.mono, d.balance);
         d.gain.process(d.stereo.data(), n, 2, d.volume);
         d.out->push(d.stereo.data(), n, 2);
     }
@@ -1798,6 +1803,11 @@ void set_output_volume(float volume) {
     ds().volume = std::clamp(volume, 0.0f, 1.0f);
 }
 
+void set_output_sides(bool mono, float balance) {
+    Lock lock_(ds().m);
+    ds().mono = mono, ds().balance = std::clamp(balance, -1.0f, 1.0f);
+}
+
 // The game paused (the settings menu): the mix brought up to now, then
 // nothing more until it resumes, when the audio clock takes up where it
 // stopped, as if no time had passed.
@@ -1845,6 +1855,9 @@ void select_audio(const Select& select) {
 }  // namespace
 void set_audio_device(const std::string& device) {
     select_audio([&](platform::AudioOut& out) { out.select_device(device); });
+}
+void set_audio_latency(uint32_t ms) {
+    select_audio([&](platform::AudioOut& out) { out.select_latency(ms); });
 }
 void set_audio_channels(uint32_t channels) {
     select_audio([&](platform::AudioOut& out) { out.select_channels(channels); });

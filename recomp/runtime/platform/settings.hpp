@@ -58,17 +58,24 @@ struct Settings {
     enum class Look : uint8_t { Plain, Crt } look = Look::Plain;
     uint32_t scanlines = 60;           // CRT: the gaps between raster lines, 0-100 (percent dark)
     uint32_t mask = 30;                // CRT: the phosphor stripes, 0-100
+    // The picture's colours, in percent of the game's own.
+    uint32_t brightness = 100, contrast = 100, gamma = 100;  // 50-150, 50-150, 50-200
+    uint32_t saturation = 100;                               // 0 (black and white) to 200
+    enum class ColourAid : uint8_t { Off, Protanopia, Deuteranopia, Tritanopia } colour_aid = ColourAid::Off;
     bool vsync = true;                 // at the display's refresh, no tearing; off: the lowest latency
+    bool match_refresh = false;        // full screen at a multiple of 60 Hz where the desktop's isn't, for 60 frames a second
     // Frames per second: the console's own, 60, the display's refresh rate
     // (the game's time step from the clock, not the console's vblanks), or
     // as many as the computer draws (capped at the refresh rate with vsync).
     enum class FrameRate : uint8_t { Original, Sixty, Display, Unlimited } frame_rate = FrameRate::Display;
+    uint32_t frame_limit = 0;          // with Display and Unlimited, no more frames a second than this, 30-1000; 0: no limit
     // With vsync, one frame at most waiting for the display (fewer swapchain
     // images): the least lag, a little less slack for a GPU near its limit.
     bool low_latency = true;
     // The frame rate counter, top left (F3 switches it): frames a second, the
     // 1% and 0.1% lows, the worst frame and a graph of the last four seconds.
     bool performance_overlay = false;
+    uint32_t menu_size = 100;          // the settings menu's and the counter's text, 75-200 percent of what suits the window
     uint32_t draw_distance = 1;        // world camera visibility multiplier
     uint32_t anisotropy = 1;           // texture filtering: 1 (the console's), 2, 4, 8 or 16
     // Texture packs (host/texture_packs.hpp): PNG files in textures/load in the
@@ -109,6 +116,9 @@ struct Settings {
     // [sound]
     uint32_t volume = 100;             // 0-100
     bool mute_unfocused = false;       // silent while another window has the focus
+    bool mono = false;                 // both ears hear everything
+    uint32_t balance = 50;             // 0 (left only) to 100 (right only); 50: both as they are
+    uint32_t sound_latency = 60;       // milliseconds of sound kept ready, at least: 20-200
     uint32_t channels = 0;             // 0 the device's own (5.1 where it has six speakers), 2 stereo, 6 5.1
     std::string sound_device;          // the playback device by its name; empty: the system's default, followed when it changes
     // [console]: what the game reads as the Xbox's own settings

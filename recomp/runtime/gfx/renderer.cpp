@@ -326,7 +326,9 @@ public:
     bool acquire_early() override;
     void set_picture(const Picture& p) override {
         if (p.vsync != picture_.vsync || p.low_latency != picture_.low_latency) swap_stale_ = true;  // a new swapchain
+        const bool levels = p.brightness != picture_.brightness || p.contrast != picture_.contrast || p.gamma != picture_.gamma;
         picture_ = p;
+        if (levels && gamma_set_) (void)make_ramp(gamma_);
     }
     void set_anisotropy(uint32_t level) override { anisotropy_ = std::clamp<uint32_t>(level, 1, max_anisotropy_); }
     uint32_t max_anisotropy() const override { return max_anisotropy_; }
@@ -1151,7 +1153,10 @@ private:
     void record_present(Target& frame, VkImage image, VkImageView view, VkFormat format, VkExtent2D extent, int32_t dx, int32_t dy, uint64_t dw,
                         uint64_t dh, VkImageLayout final_layout);
     void drop_early_image();
-    VkPipeline present_pipeline(VkFormat format, bool smooth, bool crt, uint32_t taps_x, uint32_t taps_y);
+    VkPipeline present_pipeline(VkFormat format, bool smooth, bool crt, uint32_t taps_x, uint32_t taps_y, bool colours);
+    // gamma_texture_: the game's ramp, then the picture's brightness,
+    // contrast and gamma. False without the memory for it: the last one stays.
+    bool make_ramp(const uint8_t ramp[3][256]);
     // A staging buffer of `bytes`, freed with this submission, `fill` writing its bytes straight into it mapped.
     VkBuffer staging_buffer(VkDeviceSize bytes, const std::function<void(uint8_t*)>& fill);
 };
@@ -2829,13 +2834,60 @@ std::vector<uint32_t> present_vs() {
     spv::Builder b{spv::Stage::Vertex};
     const spv::Id f = b.t_float(), v4 = b.t_vec(4);
     const spv::Id in = b.input(v4, 0), params_in = b.input(v4, 1);
+    // The colour matrix's rows (colour_rows), the same at each vertex.
+    const spv::Id rows_in[3] = {b.input(v4, 2), b.input(v4, 3), b.input(v4, 4)};
     const spv::Id v = b.load(v4, in);
     const spv::Id pos = b.builtin_var(spv::Storage::Output, v4, spv::builtin::Position);
     b.store(pos, b.vec4(b.extract(f, v, 0), b.extract(f, v, 1), b.c_float(0), b.c_float(1)));
     const spv::Id out = b.output(v4, 0), params_out = b.output(v4, 1);
     b.store(out, b.vec4(b.extract(f, v, 2), b.extract(f, v, 3), b.c_float(0), b.c_float(0)));
     b.store(params_out, b.load(v4, params_in));
-    return b.finish({in, params_in, pos, out, params_out});
+    std::vector<spv::Id> io{in, params_in, pos, out, params_out};
+    for (uint32_t i = 0; i < 3; ++i) {
+        const spv::Id row_out = b.output(v4, 2 + i);
+        b.store(row_out, b.load(v4, rows_in[i]));
+        io.push_back(rows_in[i]), io.push_back(row_out);
+    }
+    return b.finish(io);
+}
+
+// The picture's saturation and colour aid as one 3x3 matrix on its colours
+// (rows of vec4s, the last component unused). The aid: what a dichromat
+// doesn't see of a colour (it less its simulation, Machado, Oliveira and
+// Fernandes 2009 at full severity) is added to the channels that eye does
+// tell apart. Greys stay grey through both.
+std::array<float, 12> colour_rows(const Picture& p) {
+    using M = std::array<std::array<float, 3>, 3>;
+    constexpr M one{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+    auto times = [](const M& a, const M& b) {
+        M out{};
+        for (size_t i = 0; i < 3; ++i)
+            for (size_t j = 0; j < 3; ++j)
+                for (size_t k = 0; k < 3; ++k) out[i][j] += a[i][k] * b[k][j];
+        return out;
+    };
+    M m = one;
+    const float s = std::isfinite(p.saturation) ? std::clamp(p.saturation, 0.0f, 4.0f) : 1.0f;
+    constexpr float luma[3] = {0.299f, 0.587f, 0.114f};
+    for (size_t i = 0; i < 3; ++i)
+        for (size_t j = 0; j < 3; ++j) m[i][j] = one[i][j] * s + luma[j] * (1 - s);
+    if (p.colour_aid != Picture::ColourAid::Off) {
+        constexpr M seen[3] = {{{{0.152286f, 1.052583f, -0.204868f}, {0.114503f, 0.786281f, 0.099216f}, {-0.003882f, -0.048116f, 1.051998f}}},
+                               {{{0.367322f, 0.860646f, -0.227968f}, {0.280085f, 0.672501f, 0.047413f}, {-0.011820f, 0.042940f, 0.968881f}}},
+                               {{{1.255528f, -0.076749f, -0.178779f}, {-0.078411f, 0.930809f, 0.147602f}, {0.004733f, 0.691367f, 0.303900f}}}};
+        constexpr M red_green{{{0, 0, 0}, {0.7f, 1, 0}, {0.7f, 0, 1}}}, blue_yellow{{{1, 0, 0.7f}, {0, 1, 0.7f}, {0, 0, 0}}};
+        M lost = one;
+        const M& sees = seen[size_t(p.colour_aid) - 1];
+        for (size_t i = 0; i < 3; ++i)
+            for (size_t j = 0; j < 3; ++j) lost[i][j] -= sees[i][j];
+        M aid = times(p.colour_aid == Picture::ColourAid::Tritanopia ? blue_yellow : red_green, lost);
+        for (size_t i = 0; i < 3; ++i) aid[i][i] += 1;
+        m = times(aid, m);
+    }
+    std::array<float, 12> rows{};
+    for (size_t i = 0; i < 3; ++i)
+        for (size_t j = 0; j < 3; ++j) rows[i * 4 + j] = m[i][j];
+    return rows;
 }
 // The frame, filtered, then each channel through its table (texel i at (i + 0.5) / 256).
 // The frame (width × height) scaled into the window: sharp bilinear. Each
@@ -2856,8 +2908,9 @@ std::vector<uint32_t> present_vs() {
 // is sampled at, averaged, where it is shown smaller than it's drawn (one
 // bilinear sample then misses texels: at a render resolution above the
 // window's, thin lines came and went as things moved); 1 where it isn't.
+// colours: the colour matrix (the vertices' last three attributes) before the ramp.
 std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines, bool smooth, bool crt, uint32_t taps_x = 1,
-                                 uint32_t taps_y = 1) {
+                                 uint32_t taps_y = 1, bool colours = false) {
     namespace op = spv::op;
     namespace glsl = spv::glsl;
     spv::Builder b{spv::Stage::Fragment};
@@ -2937,6 +2990,18 @@ std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines
                                   b.op(op::FMul, f, {b.extract(f, c, 2), b.op(op::FMul, f, {gain, stripe(2)})}), b.extract(f, c, 3));
         c = b.ext(glsl::FClamp, v4, {b.ext(glsl::FMix, v4, {c, tv, b.splat(mix)}), b.splat(b.c_float(0)), b.splat(b.c_float(1))});
     }
+    if (colours) {
+        spv::Id out[3];
+        for (uint32_t i = 0; i < 3; ++i) {
+            const spv::Id row_in = b.input(v4, 2 + i);
+            b.decorate(row_in, spv::deco::Flat);
+            io.push_back(row_in);
+            const spv::Id row = b.load(v4, row_in);
+            auto part = [&](uint32_t k) { return b.op(op::FMul, f, {b.extract(f, row, k), b.extract(f, c, k)}); };
+            out[i] = b.ext(glsl::FClamp, f, {b.op(op::FAdd, f, {b.op(op::FAdd, f, {part(0), part(1)}), part(2)}), b.c_float(0), b.c_float(1)});
+        }
+        c = b.vec4(out[0], out[1], out[2], b.c_float(1));
+    }
     // (Without the CRT, c is the frame's texel, in 0..1 as its UNORM format
     // holds it: the clamp the CRT's sum needs has nothing to do.)
     auto through = [&](uint32_t k) {
@@ -2959,31 +3024,45 @@ void VulkanRenderer::set_gamma_ramp(const uint8_t ramp[3][256]) {
             for (int i = 0; i < 256; ++i) identity = identity && ramp[k][i] == i;
         ++stats_.gamma_sets, stats_.gamma_identity += identity;
     }
+    if (!make_ramp(ramp)) return;  // no memory for a kilobyte: the ramp there is stays, and the next call tries again
+    std::memcpy(gamma_, ramp, sizeof gamma_);
+    gamma_set_ = true;
+}
+
+bool VulkanRenderer::make_ramp(const uint8_t ramp[3][256]) {
+    // Each level the game's ramp gives, through the player's settings: the
+    // same byte where they are all 1.
+    uint8_t levels[256];
+    const auto held = [](float v, float least, float most) { return std::isfinite(v) ? std::clamp(v, least, most) : 1.0f; };
+    const float gain = held(picture_.brightness, 0.0f, 4.0f), contrast = held(picture_.contrast, 0.0f, 4.0f), power = 1.0f / held(picture_.gamma, 0.1f, 10.0f);
+    for (uint32_t i = 0; i < 256; ++i) {
+        const float lit = std::clamp((float(i) / 255.0f - 0.5f) * contrast + 0.5f, 0.0f, 1.0f) * gain;
+        levels[i] = uint8_t(std::lround(std::pow(std::clamp(lit, 0.0f, 1.0f), power) * 255.0f));
+    }
     TextureData t;
     t.width = 256;
     t.height = 1;
     t.rgba.resize(256 * 4);
     for (uint32_t i = 0; i < 256; ++i) {
-        t.rgba[i * 4 + 0] = ramp[0][i];
-        t.rgba[i * 4 + 1] = ramp[1][i];
-        t.rgba[i * 4 + 2] = ramp[2][i];
+        t.rgba[i * 4 + 0] = levels[ramp[0][i]];
+        t.rgba[i * 4 + 1] = levels[ramp[1][i]];
+        t.rgba[i * 4 + 2] = levels[ramp[2][i]];
         t.rgba[i * 4 + 3] = 255;
     }
     const uint32_t id = add_texture(t);
-    if (!id && gamma_texture_) return;  // no memory for a kilobyte: the ramp there is stays, and the next call tries again
+    if (!id && gamma_texture_) return false;
     if (!id) fatal("the gamma ramp", VK_ERROR_OUT_OF_DEVICE_MEMORY);
-    std::memcpy(gamma_, ramp, sizeof gamma_);
-    gamma_set_ = true;
     if (gamma_texture_) destroy_texture(gamma_texture_);
     gamma_texture_ = id;
+    return true;
 }
 
-VkPipeline VulkanRenderer::present_pipeline(VkFormat format, bool smooth, bool crt, uint32_t taps_x, uint32_t taps_y) {
+VkPipeline VulkanRenderer::present_pipeline(VkFormat format, bool smooth, bool crt, uint32_t taps_x, uint32_t taps_y, bool colours) {
     // (The size itself, not the scale: a new mode of the game's at the same
     // scale left sharp scaling and the CRT lines on the old mode's texels.)
     const uint32_t size[3] = {config_.width * config_.scale_x, config_.height * config_.scale_y, config_.height};
     const bool rescaled = !std::ranges::equal(size, present_size_);
-    const uint32_t variant = uint32_t(smooth) | uint32_t(crt) << 1 | taps_x << 2 | taps_y << 5;
+    const uint32_t variant = uint32_t(smooth) | uint32_t(crt) << 1 | taps_x << 2 | taps_y << 5 | uint32_t(colours) << 8;
     if (present_pipeline_ && present_format_ == format && !rescaled && present_variant_ == variant) return present_pipeline_;
     if (!present_set_layout_) {
         VkDescriptorSetLayoutBinding b[2]{};
@@ -3010,7 +3089,7 @@ VkPipeline VulkanRenderer::present_pipeline(VkFormat format, bool smooth, bool c
     // The fragment shader samples the frame at its size, and is made for the settings.
     if (rescaled || present_variant_ != variant || !present_shaders_[1]) {
         if (present_shaders_[1]) vkDestroyShaderModule(device_, present_shaders_[1], nullptr);
-        const std::vector<uint32_t> fs = present_fs(size[0], size[1], size[2], smooth, crt, taps_x, taps_y);
+        const std::vector<uint32_t> fs = present_fs(size[0], size[1], size[2], smooth, crt, taps_x, taps_y, colours);
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         mi.codeSize = fs.size() * 4;
         mi.pCode = fs.data();
@@ -3029,12 +3108,13 @@ VkPipeline VulkanRenderer::present_pipeline(VkFormat format, bool smooth, bool c
         stages[i].module = present_shaders_[i];
         stages[i].pName = "main";
     }
-    const VkVertexInputBindingDescription binding{0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
-    const VkVertexInputAttributeDescription attributes[2] = {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16}};
+    const VkVertexInputBindingDescription binding{0, 80, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attributes[5];  // place and texture place; the CRT's settings; colour_rows
+    for (uint32_t i = 0; i < 5; ++i) attributes[i] = {i, 0, VK_FORMAT_R32G32B32A32_SFLOAT, i * 16};
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = &binding;
-    vi.vertexAttributeDescriptionCount = 2;
+    vi.vertexAttributeDescriptionCount = 5;
     vi.pVertexAttributeDescriptions = attributes;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -3107,10 +3187,14 @@ void VulkanRenderer::record_present(Target& frame, VkImage image, VkImageView vi
     const auto taps = [&](uint64_t drawn, uint64_t shown) {
         return fsr || !shown || drawn <= shown ? 1u : uint32_t(std::min<uint64_t>((drawn + shown - 1) / shown, 4));
     };
-    const VkPipeline pl = present_pipeline(format, smooth, crt, taps(frame.width, dw), taps(frame.height, dh));
+    const VkPipeline pl = present_pipeline(format, smooth, crt, taps(frame.width, dw), taps(frame.height, dh),
+                                           picture_.saturation != 1.0f || picture_.colour_aid != Picture::ColourAid::Off);
     // The vertices first: a full ring submits, which must come before the window's image is touched.
     const float sl = std::clamp(picture_.scanlines, 0.0f, 1.0f), mk = std::clamp(picture_.mask, 0.0f, 1.0f), on = crt ? 1.0f : 0.0f;
-    const float tri[24] = {-1, -1, 0, 0, 0, on, sl, mk, 3, -1, 2, 0, 0, on, sl, mk, -1, 3, 0, 2, 0, on, sl, mk};
+    const float corners[3][8] = {{-1, -1, 0, 0, 0, on, sl, mk}, {3, -1, 2, 0, 0, on, sl, mk}, {-1, 3, 0, 2, 0, on, sl, mk}};
+    const std::array<float, 12> rows = colour_rows(picture_);
+    float tri[3][20];
+    for (int i = 0; i < 3; ++i) std::copy_n(corners[i], 8, tri[i]), std::copy_n(rows.data(), 12, tri[i] + 8);
     const VkDeviceSize at = ring_alloc(sizeof tri, 16, tri);
     record();
     transition(frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

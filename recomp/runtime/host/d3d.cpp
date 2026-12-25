@@ -147,6 +147,7 @@ struct Device {
     // the display (frame_pacing). The game takes its time step from rdtsc
     // whatever the rate (see frame_pacing).
     platform::Settings::FrameRate frame_rate = platform::Settings::FrameRate::Original;
+    uint32_t frame_limit = 0;                            // the settings': frames a second at most, 0 for none
     std::chrono::steady_clock::time_point next_frame{};  // the next frame's time, pacing without vsync
     std::chrono::steady_clock::time_point last_refresh{};
     std::chrono::steady_clock::time_point last_shown{};
@@ -699,6 +700,10 @@ void frame_pacing(rt::Context& c, Device& d) {
     float hz = d.config.refresh_hz > 0 ? d.config.refresh_hz : d.config.window ? d.config.window->refresh_rate() : 0.0f;
     if (hz < 24.0f || hz > 1000.0f) hz = float(kVblankHz);
     if (d.frame_rate == Rate::Sixty) hz = std::min(hz, float(kVblankHz));
+    // The player's own limit, where it is under what would come: the frames
+    // then come by the clock, as at 60, not at the display's refresh.
+    const bool limited = d.frame_limit && d.frame_rate != Rate::Sixty && (float(d.frame_limit) < hz || (d.frame_rate == Rate::Unlimited && !d.picture.vsync));
+    if (limited) hz = float(d.frame_limit);
     const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / hz));
     // The runtime's clock: in virtual time the host's would put the frame's
     // time in another clock than the wait's (the frames came as fast as the
@@ -716,7 +721,7 @@ void frame_pacing(rt::Context& c, Device& d) {
         if (wake > now) pace_to(wake);
         host::sched::yield_until(now + kYield);
     };
-    if (d.picture.vsync && d.config.window && d.frame_rate != Rate::Sixty) {
+    if (d.picture.vsync && d.config.window && d.frame_rate != Rate::Sixty && !limited) {
         const auto before_refresh = d.last_refresh + period - std::chrono::microseconds(1500);
         give_way(before_refresh);
         by_display = d.renderer->acquire_early();
@@ -724,7 +729,7 @@ void frame_pacing(rt::Context& c, Device& d) {
     }
     if (!by_display) {
         auto wake = now + kYield;
-        if (d.frame_rate == Rate::Display || d.frame_rate == Rate::Sixty) {
+        if (d.frame_rate == Rate::Display || d.frame_rate == Rate::Sixty || limited) {
             d.next_frame += period;
             if (d.next_frame < now - period || d.next_frame > now + 2 * period) d.next_frame = now;  // fell behind, or a new start
             wake = std::max(wake, d.next_frame);
@@ -1779,6 +1784,9 @@ void apply_settings(Device& d, const platform::Settings& s) {
     p.look = gfx::Picture::Look(uint8_t(s.look));
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
+    p.brightness = float(s.brightness) / 100.0f, p.contrast = float(s.contrast) / 100.0f, p.gamma = float(s.gamma) / 100.0f;
+    p.saturation = float(s.saturation) / 100.0f;
+    p.colour_aid = gfx::Picture::ColourAid(uint8_t(s.colour_aid));
     p.vsync = s.vsync;
     p.low_latency = s.low_latency;
     // Virtual time paces frames by the console's vblanks, unless the run
@@ -1788,6 +1796,10 @@ void apply_settings(Device& d, const platform::Settings& s) {
         using Rate = platform::Settings::FrameRate;
         g_game_frame_limit.store(d.frame_rate == Rate::Original || d.frame_rate == Rate::Sixty ? 60.0f : 1000.0f, std::memory_order_relaxed);
     }
+    d.frame_limit = s.frame_limit;
+    if (d.config.window)
+        d.config.window->set_even_refresh(s.match_refresh && s.vsync && !host::clock::is_virtual() &&
+                                          (d.frame_rate == platform::Settings::FrameRate::Original || d.frame_rate == platform::Settings::FrameRate::Sixty));
     p.aspect = d.aspect ? d.aspect : 16.0f / 9.0f;  // a new shape comes with the game's next frame (update_aspect)
     show_picture(d);
     d.renderer->set_anisotropy(s.anisotropy);
@@ -1798,6 +1810,8 @@ void apply_settings(Device& d, const platform::Settings& s) {
         d.packs.configure(s.texture_packs ? textures / "load" : std::filesystem::path{}, s.dump_textures ? textures / "dump" : std::filesystem::path{});
     }
     apply_volume(d, s);
+    set_output_sides(s.mono, (float(s.balance) - 50.0f) / 50.0f);
+    set_audio_latency(s.sound_latency);
     // The sound's device and layout as the menu changes them: they took
     // effect only at the next start. The first call only notes them: the
     // runtime has opened the sound by then, with --audio-channels where it
@@ -2067,6 +2081,7 @@ void swap(rt::Context& c) {
             const float hz = d.config.refresh_hz > 0 ? d.config.refresh_hz : d.config.window ? d.config.window->refresh_rate() : 0.0f;
             std::vector<std::string> details;
             details.push_back(hz > 0 ? strf("target: %s  (display %.0f Hz)", rate, double(hz)) : strf("target: %s", rate));
+            if (d.frame_limit && (d.frame_rate == Rate::Display || d.frame_rate == Rate::Unlimited)) details.push_back(strf("at most %u a second", d.frame_limit));
             details.push_back(strf("vsync %s%s", d.picture.vsync ? "on" : "off", d.picture.vsync && d.picture.low_latency ? ", low latency" : ""));
             // The game's time step (game_hooks.cpp), 1 a frame at 60 frames a second.
             if (const float step = host::game_step(); step > 0) details.push_back(strf("game step %.3f (%.0f a second)", double(step), 60.0 / double(step)));

@@ -73,7 +73,10 @@ public:
     // The cushion (ms) for a device that takes `frames` at a time at `rate`:
     // two of its turns and some room, where that is more than the usual one
     // (a Bluetooth headset's can be 40 ms and longer). 0: not known.
-    static uint32_t cushion_for(uint32_t frames, uint32_t rate);
+    // `least`: no less than so much (the settings' latency).
+    static uint32_t cushion_for(uint32_t frames, uint32_t rate, uint32_t least = 60);
+    // That least one (ms), from now on; before start or while playing.
+    void select_latency(uint32_t ms);
     ~AudioOut();
 
     // Interleaved float frames of `channels` channels (channels(), read
@@ -153,6 +156,7 @@ private:
     std::vector<float> faded_;
     bool flowing_ = false;    // frames have gone to this stream: an empty queue now is a dry device
     GrownCushion grown_;
+    uint32_t least_ms_ = 60;  // select_latency's
     uint32_t base_ms_ = 60;   // the cushion before what it has grown by (cushion_for)
     uint64_t dry_ = 0;
     uint64_t coming_ = 0;     // frames the catch-up under way has still to push

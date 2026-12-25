@@ -152,6 +152,9 @@ int main() {
         CHECK(g.ms() == GrownCushion::kMostGrownMs);
         CHECK(AudioOut::cushion_for(0, 0) == 60 && AudioOut::cushion_for(480, 48000) == 60 && AudioOut::cushion_for(1920, 48000) == 100 &&
               AudioOut::cushion_for(48000, 48000) == 200);
+        // The player's own least: shorter where the device allows, or longer.
+        CHECK(AudioOut::cushion_for(480, 48000, 20) == 40 && AudioOut::cushion_for(0, 0, 30) == 30 && AudioOut::cushion_for(480, 48000, 150) == 150 &&
+              AudioOut::cushion_for(1920, 48000, 20) == 100);
     }
     // Linux's list of input devices: the controllers in it (a "js" handler and
     // a gamepad's or joystick's first button), not keyboards or mice.
@@ -364,6 +367,14 @@ int main() {
         input.stop_rumble();  // the settings menu opening, a run ending
         CHECK(!motors.left && !motors.right);
         input.set_rumble_strength(80);  // changed in the menu: still off while it's open
+        CHECK(!motors.left && !motors.right);
+        // "Try it" in the menu: a moment at the strength set, then off again.
+        input.try_rumble();
+        CHECK(motors.left == uint16_t(0xC000u * 80 / 100) && motors.right == motors.left);
+        input.keep_rumbling();
+        CHECK(motors.left);
+        SDL_Delay(450);
+        input.keep_rumbling();
         CHECK(!motors.left && !motors.right);
         input.resume_rumble();  // the menu closed: the game's motors as it left them
         CHECK(motors.left == 18764 && motors.right == 9876);

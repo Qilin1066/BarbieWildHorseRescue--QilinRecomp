@@ -50,6 +50,9 @@ void apply(gfx::Renderer& r, platform::Input& input, const platform::Settings& s
     p.look = gfx::Picture::Look(uint8_t(s.look));
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
+    p.brightness = float(s.brightness) / 100.0f, p.contrast = float(s.contrast) / 100.0f, p.gamma = float(s.gamma) / 100.0f;
+    p.saturation = float(s.saturation) / 100.0f;
+    p.colour_aid = gfx::Picture::ColourAid(uint8_t(s.colour_aid));
     p.vsync = s.vsync;
     p.low_latency = s.low_latency;
     p.aspect = aspect;
