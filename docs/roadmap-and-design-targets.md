@@ -58,13 +58,14 @@ The same menu as the other recomps, and on this console the same as GBTGhoulies-
 - **Opening:** F1 or Esc; on a controller, Back + Start. It pauses the game and saves the settings on close. **Close** and **Quit the game** sit top right.
 - **Controls:** the controllers found, rumble and its strength (0-100%), the sticks' dead zone (0-50%, 0: the game's own only), every control of the Xbox controller set by pressing a key (A, B, X, Y, Black, White, both triggers, Start, Back, the D-pad, both sticks' four directions and their clicks; kept in `[controls]`), back to the defaults.
 - **Display:**
-  - *Window:* full screen (F11 or Alt+Enter).
+  - *Window:* full screen (F11 or Alt+Enter); the screen, where there are several; the menu's size.
   - *Picture:* whole multiples, fit, or fill the window; smooth (bilinear) or sharp pixels; SMAA anti-aliasing; AMD FSR 1 upscaling with its sharpness; plain or CRT television with scanlines and phosphor stripes.
-  - Vsync; the frame rate (the console's own, 60, the display's refresh rate, or unlimited); low latency (with vsync, at most one frame waiting); frame times (F3: frames a second, the 1% and 0.1% lows, the worst frame, a graph); "look at the picture" (the menu hidden while held).
+  - *Colours:* brightness, contrast, gamma, saturation, a colour blindness aid.
+  - Vsync; the frame rate (the console's own, 60, the display's refresh rate, or unlimited, the last two with a limit of the player's own); full screen at a multiple of 60 Hz (off by default); low latency (with vsync, at most one frame waiting); frame times (F3: frames a second, the 1% and 0.1% lows, the worst frame, a graph); "look at the picture" (the menu hidden while held).
 - **Game:**
   - *Enhancements:* aspect ratio (auto, 4:3 the original, and wider up to 4:1, Hor+); the HUD on wide pictures (at the screen's edges, in the middle 4:3, or stretched); the HUD's placement (original, or custom: its corners moved to insets of 0–25% from the screen's edges); render resolution (auto, or 1× to 4× the game's 480 lines); anisotropic filtering (1, 2, 4, 8, 16).
   - *Graphics device.*
-  - *Sound and language:* volume; mute while another window has the focus; sound output (the device's own, stereo, 5.1); the console's language (from the next start).
+  - *Sound and language:* volume; mute while another window has the focus; mono; balance; latency; sound output (the device's own, stereo, 5.1); the console's language (from the next start).
   - *About.*
 - **Conventions around it:** the window is named after the game and opens at the largest whole multiple of 640×480 that fits; every gamepad is opened and their buttons added up; the data folder is `<per-user data>/qilin/wildhorserescue`.
 
@@ -81,3 +82,19 @@ The menu itself is in since v0.2.0 (`recomp/runtime/ui/menu.cpp`), with every en
 7. **Widescreen 16:9 → 21:9 and beyond:** ✅ (v0.13.0, `graphics.md`) the engine's projection widened after it builds it (Hor+), which widens its visibility test with it; the HUD and menus placed by the HUD setting, tiled backdrops left whole; checked at 16:9 and 32:9 in the menus, dressing room and yard. Per-scene caps: none needed so far.
 8. **High refresh rate:** ✅ (v0.13.0) the game times its frames itself from the time-stamp counter (a variable step), so nothing is replaced: the frame-rate settings pace the frames, and time under the settings menu is taken off the counter.
 9. **Extras:** texture replacement packs (hash on upload), etc.
+
+## Open work
+Known improvements the sister projects have and this one doesn't yet, with what each takes.
+
+- **A lost graphics card** (a driver reset, an update): the game ends with a message. GBTGhoulies makes the device again and goes on (`gfx/threaded_renderer.cpp`): every texture, buffer and pipeline has to be made again from what the render thread keeps. Large.
+- **Controls on the touch screen** (Android, iPad): today a controller is needed. The Simpsons: Road Rage has the drawing and the logic (`platform/touch_controls.hpp`, `ui/menu_touch.hpp`); this game needs a layout of its own, tried on a phone.
+- **The settings menu and the Android app in the player's language:** the launcher has five languages, these two are English. GBTGhoulies' `ui/menu_text.hpp` and its phrases for the menu; the app's words moved from Java to `strings.xml`.
+- **Faster lifted code:** The Simpsons: Road Rage's host square root, 32-bit division, inline `fst32`, `rep movs` and compare forms, checked with `tools/difftest`; after it, fewer includes in `guest.hpp`, so players' builds take less time and memory.
+- **Switchable present modes and present fences:** vsync changed without a new swapchain, and no idle wait before one goes. Needs a real display to check.
+- **The controller's extra buttons** (paddles, touchpad) as buttons that can be bound: new names in the settings file, tried with such a controller.
+- **A sound device opened on a thread of its own:** the mixer waits while a slow device opens. The stream changes hands under two locks, so it needs trying with real devices.
+- **A crash said at the next start** on Linux and macOS, where no window tells of it: GBTGhoulies' `host/kept_report.cpp`.
+- **At most 30 frames a second while a phone is hot,** and **a game removed on the phone** without its saves: both need a phone to try.
+- **Night mode** for the sound (GBTGhoulies' `audio/output.cpp`), **a mods folder** and **DDS texture packs** (its `host/mods.cpp` and `host/texture_packs.cpp`).
+- **CI under the sanitizers:** the tests under ASan and UBSan (`QILIN_SANITIZE` is there) and the clock's and the scheduler's under TSan.
+- **The disc image's size and CRC-32** in `recomplauncher.json`: no full dump of this disc has been measured by the project.

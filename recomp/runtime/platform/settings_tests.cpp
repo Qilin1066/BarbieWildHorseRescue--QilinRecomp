@@ -367,7 +367,10 @@ int main() {
         CHECK(load_settings(folder).volume == (first ? s.volume : other.volume));
         CHECK(!atomic_create(entry, "[sound]\nvolume = 99\n"));
         CHECK(fs::directory_iterator(folder) != fs::directory_iterator());
-        CHECK(std::distance(fs::directory_iterator(folder), fs::directory_iterator()) == 1);
+        // (One file and the last good start's copy: no temporary left.)
+        CHECK(std::ranges::count_if(fs::directory_iterator(folder), fs::directory_iterator(), [](const fs::directory_entry& e) {
+                  return e.path().filename() != "wildhorserescue.ini.last";
+              }) == 1);
         const auto missing_target = folder / "missing_target";
         const auto linked_folder = folder / "linked";
         fs::create_directories(linked_folder, ec);
@@ -523,7 +526,16 @@ int main() {
         edited += ".edited";
         std::string kept;
         CHECK(qilin::platform::read_file(edited, kept) && kept == "[sound]\nvolume = 7\n");
-        CHECK(load_settings(base).volume == 44);
+        CHECK(load_settings(base).volume == 44);  // (the good start: kept as wildhorserescue.ini.last)
+        // Left as zeros or empty by a power cut: the last good start's
+        // settings, the damaged file kept aside.
+        for (const std::string& ruined : {std::string(4096, '\0'), std::string()}) {
+            CHECK(qilin::platform::atomic_write(settings_file(base), ruined));
+            CHECK(load_settings(base).volume == 44);
+            fs::path damaged = settings_file(base);
+            damaged += ".damaged";
+            CHECK(fs::is_regular_file(damaged, ec));
+        }
         fs::remove_all(base, ec);
         // The settings that differ, for the log: not the name of the player's own device.
         Settings few = default_settings();

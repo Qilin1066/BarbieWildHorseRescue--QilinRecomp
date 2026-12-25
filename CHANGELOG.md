@@ -37,6 +37,18 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Memory: when the computer has no memory for the game for a moment it waits up to two seconds for some, and says so in a window if none comes.
 - Screenshots: a full disk leaves no half-written picture, and the game goes on when the system can't start the thread that writes them.
 - Errors: a stop in the game or its driver, too little memory and a failed thread are said in a window with the reason, and files being written are finished first.
+- Display: brightness, contrast, gamma and saturation, and a colour blindness aid that moves apart the colours that are easily confused. Everything is as before until you change it.
+- Display: the screen the game is on can be chosen in the settings menu, where there is more than one; and the size of the menu's own text.
+- Frame rate: a limit of your own (30 to 1000) with the display's rate and Unlimited; and, off by default, full screen at a multiple of 60 Hz for the 60 frame rates.
+- Sound: mono, a balance between the two sides, and how much sound is kept ready ("Sound latency").
+- Controllers: "Try it" beside the rumble's strength.
+- Graphics: with low latency on, the game waits for each frame to reach the screen where the graphics card can tell, so none queue behind it; `QILIN_NO_PRESENT_WAIT=1` turns that off.
+- Graphics: when the graphics card chosen isn't the one that draws, the menu says why; the log says in plain words when there is no graphics driver and the processor draws, slowly.
+- Settings: a settings file that a power cut left empty or full of zeros is replaced by the last good one, and the damaged one kept beside it.
+- Pause: the pause after the computer has slept works on Linux too.
+- Disc input: the list of files to choose from shows the first part of a split image (`.001`).
+- Building the game: the size of a jump table is read from the jump behind its comparison, and a function listed for the game right behind such a table is no longer missed.
+- Downloads: the instructions cover the Steam Deck, drives formatted as FAT, and Windows 11's Smart App Control.
 - Log: the computer, the driver's version and the settings that aren't the defaults; and, when the game draws nothing for 15 seconds, what each of its threads waits for.
 - Recompiler: `cpuid`, `leave`, `xlat` and `cmpxchg8b` count as writing their registers, and a few x87 results (the sign of zero, NaN in `fprem`, tiny numbers in `fxam`) are the processor's own. The game is built again once.
 - Building from source: `tools/build-wildhorse.sh` compiles as many files at once as the memory holds.

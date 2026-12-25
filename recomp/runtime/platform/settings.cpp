@@ -756,6 +756,12 @@ void seen(const std::filesystem::path& path, const std::string& text) {
     const std::lock_guard lock(g_seen_mutex);
     last_seen()[path] = text;
 }
+// Zeros in it, or nothing but blanks: no hand edit makes the one and hardly
+// any the other; a power cut before the bytes reached the disk makes both.
+bool damaged_text(const std::string& text) {
+    const std::string plain = from_utf16(text);
+    return plain.find('\0') != std::string::npos || trim(plain).empty();
+}
 }  // namespace
 
 Settings load_settings(const std::filesystem::path& folder) {
@@ -787,6 +793,21 @@ Settings load_settings(const std::filesystem::path& folder) {
         }
     }
     seen(path, text);
+    // Damaged (a power cut as it was written: zeros, or nothing), every
+    // setting was at its default, the keys and buttons too: the file as it
+    // was at the last good start instead, the damaged one kept aside.
+    std::filesystem::path good = path;
+    good += ".last";
+    const bool damaged = damaged_text(text);
+    if (std::string last; damaged && read_file(good, last) && !damaged_text(last)) {
+        std::filesystem::path aside = path;
+        aside += ".damaged";
+        const bool kept = atomic_write(aside, text);
+        std::printf("qilin_run: %s was damaged%s; the settings of the last start are used\n", qilin::utf8_path(path.filename()).c_str(),
+                    kept ? (" (kept as " + qilin::utf8_path(aside.filename()) + ")").c_str() : "");
+        text = std::move(last);
+        if (atomic_write(path, text)) seen(path, text);
+    }
     std::vector<std::string> warnings;
     Settings s = parse_settings(text, warnings);
     for (const std::string& w : warnings) std::printf("qilin_run: %s, %s\n", qilin::utf8_path(path).c_str(), w.c_str());
@@ -797,6 +818,8 @@ Settings load_settings(const std::filesystem::path& folder) {
         backup += ".bak";
         if (atomic_write(backup, text))
             std::printf("qilin_run: the settings file as it was is kept in %s\n", qilin::utf8_path(backup).c_str());
+    } else if (std::string last; !damaged && (!read_file(good, last) || last != text)) {
+        atomic_write(good, text);  // (a good start's, for the next damaged one)
     }
     return s;
 }

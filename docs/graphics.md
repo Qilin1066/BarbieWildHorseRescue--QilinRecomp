@@ -117,6 +117,10 @@ The game times its frames itself: its end of frame (`0xF1E60`, after `Swap`) rea
 
 **Measured** (the yard script, frames 5400-6300, against the build before it, side by side, two rounds): the game thread's cycles 23.0 and 23.2 G before, 22.7 and 22.7 G after (about 2% fewer); the renderer's `draw` from 3.1% of the thread's samples to 1.3%, the driver (`nvoglv64.dll`) from 4.6% to 3.2%. Over the script's 6,300 frames (to frame 5400: 702,425 draws), pipeline binds are 9% of draws, descriptor-set binds 66%, and 5% of draws bind vertex buffers. The script's frames (every 300th) are byte-identical.
 
+**Low latency** (`low_latency = on`, with vsync): where the card has `VK_KHR_present_id` and `VK_KHR_present_wait`, each present is numbered and the next frame waits, for a limited time, until the last one has reached the screen, so none queue behind the display. Not while the window isn't shown, and not with a frame FSR 3 makes between two. `QILIN_NO_PRESENT_WAIT=1` leaves it out.
+
+**The picture's colours** (`brightness`, `contrast`, `gamma`, `saturation`, `colour_aid`) are applied in the present pass: the first three go into the texture the game's gamma ramp is read from, the last two are one 3x3 matrix, whose code is in the shader only when it is wanted. At the defaults the ramp's bytes are the game's own.
+
 ## FSR 3
 
 AMD FidelityFX Super Resolution 3.1.6's temporal upscaler (`third_party/fsr3`, MIT; the FidelityFX SDK v2.4.0) on the 3D scene, before the HUD (`Picture::fsr3` and `fsr3_ratio`, the settings' `antialiasing = fsr3`, `fsr3_mode = native | quality | balanced | performance` and `fsr3_frame_generation`; off by default, and not with SMAA). Native draws the scene at the render resolution and FSR 3 only anti-aliases it; the others draw it 1.5, 1.7 or 2 times smaller and FSR 3 upscales it to the render resolution.

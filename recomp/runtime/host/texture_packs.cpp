@@ -2,6 +2,7 @@
 // files read and written by SDL 3.4's own coder (as Ridge Racer 7's
 // host/image.cpp does).
 #include "texture_packs.hpp"
+#include "short_memory.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -261,7 +262,7 @@ std::unordered_map<std::string, std::filesystem::path> index_folder(const std::f
 }
 }  // namespace
 
-TexturePacks::TexturePacks(size_t keep_bytes) : keep_bytes_(keep_bytes), thread_([this] { run(); }) {}
+TexturePacks::TexturePacks(size_t keep_bytes) : keep_bytes_(keep_bytes), thread_(needed_thread([this] { run(); })) {}
 
 TexturePacks::~TexturePacks() {
     {
