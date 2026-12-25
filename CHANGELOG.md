@@ -10,6 +10,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: a build goes on by itself when Android ends one of its programs because memory is short: the program is started again up to two more times. After that the app says that memory ran out.
 - Android: a build that was cut off while the compiler's files were still being unpacked is told of too when you next open the app.
 - Windows: a message about saves another program has in use names every one of them, and a save deep inside folders is waited for too.
+- Windows: a disc image can be unpacked into a folder very deep inside others (paths of more than 260 characters). It was refused with "choose a folder with a shorter path".
 
 ## [0.21.1] - 2026-12-25
 
