@@ -912,6 +912,7 @@ void create_device(rt::Context& c) {
     gc.gpu = d->config.gpu;
     if (d->config.settings) gc.card = d->config.settings->graphics_card;
     gc.pipeline_cache = d->config.pipeline_cache;
+    gc.background_thread = host::sched::run_behind;
     if (platform::Window* w = d->config.window) {
         gc.surface.instance_extensions = w->vulkan_instance_extensions();
         gc.surface.loader = w->vulkan_loader();

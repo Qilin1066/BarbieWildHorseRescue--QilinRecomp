@@ -12,6 +12,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: a build that was cut off while the compiler's files were still being unpacked is told of too when you next open the app.
 - Windows: a message about saves another program has in use names every one of them, and a save deep inside folders is waited for too.
 - Windows: a disc image can be unpacked into a folder very deep inside others (paths of more than 260 characters). It was refused with "choose a folder with a shorter path".
+- Windows: the game no longer keeps one core of the processor busy as long as it runs. A laptop stays cooler and its battery lasts longer.
+- Android: Play pressed right after leaving the game waits until the last game has ended, and then starts. The new game could end together with the old one.
+- Android: when the game is opened from the recent apps after it was removed, or after an update that needs a new build, the app's own screen comes up and says what to do. An error in Android's own words came up instead.
+- Android: when the device doesn't give the app its shared storage, the app says that your game is on it. It asked for the game again, as if you had never added it.
+- Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
 
 ## [0.21.1] - 2026-12-25
 

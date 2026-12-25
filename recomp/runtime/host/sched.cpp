@@ -41,6 +41,7 @@
 #endif
 
 #include "clock.hpp"
+#include "fine_condition.hpp"
 #include "host.hpp"
 #include "short_memory.hpp"
 #include "strf.hpp"
@@ -158,7 +159,7 @@ struct Thread {
 
 struct State {
     std::mutex mu;
-    std::condition_variable clock_cv;
+    FineCondition clock_cv;  // (the clock's waits are a millisecond long at most: fine_condition.hpp)
     Clock::time_point clock_until = Clock::time_point::min();  // what the clock thread waits for (min while it doesn't)
     std::vector<std::unique_ptr<Thread>> threads;
     Thread* current = nullptr;   // holding the processor
