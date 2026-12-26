@@ -63,6 +63,7 @@
 #include "polygon_offset.hpp"
 #include "scene_motion.hpp"
 #include "stop_notice.hpp"
+#include "qilin/host/thread_priority.hpp"
 #include "sched.hpp"
 #include "start_up.hpp"
 #include "picture_rate.hpp"
@@ -702,6 +703,7 @@ void frame_pacing(rt::Context& c, Device& d) {
     host::sched::spare_processor(d.frame_rate != Rate::Original);
     if (d.frame_rate == Rate::Original) {
         const uint32_t target = std::max(d.vblanks + d.interval, vblanks_elapsed(d) + 1);
+        host::report_game_work(int64_t(1e9 * std::max(d.interval, 1u) / kVblankHz));
         // The thread blocks until then, as on the console: other guest threads run.
         pace_to(d.epoch + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(double(target) / kVblankHz)));
         mirror_device(c, d);
@@ -716,6 +718,7 @@ void frame_pacing(rt::Context& c, Device& d) {
     const bool limited = d.frame_limit && d.frame_rate != Rate::Sixty && (float(d.frame_limit) < hz || (d.frame_rate == Rate::Unlimited && !d.picture.vsync));
     if (limited) hz = float(d.frame_limit);
     const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / hz));
+    host::report_game_work(std::chrono::nanoseconds(period).count());  // (Android: what this frame took of its time)
     // The runtime's clock: in virtual time the host's would put the frame's
     // time in another clock than the wait's (the frames came as fast as the
     // host made them, 2 ms of virtual time apart).

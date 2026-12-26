@@ -23,6 +23,7 @@
 #include "nv2a_shaders.hpp"
 #include "texture.hpp"
 #include "vsh.hpp"
+#include "qilin/host/thread_priority.hpp"
 
 #include <algorithm>
 #include <array>
@@ -677,6 +678,8 @@ private:
         // other programs (as a yielding thread waited seconds in GBTGhoulies:
         // sched.hpp's run_above_background).
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#else
+        host::raise_this_thread(host::ThreadRole::game);  // (a picture waits for it as for the game's own)
 #endif
         for (;;) {
             std::unique_ptr<Batch> b;
