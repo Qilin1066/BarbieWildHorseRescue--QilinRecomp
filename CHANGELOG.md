@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- A save that can't be written (a full drive, a folder that can't be written to) is told on the screen, with the reason and what to do.
+- The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
+- Phones and tablets: a new installation pauses the game when a call or another app comes over it. The setting is in the menu, as before.
+- Phones and tablets: the hint at the start and the list of keys name what a phone has (Back, a controller's Back + Start) instead of F1 and F11.
+- Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
+- Android: another game's disc image is refused after its first bytes, with its name. It was copied whole first.
+- Android: "Remove the game from this device" frees the space of the disc's copy and the build. Your saves stay.
 - Less work for the processor on the trails: drawing takes a tenth less of the game's main thread, and music and filtered sounds are mixed in about two thirds of the time. The picture and the sound are the same to the byte.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - Music or speech the game asks for while an area loads is read next. It could wait until the whole load was over, and the music could stop on a slow drive.

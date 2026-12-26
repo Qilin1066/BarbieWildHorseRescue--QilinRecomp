@@ -262,6 +262,10 @@ std::vector<Device>& devices() {
     static auto* d = new std::vector<Device>;  // never destroyed: a read may still be under way at exit (io_lock)
     return *d;
 }
+// A save's failure on the screen too, with the reason (the saves are partition 1's, the console's E:).
+void save_failed(const Device& device, const fs::path& path, const std::string& why) {
+    if (device.partition == 1) saves::unread_saves().failed(path, why);
+}
 std::set<fs::path>& made_roots() {  // partition folders made this run (resolve)
     static std::set<fs::path> m;
     return m;
@@ -770,6 +774,7 @@ uint32_t preserve_save(const Device& device, const fs::path& path, bool deleting
         const auto space = fs::space(device.root, space_error);
         if (!size_error && !space_error && !file_io::room_to_replace(size, space.available)) {
             note_failure(utf8_path(path.lexically_relative(device.root)), "saving", "the disk is full: the save is left as it was");
+            save_failed(device, path, "the disk is full");
             return kDiskFull;
         }
     }
@@ -1076,6 +1081,7 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
         if (held && (granted_access & kFileReadData)) saves::unread_saves().add(r->host);
         else if (held) saves::unread_saves().not_written(r->host);
         note_failure(r->object, truncate || writable ? "opening for writing" : "opening", reason(why));
+        if (!held && (truncate || writable)) save_failed(*r->device, r->host, reason(why));
         return truncate || writable ? stream_failure(why, r->host, 0) : kAccessDenied;
     }
     Handle h{Handle::Kind::File};
@@ -1395,6 +1401,7 @@ void transfer(rt::Context& c, bool write, const char* fn) {
                 // full" (XAPI's ERROR_DISK_FULL), and stays so.
                 h->write_error = status = stream_failure(errno, h->host, len);
                 note_failure(h->object, "writing", status == kDiskFull ? "the disk is full" : "the system refused the bytes");
+                save_failed(*h->device, h->host, status == kDiskFull ? "the disk is full" : "the system refused the bytes");
             }
         }
     } else {
