@@ -266,6 +266,7 @@ void quit_done() {}
 void* session_window() { return nullptr; }
 #endif
 
+void ask_quit() { g_quit_asked.fetch_add(1); }
 bool quit_asked() { return g_quit_asked.load(std::memory_order_relaxed) > 0; }
 
 }  // namespace qilin::host

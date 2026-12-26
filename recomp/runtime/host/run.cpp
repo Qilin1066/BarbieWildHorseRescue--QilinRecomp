@@ -24,6 +24,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -84,6 +86,14 @@ uint32_t tls_size(const rt::Mem& m, uint32_t dir) {
     return ((ld(dir + 16) - ld(dir) + ld(dir + 4) + 15) & ~15u) + 4;
 }
 
+// --prepare-shaders: past the logos and the film, a new adventure, the dressing
+// room, the stables, Blossom, and out into the yard on her, in virtual time. What
+// is drawn on the way is then in the pipeline library and the driver's cache.
+constexpr uint64_t kPrepareFrames = 2300;
+constexpr const char* kPrepareInput =
+    "60:start/6,120:start/6,180:start/6,240:start/6,300:start/6,360:start/6,420:start/6,640:a/8,790:a/8,940:a/8,"
+    "1100:down/6,1140:down/6,1180:down/6,1220:down/6,1260:down/6,1330:a/8,1480:a/8,1630:a/8,1780:a/8,1930:b/8,2050:lu/200";
+
 // For a crash's report (host::g_lifted_function_at): the lifted function
 // starting nearest at or before a host code address. Past 256 KB it's some
 // other code, linked after the game's. No locks, no allocation: a fault
@@ -140,6 +150,7 @@ int main(int argc, char** argv) {
     const char* path = nullptr;
     const char* game_dir = nullptr;
     const char* data_dir = nullptr;
+    const char* prepare_disk = nullptr;  // --prepare-shaders
     bool any_build = false, mute = false, headless = false, fullscreen = false;
     host::D3dConfig d3d;
     std::string dump_audio;
@@ -170,8 +181,8 @@ int main(int argc, char** argv) {
             path = argv[k];
             continue;
         }
-        constexpr std::array valued = {"--ram-mb", "--game-dir", "--data-dir", "--dump-audio", "--audio-channels", "--press",
-                                       "--press-port", "--dump-frames", "--dump-every", "--frames", "--gpu", "--refresh", "--dump-ms",
+        constexpr std::array valued = {"--ram-mb", "--game-dir", "--data-dir", "--prepare-shaders", "--dump-audio", "--audio-channels",
+                                       "--press", "--press-port", "--dump-frames", "--dump-every", "--frames", "--gpu", "--refresh", "--dump-ms",
                                        "--until-ms"};
         constexpr std::array switches = {"--mute", "--headless", "--virtual-time", "--fullscreen", "--any-build"};
         if (a.starts_with('-') && !std::ranges::contains(valued, a) && !std::ranges::contains(switches, a)) {
@@ -206,6 +217,8 @@ int main(int argc, char** argv) {
             game_dir = argv[++k];
         } else if (a == "--data-dir" && k + 1 < argc) {
             data_dir = argv[++k];
+        } else if (a == "--prepare-shaders" && k + 1 < argc) {
+            prepare_disk = argv[++k];
         } else if (a == "--dump-audio" && k + 1 < argc) {
             dump_audio = argv[++k];
         } else if (a == "--mute") {
@@ -306,6 +319,9 @@ int main(int argc, char** argv) {
                      "  --ram-mb N       guest RAM in MB (%u by default, as the retail Xbox)\n"
                      "  --game-dir DIR   the extracted disc (default: default.xbe's directory)\n"
                      "  --data-dir DIR   the hard disk: saves and caches (default: %s)\n"
+                     "  --prepare-shaders DIR  play the start by itself, without a window or sound and on the empty folder DIR as the\n"
+                     "                   hard disk, so that a first start finds its shaders made: for 14 seconds at the most (the\n"
+                     "                   launcher's, after a build)\n"
                      "  --dump-audio FILE.wav  write everything the mixer plays there\n"
                      "  --mute           no sound output (--dump-audio still writes)\n"
                      "  --audio-channels 2 or 6 (5.1); by default 5.1 where the sound device has six or more speakers\n"
@@ -329,6 +345,40 @@ int main(int argc, char** argv) {
                      "  --any-build      run an executable that is not the supported build\n",
                      host::kRetailRamMb, qilin::utf8_path(platform::default_data_folder()).c_str());
         return 2;
+    }
+    // The hard disk of --prepare-shaders: an empty folder that isn't the player's data folder.
+    if (prepare_disk) {
+        const std::filesystem::path player = data_dir ? qilin::native_path(data_dir) : platform::default_data_folder();
+        const std::filesystem::path disk = qilin::native_path(prepare_disk);
+        std::error_code ec;
+        if (!std::filesystem::is_directory(disk, ec) || !std::filesystem::is_empty(disk, ec) || ec || std::filesystem::equivalent(disk, player, ec)) {
+            std::fprintf(stderr, "qilin_run: --prepare-shaders takes an empty folder that isn't the data folder\n");
+            return 2;
+        }
+        if (std::ranges::contains(pressed, true) || d3d.max_frames || d3d.until_ms || !d3d.dump_dir.empty()) {
+            std::fprintf(stderr, "qilin_run: --prepare-shaders goes without --press, --frames, --until-ms and --dump-frames\n");
+            return 2;
+        }
+        if (std::filesystem::exists(player / "selftest.txt", ec)) {
+            std::printf("qilin_run: a test run waits in the data folder: nothing is made ready before it\n");
+            return 0;
+        }
+        std::string why;
+        if (!host::set_input_script(kPrepareInput, &why, 0)) {
+            std::fprintf(stderr, "qilin_run: --prepare-shaders: %s\n", why.c_str());
+            return 2;
+        }
+        headless = mute = true;
+        host::clock::use_virtual();
+        d3d.max_frames = kPrepareFrames;
+        // (Of the launcher's 18 seconds, with time left to write the caches.)
+        try {
+            std::thread([] {
+                std::this_thread::sleep_for(std::chrono::seconds(14));
+                host::ask_quit();
+            }).detach();
+        } catch (const std::system_error&) {  // (no thread to be had: the launcher ends it)
+        }
     }
     // The executable, and that it is the one the lifted code was made from.
     if (is_disc_image(path)) {
@@ -488,7 +538,12 @@ int main(int argc, char** argv) {
         host::register_game_natives();
         // The settings (wildhorserescue.ini in the data folder): written with the defaults the first time.
         const std::filesystem::path data_folder = data_dir ? qilin::native_path(data_dir) : platform::default_data_folder();
-        static platform::Settings settings = platform::load_settings(data_folder);
+        // (Before the first start none are written: that start would not be known for one.)
+        std::error_code first_ec;
+        static platform::Settings settings =
+            prepare_disk && std::filesystem::symlink_status(platform::settings_file(data_folder), first_ec).type() == std::filesystem::file_type::not_found
+                ? platform::default_settings()
+                : platform::load_settings(data_folder);
         // One copy of the game at a time on the data folder (a second
         // double-click, a shortcut while the launcher's copy runs): two would
         // write over each other's saves and settings.
@@ -510,7 +565,7 @@ int main(int argc, char** argv) {
                         stale == 1 ? "" : "s");
         // A run the player looks at (not a test's).
         if (!headless && !d3d.max_frames && !d3d.until_ms) host::begin_start(data_folder);
-        if (!headless) gfx::load_driver_ahead();  // (while the game is read and the window made)
+        if (!headless || qilin::start_steps()) gfx::load_driver_ahead();  // (while the game is read and the window made)
         host::log_computer();
         host::log_settings(settings);
         fullscreen = fullscreen || settings.fullscreen;
@@ -586,7 +641,10 @@ int main(int argc, char** argv) {
     // A test run (selftest.txt, which the Direct3D side plays) gets a hard
     // disk of its own, empty each time: the player's saves aren't touched,
     // and the run starts the same way every time.
-    if (std::error_code ec; std::filesystem::exists(data / "selftest.txt", ec)) {
+    if (prepare_disk) {
+        std::error_code ec;
+        data = std::filesystem::absolute(qilin::native_path(prepare_disk), ec);
+    } else if (std::error_code ec; std::filesystem::exists(data / "selftest.txt", ec)) {
         data /= "selftest-disk";
         std::filesystem::remove_all(data, ec);
         std::filesystem::create_directories(data, ec);

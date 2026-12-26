@@ -20,6 +20,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Building leaves less on the disk: the recompiled code goes once the game is built (not on a Mac), and on Linux no second copy of it stays in your home folder.
 - "Room on the disk" in the launcher also shows the download itself and what updates that didn't finish left beside it, which can be removed there.
 - The launcher's line on which file to choose is in German, French, Spanish and Italian too.
+- The first picture comes about a second sooner: the game no longer spends half a second of every start measuring the processor's speed, and its memory for the graphics card is made while it goes on.
+- The game takes about 400 MB less memory where the graphics card has 8 GB or more.
+- After a build the launcher plays the start once by itself, unseen and for 14 seconds at the most, so that the shaders of the logos, the title and the menus are ready at the first start.
 - Windows: the game starts a little sooner.
 - Windows: the launcher finds a disc's files in a very deep folder, on a network drive too.
 - Windows: a message about saves another program has in use names every one of them, and a save in a very deep folder is waited for too.
