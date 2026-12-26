@@ -31,6 +31,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - An earlier state of a save is given back whole. By chance, a file of it could come from a copy older than the one chosen, or be left out, and the saves then didn't match the date in the list.
 - Linux: building the game takes less time and much less room. The bundled compiler wrote debug information nobody uses into every compiled file. The game is built again once after this update.
 - A piece of music or speech asked for while an area loads is read next, after the one read under way. It could wait until the whole load was over, and the music could run dry on a slow drive.
+- Linux, Mac, iPad and Android: waiting for the next frame keeps the processor busy for less of the time.
 
 ## [0.21.1] - 2026-12-25
 

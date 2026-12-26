@@ -52,6 +52,9 @@ void pace_until(Clock::time_point t);
 // at a raised priority): the last stretch of a frame's wait, after
 // pace_until has let the others run. In precise_wait.cpp.
 void precise_wait_until(Clock::time_point t);
+// How long before a wait's end its sleep is to end next, the rest spent looking at the clock: twice what the last one ended
+// late, `least` to 2 ms. One that ends later counts at once, and is forgotten over some 16 waits. In precise_wait.cpp.
+std::chrono::microseconds next_spin(std::chrono::microseconds was, std::chrono::microseconds late, std::chrono::microseconds least);
 // Windows: the process at above-normal priority (QILIN_PRIORITY=normal
 // leaves it), so a busy machine's other programs (a build, say) don't take
 // the processor from the game's threads for seconds: in GBTGhoulies' self

@@ -34,6 +34,11 @@ struct WaitTimer {
 
 namespace qilin::host::sched {
 
+std::chrono::microseconds next_spin(std::chrono::microseconds was, std::chrono::microseconds late, std::chrono::microseconds least) {
+    const auto need = std::clamp(2 * late, least, std::chrono::microseconds(2000));
+    return need > was ? need : was - (was - need) / 16;
+}
+
 void precise_wait_until(Clock::time_point t) {
     using namespace std::chrono;
     // Virtual time has no host deadline to meet (the frame's wait was a
@@ -43,8 +48,8 @@ void precise_wait_until(Clock::time_point t) {
     // sleeps end on the system's timer tick), the last 2 ms spinning: the
     // timer's short waits still ended up to 1.7 ms late in GBTGhoulies' self
     // test.
-    constexpr auto kSpin = milliseconds(2);
 #if defined(_WIN32)
+    constexpr auto kSpin = milliseconds(2);
     if (const auto left = t - kSpin - Clock::now(); left > Clock::duration::zero()) {
         static thread_local WaitTimer timer;
         LARGE_INTEGER due;
@@ -66,7 +71,15 @@ void precise_wait_until(Clock::time_point t) {
         if (raised) SetThreadPriority(self, was);
     }
 #else
-    if (Clock::now() < t - kSpin) std::this_thread::sleep_until(t - kSpin);
+    // Asleep until a little before it, then looking at the clock: from twice as
+    // long before as sleeps have lately ended late, 0.2 to 2 ms. Elsewhere than
+    // on Windows they mostly end within a tenth of a millisecond, and 2 ms of
+    // looking was an eighth of every 60 Hz frame at full load, on a battery too.
+    static thread_local microseconds spin{2000};
+    if (const auto wake = t - spin; Clock::now() < wake) {
+        std::this_thread::sleep_until(wake);
+        spin = next_spin(spin, duration_cast<microseconds>(Clock::now() - wake), microseconds(200));
+    }
     while (Clock::now() < t) std::this_thread::yield();
 #endif
 }

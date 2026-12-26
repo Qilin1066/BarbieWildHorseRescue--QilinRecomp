@@ -15,6 +15,16 @@ int main() {
     using qilin::host::sched::precise_wait_until;
     using namespace std::chrono_literals;
 
+    // Sleeps that end in time leave less and less to look at the clock for; a late one counts at once.
+    {
+        using qilin::host::sched::next_spin;
+        auto spin = next_spin(2000us, 50us, 200us);
+        if (spin >= 2000us || spin < 1800us) return 1;
+        for (int i = 0; i < 200; ++i) spin = next_spin(spin, 50us, 200us);
+        if (spin < 200us || spin > 220us) return 1;
+        if (next_spin(spin, 700us, 200us) != 1400us || next_spin(spin, 9000us, 200us) != 2000us) return 1;
+    }
+
     auto wait = [] { precise_wait_until(Clock::now() + 5ms); };
     std::thread(wait).join();  // warm up the thread runtime before measuring
 #ifdef _WIN32
