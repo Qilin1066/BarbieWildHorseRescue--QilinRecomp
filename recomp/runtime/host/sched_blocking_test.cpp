@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -89,7 +90,7 @@ int main() {
     namespace fs = std::filesystem;
     host::use_test_build_tables();
     host::register_kernel();
-    const fs::path root = fs::temp_directory_path() / "qilin_sched_blocking_test";
+    const fs::path root = (fs::temp_directory_path() / "qilin_sched_blocking_test").concat("-" + std::to_string(std::random_device{}()));
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root / "disc", ec);

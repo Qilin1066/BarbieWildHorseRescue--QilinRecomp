@@ -646,7 +646,7 @@ int main() {
     // The I/O manager, over a disc and a hard disk in a scratch directory.
     {
         namespace fs = std::filesystem;
-        const fs::path root = fs::temp_directory_path() / "qilin_host_tests_io";
+        const fs::path root = (fs::temp_directory_path() / "qilin_host_tests_io").concat("-" + std::to_string(std::random_device{}()));
         std::error_code ec;
         fs::remove_all(root, ec);
         fs::create_directories(root / "disc" / "Bundles");
@@ -1295,7 +1295,7 @@ int main() {
     // A real DirectSound mixer starts on another thread and must be joined
     // before its guest RAM goes away. Shutdown finalises the capture, twice safely.
     {
-        const auto wav_path = std::filesystem::temp_directory_path() / std::filesystem::path("wildhorse-mixer.wav");
+        const auto wav_path = std::filesystem::temp_directory_path() / (std::to_string(std::random_device{}()) + "-wildhorse-mixer.wav");
         Guest guest;
         guest.ram = std::make_unique<uint8_t[]>(16 * 1024 * 1024);
         guest.c.mem = guest.ram.get(); guest.c.mem_size = 16 * 1024 * 1024;
@@ -1563,7 +1563,7 @@ int main() {
         CHECK(px.size() == 8 + 2 + 1);
         CHECK(px[8] == 0x00004040u && px[9] == 0x40400000u && px[10] == 0x20202020u);
 
-        const std::filesystem::path dir = std::filesystem::temp_directory_path() / "qilin_texture_packs_test";
+        const std::filesystem::path dir = (std::filesystem::temp_directory_path() / "qilin_texture_packs_test").concat("-" + std::to_string(std::random_device{}()));
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         const std::string name = host::pack_name(4, 2, key);
@@ -2097,7 +2097,7 @@ int main() {
         // Directory and device completions signal events immediately and
         // deliver their callbacks only when the calling thread waits alertably.
         namespace fs = std::filesystem;
-        const auto root = fs::temp_directory_path() / "qilin_io_completion_tests";
+        const auto root = (fs::temp_directory_path() / "qilin_io_completion_tests").concat("-" + std::to_string(std::random_device{}()));
         fs::create_directories(root / "disc");
         std::ofstream(root / "disc" / "entry.dat") << "test";
         host::register_kernel_io({root / "disc", root / "disk"});

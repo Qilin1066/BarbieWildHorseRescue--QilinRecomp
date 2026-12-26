@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <random>
 #include <string>
 namespace {
 // A failed check, by its line.
@@ -45,7 +46,7 @@ int main() {
     host::vm().init(ram.get(), 0x600000, 0xe00000);
     host::virtual_memory().init(nullptr, 0, 0);
     host::set_memory_map({16 * 1024 * 1024});
-    const auto dir = std::filesystem::temp_directory_path() / "qilin-d3d-lifetime";
+    const auto dir = (std::filesystem::temp_directory_path() / "qilin-d3d-lifetime").concat("-" + std::to_string(std::random_device{}()));
     std::filesystem::remove_all(dir); std::filesystem::create_directories(dir);
     host::D3dConfig config;
     config.pipeline_cache = utf8_path(dir / "cache.bin");
