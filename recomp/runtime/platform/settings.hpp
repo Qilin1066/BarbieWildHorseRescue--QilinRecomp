@@ -39,6 +39,9 @@ constexpr PadMap default_pad_map() {
 // F9 (a capture), F11 (full screen).
 bool key_reserved(const std::string& sdl_key_name);
 
+// menu_language's names in the settings file (ui/menu_text.hpp's languages).
+inline constexpr const char* kMenuLanguages[] = {"english", "german", "french", "spanish", "italian"};
+
 struct Settings {
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     // [display]
@@ -87,6 +90,7 @@ struct Settings {
     // 1% and 0.1% lows, the worst frame and a graph of the last four seconds.
     bool performance_overlay = false;
     uint32_t menu_size = 100;          // the settings menu's and the counter's text, 75-200 percent of what suits the window
+    uint32_t menu_language = 0;        // the settings menu's own words: 0 the system's language, else 1 + its place in kMenuLanguages
     uint32_t draw_distance = 1;        // world camera visibility multiplier
     uint32_t anisotropy = 1;           // texture filtering: 1 (the console's), 2, 4, 8 or 16
     // Texture packs (host/texture_packs.hpp): PNG files in textures/load in the
