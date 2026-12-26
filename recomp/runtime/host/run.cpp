@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "start_began.hpp"
 #include "audio.hpp"
 #include "audio_out.hpp"
 #include "build.hpp"
@@ -104,6 +105,7 @@ uint32_t lifted_function_at(uintptr_t pc, uintptr_t* offset) {
 int qilin_run_main(int argc, char** argv) {
 #else
 int main(int argc, char** argv) {
+    qilin::start_began();
 #endif
 #if defined(__ANDROID__)
     // An app's output goes nowhere on Android: it goes to the data folder's
@@ -334,6 +336,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     auto file = load_game_executable(path);
+    qilin::start_step("the game's program read");
     if (!file) {
         std::fprintf(stderr, "qilin_run: %s\n", file.error().c_str());
         return 2;
@@ -554,6 +557,7 @@ int main(int argc, char** argv) {
         host::register_xinput(input.get());
         // Outside the partitions, so the game's disk never sees it.
         d3d.pipeline_cache = qilin::utf8_path(data_folder / "vulkan_pipelines.cache");
+        qilin::start_step("the settings, the window and the controllers");
         host::register_d3d(d3d);
         // Sound: the mixer's output to the playback device the settings name
         // (or the system's default), unless asked not to. A device that fails
@@ -565,6 +569,7 @@ int main(int argc, char** argv) {
             sound->start(audio::kOutputRate, audio_channels, settings.sound_device);
         }
         host::set_audio_surround(sound && sound->channels() == 6);
+        qilin::start_step("the sound device");
         host::register_dsound(dump_audio, sound.get());
     }
     std::filesystem::path data = data_dir ? qilin::native_path(data_dir) : platform::default_data_folder();
@@ -590,7 +595,7 @@ int main(int argc, char** argv) {
     // a headless run (a test, virtual time) reads only what the game does.
     // No more of them than a third of the computer's memory.
     const int memory_mb = SDL_GetSystemRAM();
-    host::register_kernel_io({disc, data, !headless, memory_mb > 0 ? uint64_t(memory_mb) * (1u << 20) / 3 : UINT64_MAX});
+    host::register_kernel_io({disc, data, !headless || std::getenv("QILIN_WARM_DISC"), memory_mb > 0 ? uint64_t(memory_mb) * (1u << 20) / 3 : UINT64_MAX});
     std::printf("qilin_run: disc %s, hard disk %s\n", qilin::utf8_path(disc).c_str(), qilin::utf8_path(data).c_str());
 
     host::catch_quit_requests(!headless);
@@ -611,6 +616,7 @@ int main(int argc, char** argv) {
     push(c, host::kReturnSentinel);
     host::set_current(&c);
 
+    qilin::start_step("the disc, the hard disk and the game's memory");
     std::printf("qilin_run: %u MB of guest RAM, %zu replacements registered; calling the entry point at %08X\n", ram_mb, host::hle_count(),
                 xbe.entry);
     std::fflush(stdout);
