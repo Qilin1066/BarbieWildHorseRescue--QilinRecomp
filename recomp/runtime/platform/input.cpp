@@ -242,6 +242,7 @@ int Input::add_mappings(const std::filesystem::path& file) {
     std::error_code ec;
     if (!started_ || !std::filesystem::exists(file, ec) || !read_file(file, text)) return -1;
     // (From memory: SDL's own reading of a file gives no reason either.)
+    text = text_as_utf8(text);  // (SDL finds no layout in UTF-16, and loses the first one after a UTF-8 mark)
     const int n = SDL_AddGamepadMappingsFromIO(SDL_IOFromConstMem(text.data(), text.size()), true);
     if (n < 0) std::printf("qilin_run: gamecontrollerdb.txt can't be read (SDL: %s)\n", SDL_GetError());
     else std::printf("qilin_run: gamecontrollerdb.txt: %d controller mappings for this system\n", n);

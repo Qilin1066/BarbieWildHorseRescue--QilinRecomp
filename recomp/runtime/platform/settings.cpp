@@ -217,6 +217,8 @@ bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
 
 }  // namespace
 
+std::string text_as_utf8(const std::string& text) { return text.starts_with("\xef\xbb\xbf") ? text.substr(3) : from_utf16(text); }
+
 const char* control_name(Control c) { return info(c).name; }
 const char* control_label(Control c) { return info(c).label; }
 bool key_reserved(const std::string& name) {
@@ -524,7 +526,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
     Settings s = default_settings();
     // A file an editor saved as UTF-16 (Notepad's "Unicode"), read as the
     // UTF-8 it says; and old Mac line ends (CR alone) as lines.
-    std::string utf8 = text.starts_with("\xef\xbb\xbf") ? text.substr(3) : from_utf16(text);  // a byte-order mark from an editor
+    std::string utf8 = text_as_utf8(text);  // a byte-order mark from an editor
     for (size_t at = 0; (at = utf8.find('\r', at)) != std::string::npos; ++at)
         if (at + 1 >= utf8.size() || utf8[at + 1] != '\n') utf8[at] = '\n';
     std::istringstream in(utf8);

@@ -65,6 +65,7 @@ final class SaveBackupTest {
         same("another game", refused(data, zip("roadrage/partition1/UDATA/45410013/A.SAV")).startsWith("There are no saves of this game"), true);
         same("cut short", refused(data, Arrays.copyOf(backup, new String(backup, java.nio.charset.StandardCharsets.ISO_8859_1).indexOf("A.SAV") + 8))
             .startsWith("This zip is damaged"), true);
+        same("cut off after a file", refused(data, Arrays.copyOf(backup, new String(backup, java.nio.charset.StandardCharsets.ISO_8859_1).indexOf("PK\1\2"))).startsWith("This zip is damaged"), true);
         same("a path outside", refused(data, zip("wildhorserescue/partition1/../../x")), "The zip holds an invalid path.");
         same("the save untouched", Files.readString(save), "backed up");
 
