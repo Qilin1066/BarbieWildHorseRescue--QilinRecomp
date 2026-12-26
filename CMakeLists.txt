@@ -661,6 +661,11 @@ if(QILIN_PLAYER_KIT)
         # or zig's Clang for Windows, zig's for Linux): on x86-64, Clang's
         # byte-load pass off, as here (QILIN_CLANG_X86_64_FLAGS).
         set(kit_cxxflags "${QILIN_KIT_CXXFLAGS}")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            # -g0: zig c++ writes debug information of its own accord. It took 27 to 35 % of a compile's
+            # time and made its object 7 to 14 times as large (measured on lifted code, zig 0.17.1).
+            string(APPEND kit_cxxflags " -g0")
+        endif()
         if(QILIN_CLANG_X86_64_FLAGS)
             string(APPEND kit_cxxflags " ${QILIN_CLANG_X86_64_FLAGS}")
         endif()
