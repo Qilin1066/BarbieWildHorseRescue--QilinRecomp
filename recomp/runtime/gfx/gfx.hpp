@@ -402,6 +402,8 @@ public:
         uint32_t arena_peak = 0, planes = 0;
         uint32_t own_in_arena = 0, room_submissions = 0;
         uint64_t arena_copies = 0;  // runs of an attribute copied into the GPU's own memory (none where the arena is there itself)
+        // Passes that left the depth buffer out of memory, and those drawn again because it was read after all.
+        uint64_t depth_left = 0, depth_restored = 0;
     };
     virtual Counts counts() const = 0;
     // Validation messages of error severity so far (0 without the layers).
