@@ -56,6 +56,11 @@ void precise_wait_until(Clock::time_point t);
 // test a ready thread at the same priority as theirs waited up to 2.8 s for
 // its turn. Nothing elsewhere. In precise_wait.cpp.
 void run_above_background();
+// Windows: the calling thread (the guest's clock, asleep but for a moment each
+// millisecond) goes before the program's others when its time comes. At their
+// priority it waited for its turn on a busy computer, some 20 ms, and the
+// guest's timers and waits with it. Nothing elsewhere. In precise_wait.cpp.
+void run_on_time();
 // The calling thread's work can wait, but holds what others may want
 // meanwhile (a graphics driver's locks): a little behind the game's threads,
 // never so far that it stands still with one. In precise_wait.cpp.
