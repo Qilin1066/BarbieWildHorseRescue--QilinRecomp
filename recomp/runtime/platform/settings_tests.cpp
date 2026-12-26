@@ -170,7 +170,7 @@ int main() {
         CHECK(settings_text(back) == text);
         for (const char* section : {"[display]", "[controls]", "[sound]", "[console]"}) CHECK(has(text, section));
         for (const char* key : {"fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =", "scanlines =", "mask =",
-                                "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "match_refresh =", "frame_limit = off", "menu_size =", "mono =", "balance =", "latency =",
+                                "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "match_refresh =", "frame_limit = off", "menu_size =", "menu_language = system", "mono =", "balance =", "latency =",
                                 "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "dump_textures =", "graphics_card =", "auto_pause =", "pause_asleep =", "aspect =", "resolution =", "hud =", "rumble =",
                                 "hud_placement =", "hud_inset_x =", "hud_inset_y =",
                                 "volume =", "channels =", "language ="})
@@ -197,7 +197,7 @@ int main() {
         s.frame_rate = Settings::FrameRate::Unlimited;
         s.brightness = 120, s.contrast = 85, s.gamma = 140, s.saturation = 0;
         s.colour_aid = Settings::ColourAid::Tritanopia;
-        s.match_refresh = true, s.frame_limit = 90, s.menu_size = 150;
+        s.match_refresh = true, s.frame_limit = 90, s.menu_size = 150, s.menu_language = 3;
         s.mono = true, s.balance = 35, s.sound_latency = 120;
         s.low_latency = false;
         s.performance_overlay = true;
@@ -222,7 +222,7 @@ int main() {
         CHECK(b.fullscreen && b.scaling == Settings::Scaling::Integer && b.smooth && b.fsr && b.sharpness == 35 && b.smaa);
         CHECK(b.look == Settings::Look::Crt && b.scanlines == 10 && b.mask == 90 && !b.vsync);
         CHECK(b.brightness == 120 && b.contrast == 85 && b.gamma == 140 && b.saturation == 0 && b.colour_aid == Settings::ColourAid::Tritanopia);
-        CHECK(b.match_refresh && b.frame_limit == 90 && b.menu_size == 150 && b.mono && b.balance == 35 && b.sound_latency == 120);
+        CHECK(b.match_refresh && b.frame_limit == 90 && b.menu_size == 150 && b.menu_language == 3 && b.mono && b.balance == 35 && b.sound_latency == 120);
         CHECK(b.fsr3 == Settings::Fsr3::Off);
         // FSR 3 is the anti-aliasing, in its mode (either key first), and SMAA's off with it.
         const Settings f = parse_settings("[display]\nfsr3_mode = balanced\nantialiasing = fsr3\n", warnings);
