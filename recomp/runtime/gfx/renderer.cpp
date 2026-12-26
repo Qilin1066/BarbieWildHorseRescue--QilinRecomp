@@ -59,6 +59,7 @@
 #include "vsh.hpp"
 #include "volk.h"
 #include <vulkan/vulkan_beta.h>  // VkPhysicalDevicePortabilitySubsetFeaturesKHR (MoltenVK)
+#include "driver_ahead.hpp"
 
 // Vulkan structures are zero-initialised by naming only their sType
 // (VkFoo f{VK_STRUCTURE_TYPE_FOO}), which -Wextra would flag in GCC and Clang.
@@ -1172,6 +1173,7 @@ void save_at_exit() {
 }
 
 bool VulkanRenderer::create_instance(std::string* error) {
+    driver_ahead::wait();
     const VkResult loaded = config_.surface.loader
                                 ? (volkInitializeCustom(reinterpret_cast<PFN_vkGetInstanceProcAddr>(config_.surface.loader)), VK_SUCCESS)
                                 : volkInitialize();
@@ -6391,5 +6393,7 @@ std::unique_ptr<Renderer> Renderer::create(const Config& config, std::string* er
     if (!r->init(config, error ? error : &local)) return nullptr;
     return r;
 }
+
+void load_driver_ahead() { driver_ahead::begin(); }
 
 }  // namespace qilin::gfx

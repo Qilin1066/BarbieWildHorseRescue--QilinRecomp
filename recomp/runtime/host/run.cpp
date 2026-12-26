@@ -35,6 +35,7 @@
 #include "file_store.hpp"
 #include <SDL3/SDL_messagebox.h>
 #include "game_file.hpp"
+#include "gfx.hpp"
 #include "host.hpp"
 #include "input.hpp"
 #include "sched.hpp"
@@ -506,6 +507,7 @@ int main(int argc, char** argv) {
                         stale == 1 ? "" : "s");
         // A run the player looks at (not a test's).
         if (!headless && !d3d.max_frames && !d3d.until_ms) host::begin_start(data_folder);
+        if (!headless) gfx::load_driver_ahead();  // (while the game is read and the window made)
         host::log_computer();
         host::log_settings(settings);
         fullscreen = fullscreen || settings.fullscreen;
