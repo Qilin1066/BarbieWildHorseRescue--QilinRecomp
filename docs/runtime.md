@@ -81,6 +81,8 @@ Files the game writes are closed, and the save history's copies written, on a th
 
 ## Shaders made after a build: `--prepare-shaders`
 
+The download doesn't ask for it (no `prepare_shaders=1` in `games.sh`): all 35 pipelines take 43 ms on a fast card, and the run would add up to 15 s to every build.
+
 `qilin_run --prepare-shaders DIR` plays the start by itself, without a window or sound, in virtual time and on the empty folder DIR as the hard disk: past the logos and the film, a new adventure, the dressing room, the stables and out into the yard on Blossom (2,300 frames; 26 pipelines). They are then in the pipeline library and the driver's cache of the player's data folder, and nothing else there is changed. It ends after 14 seconds wherever it is; a slower computer gets less far. The launcher runs it once after each build (`prepare_shaders=1` in `game.txt`), so the first start has them ready.
 
 ## Next
