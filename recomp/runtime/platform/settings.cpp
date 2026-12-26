@@ -225,6 +225,9 @@ bool key_reserved(const std::string& name) {
     return same_key(name, "Escape") || same_key(name, "F1") || same_key(name, "F3") || same_key(name, "F9") || same_key(name, "F11");
 }
 
+// touch_controls' values, in Settings::Touch's order.
+constexpr std::string_view kTouch[] = {"auto", "always", "off"};
+
 void default_keys(Settings& s) {
     for (uint32_t c = 0; c < kControlCount; ++c) s.keys[c] = info(Control(c)).keys;
 }
@@ -236,6 +239,10 @@ void default_controls(Settings& s) {
     s.rumble = d.rumble;
     s.rumble_strength = d.rumble_strength;
     s.stick_deadzone = d.stick_deadzone;
+    s.touch = d.touch;
+    s.touch_size = d.touch_size;
+    s.touch_opacity = d.touch_opacity;
+    s.touch_left_handed = d.touch_left_handed;
 }
 
 void default_display(Settings& s) {
@@ -483,7 +490,14 @@ std::string settings_text(const Settings& s) {
          "rumble_strength = " << s.rumble_strength << "\n"
          "# How much of each stick's travel from the centre reads as the centre,\n"
          "# 0-50 percent (the rest stretched over the whole range); 0: the game's own only.\n"
-         "stick_deadzone = " << s.stick_deadzone << "\n";
+         "stick_deadzone = " << s.stick_deadzone << "\n"
+         "# The controller drawn on the screen, for fingers: auto (on a phone or tablet,\n"
+         "# once it is touched with no controller connected), always, or off. Its size,\n"
+         "# 50-150 percent, how solid it is, 10-100, and on: its sides swapped.\n"
+         "touch_controls = " << kTouch[size_t(s.touch)] << "\n"
+         "touch_size = " << s.touch_size << "\n"
+         "touch_opacity = " << s.touch_opacity << "\n"
+         "touch_left_handed = " << on(s.touch_left_handed) << "\n";
     for (uint32_t c = 0; c < kControlCount; ++c) {
         o << control_name(Control(c)) << " = ";
         for (size_t k = 0; k < s.keys[c].size(); ++k) o << (k ? ", " : "") << write_string(s.keys[c][k]);
@@ -653,6 +667,16 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = read_uint(v, 0, 100, &s.rumble_strength);
             } else if (key == "stick_deadzone") {
                 ok = read_uint(v, 0, 50, &s.stick_deadzone);
+            } else if (key == "touch_controls") {
+                const auto at = std::ranges::find(kTouch, std::string_view(lv));
+                ok = at != std::end(kTouch);
+                if (ok) s.touch = Settings::Touch(at - std::begin(kTouch));
+            } else if (key == "touch_size") {
+                ok = read_uint(v, 50, 150, &s.touch_size);
+            } else if (key == "touch_opacity") {
+                ok = read_uint(v, 10, 100, &s.touch_opacity);
+            } else if (key == "touch_left_handed") {
+                ok = read_bool(lv, &s.touch_left_handed);
             } else {
                 uint32_t c = 0;
                 while (c < kControlCount && key != control_name(Control(c))) ++c;

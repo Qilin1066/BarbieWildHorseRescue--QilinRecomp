@@ -136,7 +136,7 @@ public final class LauncherActivity extends Activity {
         });
         button(view, "Setup help", v -> message(getString(R.string.app_name),
             "Import the extracted files or the disc image of your own USA Xbox disc. You can go to another app while it copies and "
-            + "builds, but it is quickest with this one open. A build that was stopped goes on where it was. Connect a game controller to play."));
+            + "builds, but it is quickest with this one open. A build that was stopped goes on where it was. Play it by touch or with a game controller."));
         backUp = button(view, "Back up saves", v -> {
             if (!SaveBackup.exists(SaveBackup.data(getFilesDir()))) { message("No saves yet", "The game has saved nothing on this device."); return; }
             pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE)

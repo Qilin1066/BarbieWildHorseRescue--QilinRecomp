@@ -7,6 +7,7 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.app.GameManager;
 import android.os.PowerManager;
+import java.util.List;
 import org.libsdl.app.SDLActivity;
 
 public final class GameActivity extends SDLActivity {
@@ -26,6 +27,9 @@ public final class GameActivity extends SDLActivity {
         if (!stale) {
             followPictureRate();
             lookAtPower();
+            // The edges are the thumbs' too, not the system's gestures'.
+            getWindow().getDecorView().addOnLayoutChangeListener((view, left, top, right, bottom, l, t, r, b) ->
+                view.setSystemGestureExclusionRects(List.of(new Rect(0, 0, right - left, bottom - top))));
             return;
         }
         if (isTaskRoot()) startActivity(new android.content.Intent(this, LauncherActivity.class));

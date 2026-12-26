@@ -222,7 +222,7 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
         "file://", "file:///", "%d ms", "screenshots", "pages", "page", "keys", "key", "SMAA", "FSR 1", "FSR 3",
         "Deutsch", "Franxc3xa7ais", "Espaxc3xb1ol", "Italiano", "\nSystem: ", "\nGraphics: ", "Window: ", ", full screen, ",
         " Hz\nSettings not at their defaults:\n",
-        "Barbie Horse Adventures: Wild Horse Rescue QilinRecomp ",
+        "LT", "RT", "BACK", "START", "Barbie Horse Adventures: Wild Horse Rescue QilinRecomp ",
         };
     std::string all = texts_of(folder);
     for (const std::filesystem::path& other : others) all += texts_of(other);

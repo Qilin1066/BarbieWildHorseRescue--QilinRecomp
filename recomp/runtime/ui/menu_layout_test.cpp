@@ -109,13 +109,16 @@ struct MenuLayoutTest {
         platform::default_controls(settings);
         settings.menu_language = language;
         Menu menu(*window, renderer, settings, "C:/Users/Player/Saved Games/wildhorserescue", {}, &input);
+#if defined(QILIN_MENU_HANDHELD)
+        menu.finger_menu_ = true;  // (laid out for fingers)
+#endif
         IMGUI_CHECKVERSION();
         ::ImGui::CreateContext();
         ImGuiIO& io = ::ImGui::GetIO();
         io.IniFilename = nullptr, io.LogFilename = nullptr;
         io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
         io.DisplaySize = ImVec2(screen.w, screen.h);
-        set_menu_scale(menu_scale(screen.w, screen.h, screen.dpi, 100));
+        set_menu_scale(menu_scale(screen.w, screen.h, screen.dpi, 100), menu.finger_menu_);
         // A few frames (a window's size settles over two), then every window's.
         const auto page = [&](const char* name, const std::function<void()>& before, void (Menu::*draw)() = &Menu::draw_menu) {
             for (int frame = 0; frame < 6; ++frame) {
@@ -181,6 +184,8 @@ struct MenuLayoutTest {
         page("Controls", tab(0));
         page("Controls, back to the defaults", press_on(0, "This page back to the defaults"));
         asked("the controls");
+        settings.touch = platform::Settings::Touch::Always;
+        page("Controls, on the screen", {});
         settings.keys[0] = {"Left Shift", "Keypad Enter", "Space", "Backspace", "Page Down"};
         menu.capture_ = 1, menu.capture_until_ = SDL_GetTicks() + 60000;
         menu.note_ = "Left Shift moved here from Right stick click.";

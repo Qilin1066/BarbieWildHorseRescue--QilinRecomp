@@ -102,6 +102,10 @@ public:
     // this system, or -1 with none read (a missing file is no error).
     int add_mappings(const std::filesystem::path& file);
     void resume_rumble();
+    // The controller drawn on the screen (touch_controls.hpp), as the fingers
+    // have it now: added to player 1's, its buttons by their names (the
+    // settings' own places for a controller's buttons aren't for these).
+    void set_touch(const PadState& s);
     // The keyboard's keys for each control (SDL's key names).
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);
     void drop_quick();  // presses the menu took: none of them the game's
@@ -146,6 +150,8 @@ private:
     mutable std::array<QuickPresses<kControlCount>, kPorts> quick_pads_{};
     mutable QuickPresses<512> quick_keys_;
     ChordFilter chord_filter_;
+    mutable std::mutex touch_mutex_;  // (on iPadOS the events' thread isn't the game's)
+    PadState touch_;
     void quick_press(const SDL_Event& e);
     void attach(uint32_t id);
     void detach(uint32_t id);
