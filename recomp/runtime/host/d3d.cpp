@@ -4442,6 +4442,7 @@ struct Translated {
     gfx::DrawCmd cmd;  // the state's fields, the shaders' keys and code
     gfx::nv2a::CombinerSetup cs;
     std::vector<float> fsu;
+    uint64_t fsu_id = 0;  // fsu's number (gfx::DrawCmd::fs_uniforms_id)
     StageBinding binding;
     bool passthrough = false, fixed_function = false;
     const int* position_at = nullptr;  // d.position_matrix's entry for the program (a node: it stays put)
@@ -4476,6 +4477,28 @@ StageBinding bind_stage_textures(rt::Context& c, Device& d, const char* fn, uint
         }
     }
     return b;
+}
+
+// The program at a slot of program memory, as its words with the header.
+const std::vector<uint32_t>& program_words(const Device& d, uint32_t start) {
+    thread_local std::vector<uint32_t> words;  // kept from draw to draw: no allocation each time
+    words.assign(1, 0x2078u);
+    for (uint32_t i = start; i < 136; ++i) {
+        words.insert(words.end(), d.vs_program[i], d.vs_program[i] + 4);
+        if (d.vs_program[i][3] & 1) break;  // FINAL
+    }
+    words[0] |= uint32_t((words.size() - 1) / 4) << 16;  // the instruction count, as the header has it
+    return words;
+}
+// Their hash, made again only after a load changed program memory.
+uint64_t program_hash(Device& d, uint32_t start) {
+    Device::ProgramHash& known = d.vs_program_hash[start];
+    if (known.writes != d.vs_program_writes) {
+        const std::vector<uint32_t>& words = program_words(d, start);
+        known.hash = hash_bytes(reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
+        known.writes = d.vs_program_writes;
+    }
+    return known.hash;
 }
 
 void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, const Vertices& v, Translated& o) {
@@ -4513,25 +4536,9 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     } else {
         const uint32_t start = ld(c, dev + kDevVertexShader + 8);
         if (start >= 136) unmodelled(fn, strf("a vertex program at slot %u", start));
-        thread_local std::vector<uint32_t> words;  // kept from draw to draw: no allocation each time
-        auto program_words = [&] {
-            words.assign(1, 0x2078u);
-            for (uint32_t i = start; i < 136; ++i) {
-                words.insert(words.end(), d.vs_program[i], d.vs_program[i] + 4);
-                if (d.vs_program[i][3] & 1) break;  // FINAL
-            }
-            words[0] |= uint32_t((words.size() - 1) / 4) << 16;  // the instruction count, as the header has it
-        };
-        // The words' hash, made again only after a load changed program memory.
-        Device::ProgramHash& known = d.vs_program_hash[start];
-        if (known.writes != d.vs_program_writes) {
-            program_words();
-            known.hash = hash_bytes(reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
-            known.writes = d.vs_program_writes;
-        }
-        vs_key = known.hash ^ (uint64_t(v.mask) << 40) ^ 1;
+        vs_key = program_hash(d, start) ^ (uint64_t(v.mask) << 40) ^ 1;
         if (shader_code(d, vs_key).empty()) {
-            program_words();
+            const std::vector<uint32_t>& words = program_words(d, start);
             std::string error;
             prog = gfx::vsh::decode(words.data(), words.size(), &error);
             if (!prog) unmodelled(fn, "a vertex program that doesn't decode (" + error + ")");
@@ -4717,6 +4724,8 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     cmd.scissor.y = int32_t(ld(c, dev + kDevViewport + 4));
     cmd.scissor.w = ld(c, dev + kDevViewport + 8);
     cmd.scissor.h = ld(c, dev + kDevViewport + 12);
+    static std::atomic<uint64_t> blocks{0};  // (never one number twice, whichever the device or thread)
+    o.fsu_id = blocks.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 // What a draw's translation is made from, besides the textures' own
@@ -4733,10 +4742,10 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
 constexpr uint32_t kStateTablesBytes = 0x4A8;
 struct StateWords {
     uint32_t flags, shader[18], light_types[8], viewport[8], vs_flags, textures[4][3];
-    uint32_t prim, mask, program_writes;
+    uint32_t prim, mask, program[2];  // program: program_hash's, for draws with a program of the game's
 };
 static_assert(std::is_trivially_copyable_v<StateWords> && sizeof(StateWords) % 4 == 0);
-void state_words(rt::Context& c, const Device& d, uint32_t prim, uint32_t mask, StateWords& in) {
+void state_words(rt::Context& c, Device& d, uint32_t prim, uint32_t mask, StateWords& in) {
     std::memset(&in, 0, sizeof in);
     const uint32_t dev = g_device_storage;
     in.flags = ld(c, dev + 8);
@@ -4748,24 +4757,75 @@ void state_words(rt::Context& c, const Device& d, uint32_t prim, uint32_t mask, 
     in.vs_flags = ld(c, ld(c, dev + kDevVertexShader) + 4);
     for (uint32_t stage = 0; stage < 4; ++stage)
         if (const uint32_t tex = ld(c, dev + 0xF78 + 4 * stage)) in.textures[stage][0] = 1, in.textures[stage][1] = ld(c, tex + 12), in.textures[stage][2] = ld(c, tex + 16);
-    in.prim = prim, in.mask = mask, in.program_writes = d.vs_program_writes;
+    in.prim = prim, in.mask = mask;
+    // (As translate_state takes it: neither the fixed-function pipeline nor
+    // pre-transformed vertices read program memory. A start past its end stops there.)
+    if (const uint32_t start = ld(c, dev + kDevVertexShader + 8); (in.vs_flags & 0x12) == 0x10 && start < 136) {
+        const uint64_t hash = program_hash(d, start);
+        in.program[0] = uint32_t(hash), in.program[1] = uint32_t(hash >> 32);
+    }
 }
 struct StateInputs {
     uint8_t tables[kStateTablesBytes];
     StateWords words;
 };
-// The last draw's translation and what it was made from, for one device.
+// The translations of the last states drawn with: a frame goes from one
+// material to the next and back, in much the same order as the frame before.
+// So the draw before's is looked at first, then the one that came after that
+// the last time, and only then is anything hashed; whichever is found has had
+// all its inputs compared.
 struct StateCache {
-    uint64_t device = 0;   // the Device's serial it is for
+    static constexpr size_t kSets = 32, kWays = 4;
+    static constexpr uint32_t kNone = UINT32_MAX;
+    struct Entry {
+        bool valid = false;
+        uint64_t hash = 0;       // of `in`
+        uint32_t next = kNone;   // the entry that came after it
+        StateInputs in;
+        Translated tr;
+        bool made_from(const StateWords& words, const uint8_t* tables) const {
+            return valid && std::memcmp(&in.words, &words, sizeof words) == 0 && std::memcmp(in.tables, tables, sizeof in.tables) == 0;
+        }
+    };
+    uint64_t device = 0;  // the Device's serial it is for
     uint64_t dropped = 0;  // its textures_dropped when made (it points at textures)
-    bool valid = false;
-    StateInputs in;
-    Translated tr;
-    uint64_t hits = 0, misses = 0, checked = 0, differed = 0;
+    std::vector<Entry> entries;  // kSets sets of kWays, made with the first draw (a thread that never draws has none)
+    std::array<uint8_t, kSets> turn{};  // each set's entry to give up next
+    uint32_t last = 0;  // the draw before's
+    uint64_t hits = 0, misses = 0, earlier = 0, checked = 0, differed = 0;  // earlier: of the hits, those not the draw before's
+    // The one made from these inputs; null for none, `hash` then theirs.
+    Entry* find(const StateWords& words, const uint8_t* tables, uint64_t& hash) {
+        Entry& before = entries[last];
+        if (before.made_from(words, tables)) return &before;
+        if (before.next != kNone && before.next != last && entries[before.next].made_from(words, tables)) return &entries[before.next];
+        hash = hash_bytes(tables, kStateTablesBytes, hash_bytes(reinterpret_cast<const uint8_t*>(&words), sizeof words));
+        Entry* const set = &entries[(hash >> 32) % kSets * kWays];
+        for (size_t way = 0; way < kWays; ++way)
+            if (set[way].hash == hash && set[way].made_from(words, tables)) return &set[way];
+        return nullptr;
+    }
+    // Where a new one goes, its hash noted.
+    Entry& place(uint64_t hash) {
+        const size_t set = (hash >> 32) % kSets;
+        Entry& e = entries[set * kWays + turn[set]];
+        turn[set] = uint8_t((turn[set] + 1) % kWays);
+        e.hash = hash;
+        return e;
+    }
+    // The one this draw has.
+    void drawn(const Entry& e) {
+        const auto at = uint32_t(&e - entries.data());
+        if (at != last) entries[last].next = at;
+        last = at;
+    }
 };
 StateCache& state_cache(const Device& d) {
     thread_local StateCache cache;
-    if (cache.device != d.serial || cache.dropped != d.textures_dropped) cache.valid = false, cache.device = d.serial, cache.dropped = d.textures_dropped;
+    if (cache.device != d.serial || cache.dropped != d.textures_dropped) {
+        if (cache.entries.empty()) cache.entries.resize(StateCache::kSets * StateCache::kWays);
+        for (StateCache::Entry& e : cache.entries) e.valid = false;
+        cache.device = d.serial, cache.dropped = d.textures_dropped;
+    }
     return cache;
 }
 // QILIN_CHECK_STATE_CACHE=1: each draw whose translation is the draw
@@ -4774,8 +4834,7 @@ bool check_state_cache() {
     static const bool on = std::getenv("QILIN_CHECK_STATE_CACHE") != nullptr;
     return on;
 }
-void compare_translations(const Device& d, const char* fn, StateCache& sc, const Translated& fresh) {
-    const Translated& a = sc.tr;
+void compare_translations(const Device& d, const char* fn, StateCache& sc, const Translated& a, const Translated& fresh) {
     const gfx::DrawCmd &x = a.cmd, &y = fresh.cmd;
     std::string what;
     auto differs = [&](bool same, const char* name) {
@@ -4886,43 +4945,49 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // The back buffer, or a texture the game renders into.
     const auto [target_w, target_h] = apply_target(c, d, fn);
 
-    // The draw's state, translated (translate_state): the draw before's
+    // The draw's state, translated (translate_state): an earlier draw's
     // translation when all it is made from is as it was then (StateInputs;
-    // a run of draws of one material, one character's parts), else made
+    // a run of draws of one material, a material come back to), else made
     // again. The textures are bound at every draw: they are the same kind
     // as before, but not necessarily the same, and their memory is tracked
     // on its own.
     StateCache& sc = state_cache(d);
     StateWords words;
     state_words(c, d, prim, v.mask, words);
-    rt::check(mem(c), g_dirty_flags, sizeof sc.in.tables, 0);
+    rt::check(mem(c), g_dirty_flags, kStateTablesBytes, 0);
     const uint8_t* tables = c.mem + g_dirty_flags;
-    bool hit = sc.valid && std::memcmp(&sc.in.words, &words, sizeof words) == 0 && std::memcmp(sc.in.tables, tables, sizeof sc.in.tables) == 0;
+    uint64_t state_hash = 0;
+    StateCache::Entry* kept = sc.find(words, tables, state_hash);
+    bool hit = kept != nullptr;
     if (hit) {
-        const StageBinding b = bind_stage_textures(c, d, fn, sc.tr.cs.texture_modes, &sc.tr.binding);
-        hit = b.same_shape(sc.tr.binding);
-        if (hit) sc.tr.binding = b;
+        const StageBinding b = bind_stage_textures(c, d, fn, kept->tr.cs.texture_modes, &kept->tr.binding);
+        hit = b.same_shape(kept->tr.binding);
+        if (hit) kept->tr.binding = b;
     }
+    StateCache::Entry& state = kept ? *kept : sc.place(state_hash);
     if (hit) {
         ++sc.hits;
+        if (&state != &sc.entries[sc.last]) ++sc.earlier;
         if (check_state_cache()) {
             Translated fresh;
             translate_state(c, d, fn, prim, v, fresh);
-            compare_translations(d, fn, sc, fresh);
+            compare_translations(d, fn, sc, state.tr, fresh);
         }
     } else {
         ++sc.misses;
-        translate_state(c, d, fn, prim, v, sc.tr);
-        std::memcpy(sc.in.tables, tables, sizeof sc.in.tables);
-        std::memcpy(&sc.in.words, &words, sizeof words);
-        sc.valid = true;
+        state.valid = false;  // (none, should the translation stop)
+        translate_state(c, d, fn, prim, v, state.tr);
+        std::memcpy(state.in.tables, tables, sizeof state.in.tables);
+        std::memcpy(&state.in.words, &words, sizeof words);
+        state.valid = true;
     }
+    sc.drawn(state);
     static const bool stats = std::getenv("QILIN_DRAW_STATS") != nullptr;
     if (stats && (sc.hits + sc.misses) % 100000 == 0)
-        std::fprintf(stderr, "qilin: state cache: %llu draws, %.1f%% translated as the one before%s\n", (unsigned long long)(sc.hits + sc.misses),
-                     100.0 * double(sc.hits) / double(sc.hits + sc.misses),
+        std::fprintf(stderr, "qilin: state cache: %llu draws, %.1f%% translated as the one before, %.1f%% as an earlier one%s\n", (unsigned long long)(sc.hits + sc.misses),
+                     100.0 * double(sc.hits - sc.earlier) / double(sc.hits + sc.misses), 100.0 * double(sc.earlier) / double(sc.hits + sc.misses),
                      check_state_cache() ? strf(" (%llu checked, %llu differed)", (unsigned long long)sc.checked, (unsigned long long)sc.differed).c_str() : "");
-    const Translated& tr = sc.tr;
+    const Translated& tr = state.tr;
     gfx::DrawCmd cmd = tr.cmd;
     for (uint32_t stage = 0; stage < 4; ++stage) cmd.textures[stage] = tr.binding.textures[stage], cmd.samplers[stage] = tr.binding.samplers[stage];
     const bool passthrough = tr.passthrough, fixed_function = tr.fixed_function;
@@ -4931,8 +4996,9 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
 
     // Vertex constants, with the viewport's and the renderer's own.
     thread_local std::vector<float> vsu;
-    vsu.assign(gfx::nv2a::kVsUniformVec4s * 4, 0.0f);
+    vsu.resize(size_t(gfx::nv2a::kVsUniformVec4s) * 4);
     std::memcpy(vsu.data(), d.vs_constants, sizeof d.vs_constants);
+    std::fill(vsu.begin() + sizeof d.vs_constants / sizeof(float), vsu.end(), 0.0f);
     viewport_constants(c, &vsu[58 * 4], &vsu[59 * 4]);  // c-38, c-37
     if (fixed_function && (ld(c, g_dirty_flags) & 0x80000000u)) {
         // The title's composite (SetModelView), already to the screen: the
@@ -4983,7 +5049,12 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     const bool in_arena = v.arena[0] != gfx::DrawCmd::kNoArena;
     const bool placed = in_arena ? v.positions != nullptr : (v.mask & 1) && !v.attr[0].empty();
     thread_local Floats converted;
-    if (placed && in_arena && ((tr.position_at && *tr.position_at >= 0) || passthrough)) {
+    const auto flat_matrix = [&] {  // no perspective in its w row
+        if (!tr.position_at || *tr.position_at < 0) return false;
+        const float* w = &vsu[size_t(*tr.position_at) * 4 + 12];
+        return w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] != 0;
+    };
+    if (placed && in_arena && (passthrough || flat_matrix())) {
         converted.resize(size_t(v.count) * 4);
         convert_attribute_run(v.positions, v.position_stride, v.count, v.position_format, converted.data());
     }
@@ -5113,7 +5184,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     if (raw.at) cmd.indices_u16 = raw.at, cmd.index_count = raw.count, cmd.base_vertex = raw.base_vertex;
     else if (indexed) cmd.indices = seq.data(), cmd.index_count = uint32_t(seq.size());
     cmd.vs_uniforms = vsu.data();
-    cmd.fs_uniforms = tr.fsu.data();
+    cmd.fs_uniforms = tr.fsu.data(), cmd.fs_uniforms_id = tr.fsu_id;
     if (trace_draws(d)) {
         const uint32_t cw = rs(kRsColorWriteEnable), zenable = rs(kRsZEnable), cull = rs(kRsCullMode);
         std::string t;

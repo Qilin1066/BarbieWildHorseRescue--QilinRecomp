@@ -109,6 +109,53 @@ inline double floor_small(double x) {
 }
 // 1/16 of a 24-bit sample (full scale 1.0 = 2^23 units), halves up.
 inline double round_step(double x) { return floor_small(x * 134217728.0 + 0.5) / 134217728.0; }
+
+// The voice filters over a block. Their steps are Svf::step's and round_step's
+// with everything counted in those 1/16ths: a power of two's scale changes no
+// rounding, so the bits are the same, and the scaling and its undoing, six
+// products a step in the chain from one frame to the next, are gone.
+constexpr double kSteps = 134217728.0, kLimitSteps = 16.0 * kSteps;
+// Whole numbers, halves up, for |x| below 2^51: floor(x + 0.5) by the sum's own rounding.
+inline double whole_up(double x) {
+    constexpr double kWholeSteps = 0x1.8p52;
+    const double half_up = x + 0.5, near = (half_up + kWholeSteps) - kWholeSteps;
+    return near > half_up ? near - 1.0 : near;
+}
+inline double held(double x) { return std::min(std::max(x, -kLimitSteps), kLimitSteps); }
+struct SvfSteps {
+    double low, band, f, damping;
+    SvfSteps(const Svf& s, double f_, double damping_) : low(s.low * kSteps), band(s.band * kSteps), f(f_), damping(damping_) {}
+    void step(double x) {  // x in steps
+        low = held(whole_up(low + f * band));
+        const double high = held(whole_up(x - low - damping * band));
+        band = held(whole_up(f * high + band));
+    }
+    void keep(Svf& s) const { s.low = low / kSteps, s.band = band / kSteps; }
+};
+// The low-pass, and the parametric EQ (gain: its G times q).
+void low_pass(Svf& state, float* row, uint32_t frames, double f, double damping) {
+    SvfSteps s(state, f, damping);
+    for (uint32_t i = 0; i < frames; ++i) s.step(double(row[i]) * kSteps), row[i] = float(s.low / kSteps);
+    s.keep(state);
+}
+void equalise(Svf& state, float* row, uint32_t frames, double f, double q, double gain) {
+    SvfSteps s(state, f, q);
+    for (uint32_t i = 0; i < frames; ++i) {
+        const double x = double(row[i]) * kSteps;
+        s.step(x);
+        row[i] = float(whole_up(x + gain * s.band) / kSteps);
+    }
+    s.keep(state);
+}
+// Two low-passes side by side (a stereo voice's): two chains the processor runs at once.
+void low_pass_two(Svf& left, Svf& right, float* l, float* r, uint32_t frames, double fl, double dl, double fr, double dr) {
+    SvfSteps a(left, fl, dl), b(right, fr, dr);
+    for (uint32_t i = 0; i < frames; ++i) {
+        a.step(double(l[i]) * kSteps), b.step(double(r[i]) * kSteps);
+        l[i] = float(a.low / kSteps), r[i] = float(b.low / kSteps);
+    }
+    a.keep(left), b.keep(right);
+}
 }  // namespace
 
 double Svf::frequency(uint32_t fc) {
@@ -317,7 +364,6 @@ void Voice::set_filter(const Filter& f) {
 
 // One frame as left/right floats (mono: the same in both).
 void Voice::decode_frame(const uint8_t* mem, size_t mem_size, uint64_t frame, float* lr) {
-    const uint32_t ch = format_.channels;
     uint64_t base = data_, local = frame;  // where the frame's data starts, and its index there
     if (stream_) {
         const Packet* p = nullptr;
@@ -329,6 +375,11 @@ void Voice::decode_frame(const uint8_t* mem, size_t mem_size, uint64_t frame, fl
         }
         base = p->addr, local = frame - p->first;
     }
+    decode_at(mem, mem_size, base, local, frame, lr);
+}
+
+inline void Voice::decode_at(const uint8_t* mem, size_t mem_size, uint64_t base, uint64_t local, uint64_t frame, float* lr) {
+    const uint32_t ch = format_.channels;
     if (format_.codec == Format::Codec::XboxAdpcm) {
         // A stream can switch to ADPCM after any number of PCM frames.
         // Index the sample within its packet and key the cache by the block's first stream frame.
@@ -432,16 +483,21 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
     // The source, resampled (a 3D voice's Doppler offset on its pitch).
     inter_.assign(size_t(frames) * ch, 0.0f);  // (kept from block to block: no allocation for each)
     const std::vector<float>& inter = inter_;
-    const float identity[2][2] = {{1, 0}, {0, 1}};
     uint32_t render_frames = frames;
     if (stage_ == Stage::Release) {
         const uint64_t end = eg_.release * kEnvelopeUnit;
         render_frames = static_cast<uint32_t>(std::min<uint64_t>(frames, end - std::min(end, stage_frames_)));
     }
-    if (render_frames) render(mem, mem_size, inter_.data(), ch, identity, render_frames);
+    if (render_frames) render(mem, mem_size, inter_.data(), render_frames);
     scratch_.assign(size_t(frames) * ch, 0.0f);
     // The envelope.
-    for (uint32_t i = 0; i < frames; ++i) {
+    uint32_t from = 0;
+    if (stage_ == Stage::Off && !(eg_.mode && !playing_)) {  // the samples as they are
+        for (uint32_t c = 0; c < ch; ++c)
+            for (uint32_t i = 0; i < frames; ++i) scratch_[size_t(c) * frames + i] = inter[size_t(i) * ch + c];
+        from = frames;
+    }
+    for (uint32_t i = from; i < frames; ++i) {
         const float g = stage_ == Stage::Off ? 1.0f : envelope_step();
         for (uint32_t c = 0; c < ch; ++c) scratch_[size_t(c) * frames + i] = inter[size_t(i) * ch + c] * g;
         if (!playing_ && stage_ == Stage::Off && eg_.mode) break;  // released to silence
@@ -471,17 +527,12 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
     };
     auto dls2 = [&](uint32_t c, uint32_t word) {
         const double f = frequency(c, word), damping = double(word >> 16) / 32768.0;
-        float* row = &scratch_[size_t(c) * frames];
-        for (uint32_t i = 0; i < frames; ++i) dls2_[c].step(row[i], f, damping), row[i] = float(dls2_[c].low);
+        low_pass(dls2_[c], &scratch_[size_t(c) * frames], frames, f, damping);
     };
     auto peq = [&](uint32_t c, uint32_t word) {
         const double f = frequency(2 + c, word), g = double(int16_t(uint16_t(word >> 16))) / 8192.0;
         const double q = std::ldexp(1.0, -int(filter_.q & 7));
-        float* row = &scratch_[size_t(c) * frames];
-        for (uint32_t i = 0; i < frames; ++i) {
-            peq_[c].step(row[i], f, q);
-            row[i] = float(round_step(row[i] + g * q * peq_[c].band));
-        }
+        equalise(peq_[c], &scratch_[size_t(c) * frames], frames, f, q, g * q);
     };
     room_.clear();
     if (hrtf3d) {
@@ -491,15 +542,22 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
         const double direct = double(fcb & 0xFFFF) / 65536.0, room = double(fcb >> 16) / 65536.0;
         room_.resize(frames);
         float* row = &scratch_[0];
+        double direct_now = i3dl2_[0] * kSteps, room_now = i3dl2_[1] * kSteps;
         for (uint32_t i = 0; i < frames; ++i) {
-            i3dl2_[1] = round_step((1.0 - room) * row[i] + room * i3dl2_[1]);
-            i3dl2_[0] = round_step((1.0 - direct) * row[i] + direct * i3dl2_[0]);
-            room_[i] = float(i3dl2_[1]);
-            row[i] = float(i3dl2_[0]);
+            const double x = double(row[i]) * kSteps;
+            room_now = whole_up((1.0 - room) * x + room * room_now);
+            direct_now = whole_up((1.0 - direct) * x + direct * direct_now);
+            room_[i] = float(room_now / kSteps);
+            row[i] = float(direct_now / kSteps);
         }
+        i3dl2_[0] = direct_now / kSteps, i3dl2_[1] = room_now / kSteps;
     } else if (ch == 1) {
         if (mode & 1) dls2(0, filter_.fca());
         if (mode & 2) peq(0, filter_.fcb());
+    } else if (mode && mode != 2 && ch == 2) {
+        const auto damping = [](uint32_t word) { return double(word >> 16) / 32768.0; };
+        const uint32_t a = filter_.fca(), b = filter_.fcb();
+        low_pass_two(dls2_[0], dls2_[1], &scratch_[0], &scratch_[frames], frames, frequency(0, a), damping(a), frequency(1, b), damping(b));
     } else if (mode) {
         for (uint32_t c = 0; c < ch; ++c) {
             const uint32_t word = c ? filter_.fcb() : filter_.fca();
@@ -662,6 +720,23 @@ void Voice::feed(Voice* target, uint32_t frames) {
 namespace {
 // The cursor's step: 2^(pitch/4096) a sample, in 16.16 fixed point (resample.hpp).
 double cursor_step(int32_t pitch) { return std::round(math::exp2(double(pitch) / 4096.0) * 65536.0) / 65536.0; }
+// The source frames about the cursor, left and right in turn, in a vector that
+// only grows: what it holds is counted here.
+class Window {
+public:
+    explicit Window(std::vector<float>& room) : room_(room) {}
+    void clear() { held_ = 0; }
+    float* next() {  // room for one more frame
+        if (held_ + 2 > room_.size()) room_.resize(std::max<size_t>(512, 2 * room_.size()));
+        held_ += 2;
+        return &room_[held_ - 2];
+    }
+    const float* at(size_t i) const { return &room_[i]; }
+
+private:
+    std::vector<float>& room_;
+    size_t held_ = 0;
+};
 }  // namespace
 
 double Voice::resample_step() {
@@ -676,24 +751,14 @@ double Voice::resample_step() {
     return resample_step_;
 }
 
-void Voice::recent_frame(const uint8_t* mem, size_t mem_size, uint64_t frame, float* lr) {
-    RecentFrame& r = recent_[frame & 15];
-    if (r.frame != frame) {
-        decode_frame(mem, mem_size, frame, r.lr);
-        r.frame = frame;
-    }
-    lr[0] = r.lr[0], lr[1] = r.lr[1];
-}
-
-void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst, const float to[2][2], uint32_t frames) {
+void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t frames) {
     const uint32_t ch = format_.channels;
     if (submix_) {  // its input, frame for frame
         for (uint32_t i = 0; i < frames && size_t(i) * ch < input_.size(); ++i)
-            for (uint32_t c = 0; c < ch; ++c)
-                for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += input_[size_t(i) * ch + c] * to[c][d];
+            for (uint32_t c = 0; c < ch; ++c) out[size_t(i) * ch + c] += input_[size_t(i) * ch + c];
         return;
     }
-    if (stream_) return render_stream(mem, mem_size, out, dst, to, frames);
+    if (stream_) return render_stream(mem, mem_size, out, frames);
     const double step = resample_step();
     const bool native_rate = step == 1.0 && pos_ == std::floor(pos_);
     const uint64_t end = region_end();
@@ -725,7 +790,11 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
     // frame looked its eight up one by one in a small cache.)
     int64_t wlo = 0, whi = 0;
     bool started = false;
-    window_.clear();
+    const auto put = [&](uint32_t i, const float s[2]) {
+        if (ch == 1) out[i] += s[0];
+        else out[2 * size_t(i)] += s[0], out[2 * size_t(i) + 1] += s[1];
+    };
+    Window window(window_);
     for (uint32_t i = 0; i < frames; ++i) {
         if (!advance_boundary()) return;
         const uint64_t f0 = uint64_t(pos_);
@@ -735,21 +804,16 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
             // frame, without staging eight samples or decoding lookahead.
             float s[2];
             frame_at(int64_t(f0), s);
-            for (uint32_t c = 0; c < ch; ++c)
-                for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
+            put(i, s);
             pos_ += 1.0;
             continue;
         }
         const int64_t from = int64_t(f0) - 3;
         // Large pitch steps can leave a gap between successive windows. Only
         // decode frames that the current interpolation window can actually use.
-        if (!started || from < wlo || from >= whi) wlo = whi = from, window_.clear(), started = true;
-        for (; whi < from + 8; ++whi) {
-            float lr[2];
-            frame_at(whi, lr);
-            window_.push_back(lr[0]), window_.push_back(lr[1]);
-        }
-        const float* x = &window_[size_t(from - wlo) * 2];  // frames f0 - 3 … f0 + 4
+        if (!started || from < wlo || from >= whi) wlo = whi = from, window.clear(), started = true;
+        for (; whi < from + 8; ++whi) frame_at(whi, window.next());
+        const float* x = window.at(size_t(from - wlo) * 2);  // frames f0 - 3 … f0 + 4
         float s[2];
         if (t == 0.0) {
             s[0] = x[6], s[1] = x[7];
@@ -761,8 +825,7 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
             lagrange8_fast(t, w);
             interpolate8(x, w, s);
         }
-        for (uint32_t c = 0; c < ch; ++c)
-            for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
+        put(i, s);
         pos_ += step;
     }
     (void)advance_boundary();
@@ -834,16 +897,48 @@ std::vector<Voice::Done> Voice::flush() {
     return v;
 }
 
-void Voice::render_stream(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst, const float to[2][2], uint32_t frames) {
+void Voice::render_stream(const uint8_t* mem, size_t mem_size, float* out, uint32_t frames) {
     if (paused_) return;
     const uint32_t ch = format_.channels;
     const double step = resample_step();
+    // The packet last read from (none: no frames), looked for again only past
+    // its end, or once a packet has gone.
+    Packet from_packet{};
     auto frame_at = [&](int64_t n, float* lr) {
-        if (n < 0 || n >= int64_t(queued_end_)) lr[0] = lr[1] = 0;
-        else recent_frame(mem, mem_size, uint64_t(n), lr);
+        if (n < 0 || n >= int64_t(queued_end_)) {
+            lr[0] = lr[1] = 0;
+            return;
+        }
+        const uint64_t frame = uint64_t(n);
+        RecentFrame& kept = recent_[frame & 15];
+        if (kept.frame != frame) {
+            if (frame - from_packet.first >= from_packet.frames) {
+                from_packet = {};
+                for (const Packet& q : packets_)
+                    if (frame >= q.first && frame < q.first + q.frames) from_packet = q;
+            }
+            if (from_packet.frames) decode_at(mem, mem_size, from_packet.addr, frame - from_packet.first, frame, kept.lr);
+            else kept.lr[0] = kept.lr[1] = 0;
+            kept.frame = frame;
+        }
+        lr[0] = kept.lr[0], lr[1] = kept.lr[1];
     };
+    // The source frames in a window that follows the cursor, as render has
+    // them. (Each output frame looked its eight up one by one in recent_.)
+    int64_t wlo = 0, whi = 0;
+    bool started = false;
+    const auto put = [&](uint32_t i, const float s[2]) {
+        if (ch == 1) out[i] += s[0];
+        else out[2 * size_t(i)] += s[0], out[2 * size_t(i) + 1] += s[1];
+    };
+    Window window(window_);
+    uint64_t retire_at = 0;  // where the first packet ends: before it there's nothing to retire
     for (uint32_t i = 0; i < frames; ++i) {
-        retire_played();
+        if (uint64_t(pos_) >= retire_at) {
+            retire_played();
+            from_packet = {};
+            retire_at = packets_.empty() ? 0 : packets_.front().first + packets_.front().frames;
+        }
         if (packets_.empty() || pos_ >= double(queued_end_)) {
             // Out of data: stopped after a discontinuity, else starved (waiting, silent).
             if (discontinuity_) playing_ = false, discontinuity_ = false;
@@ -854,13 +949,14 @@ void Voice::render_stream(const uint8_t* mem, size_t mem_size, float* out, uint3
         if (const double t = pos_ - double(f0); t == 0.0) {
             frame_at(int64_t(f0), s);
         } else {
-            float w[8], x[16];
-            for (int j = 0; j < 8; ++j) frame_at(int64_t(f0) + j - 3, &x[2 * j]);
+            const int64_t from = int64_t(f0) - 3;
+            if (!started || from < wlo || from >= whi) wlo = whi = from, window.clear(), started = true;
+            for (; whi < from + 8; ++whi) frame_at(whi, window.next());
+            float w[8];
             lagrange8_fast(t, w);
-            interpolate8(x, w, s);
+            interpolate8(window.at(size_t(from - wlo) * 2), w, s);
         }
-        for (uint32_t c = 0; c < ch; ++c)
-            for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
+        put(i, s);
         // The stream waits at the end of available data. A large pitch step must not consume
         // the beginning of a packet that only arrives after this one has run out.
         pos_ = std::min(pos_ + step, double(queued_end_));

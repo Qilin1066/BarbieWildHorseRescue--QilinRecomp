@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Less work for the processor on the trails: drawing takes a tenth less of the game's main thread, and music and filtered sounds are mixed in about two thirds of the time. The picture and the sound are the same to the byte.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - Music or speech the game asks for while an area loads is read next. It could wait until the whole load was over, and the music could stop on a slow drive.
 - The earlier saves in the menu (About, "At the next start"): after your computer's clock was set back, the newest copy is the first in the list, and each choice gives back the state it stands for.

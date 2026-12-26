@@ -17,6 +17,8 @@ Since v0.6.0 the controller library is here too (`host/xinput.cpp`), and the gam
 
 **The mixer's sums** (`audio/voice.cpp`): the resampler's eight weights are worked out in pairs without divisions and applied to both sides at once (`audio/resample.hpp`, Road Rage's: the same bits at each of the cursor's 65,536 positions), and a 3D voice's head-related filter sums sixteen outputs at a time (`convolve`), each in the taps' order. The mix is the same bit for bit (`qilin_audio_tests`: a battery of voices and one of streams and a turning 3D submix, by their hashes). Bench, ns an output frame: a 22 kHz voice 65-67 to 38-56, a 3D voice 114-117 to 55-59, a 44 kHz stereo stream 126-128 to 94-95.
 
+The voice filters (the same bits: a battery of voices hashed in `qilin_audio_tests`, and 6,000 random voices against the old code): the filters' 28-bit registers are counted in whole steps of 1/2^27, which a float holds as exactly, so that rounding up is one conversion instead of a multiplication, a `ceil` and a division; a stereo voice's two sides go through the low-pass side by side; the envelope's loop runs only for a voice that has one; a stream's source frames go into a window kept from block to block. A stereo stream at 44.1 kHz went from 64 to 39 ns an output frame, with the low-pass from 118 to 56; a 3D voice at 22 kHz from 62 to 41.
+
 ## `qilin_run` starts at the entry point
 The sister project's `qilin_run` replaces XAPI's start-up by hand: it calls that game's process initialisation, its initializer tables and its `main` at their addresses. That was written before its scheduler existed.
 

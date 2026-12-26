@@ -197,6 +197,10 @@ struct DrawCmd {
     // the same draw last frame (Renderer::end_scene; its motion is drawn).
     const float* vs_uniforms_before = nullptr;
     const float* fs_uniforms = nullptr;
+    // What the two uniform blocks hold, named by whoever fills them: draws
+    // with one number have the same bytes in all the vec4s their programs
+    // read, and nobody compares them to find that out. 0: not known, compared.
+    uint64_t vs_uniforms_id = 0, fs_uniforms_id = 0;
     uint32_t textures[4] = {};  // from create_texture; 0 none
     SamplerDesc samplers[4];
 };

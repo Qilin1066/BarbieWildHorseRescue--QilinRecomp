@@ -741,9 +741,10 @@ private:
         std::vector<float> data;
         uint32_t at = 0;
         bool valid = false;
+        uint64_t id = 0;                 // DrawCmd::vs_uniforms_id or fs_uniforms_id of what's held, or 0
         std::array<uint64_t, 4> held{};  // block 0: the vec4s copied in (the rest are whatever the ring held)
     } last_uniforms_[2];
-    uint32_t put_uniforms(uint32_t block, const float* data, VkDeviceSize bytes);
+    uint32_t put_uniforms(uint32_t block, const float* data, VkDeviceSize bytes, uint64_t id);
     uint32_t store_uniforms(uint32_t block, const float* data, VkDeviceSize bytes);  // copied in, whatever was there
     // Which of the vertex block's vec4s a vertex program reads (bit n: vec4
     // n): the constants its instructions name (all of them if it indexes by
@@ -4755,10 +4756,12 @@ uint32_t VulkanRenderer::put_vertex_uniforms(const DrawCmd& c) {
     const ConstantsRead& read = constants_read(c);
     const auto& m = read.mask;
     if (u.valid && u.data.size() == n && !(m[0] & ~u.held[0]) && !(m[1] & ~u.held[1]) && !(m[2] & ~u.held[2]) &&
-        !(m[3] & ~u.held[3]) && std::ranges::all_of(read.runs, [&](const ConstantsRead::Run& run) {
+        !(m[3] & ~u.held[3]) && ((c.vs_uniforms_id && c.vs_uniforms_id == u.id) || std::ranges::all_of(read.runs, [&](const ConstantsRead::Run& run) {
             return same_vec4s(u.data.data() + run.first * 4, c.vs_uniforms + run.first * 4, run.count);
-        }))
+        }))) {
+        if (m == u.held) u.id = c.vs_uniforms_id;  // (all that is held is this number's too)
         return u.at;
+    }
     // Only the vec4s read go in (a program reads a few dozen of the 194);
     // the shader never looks at the rest.
     const uint32_t at = uint32_t(ring_alloc(VkDeviceSize(n) * sizeof(float), uniform_align_, nullptr));
@@ -4767,14 +4770,16 @@ uint32_t VulkanRenderer::put_vertex_uniforms(const DrawCmd& c) {
         std::memcpy(ring_mapped_ + at + size_t(first) * 16, c.vs_uniforms + size_t(first) * 4, size_t(count) * 16);
         std::memcpy(u.data.data() + size_t(first) * 4, c.vs_uniforms + size_t(first) * 4, size_t(count) * 16);
     }
-    u.at = at, u.valid = true, u.held = m;
+    u.at = at, u.valid = true, u.held = m, u.id = c.vs_uniforms_id;
     return at;
 }
 
 // A uniform block into the ring, or where the same bytes already are.
-uint32_t VulkanRenderer::put_uniforms(uint32_t block, const float* data, VkDeviceSize bytes) {
+uint32_t VulkanRenderer::put_uniforms(uint32_t block, const float* data, VkDeviceSize bytes, uint64_t id) {
     UniformCopy& u = last_uniforms_[block];
     const size_t n = size_t(bytes / sizeof(float));
+    if (u.valid && id && id == u.id) return u.at;
+    u.id = id;
     if (u.valid && u.data.size() == n && same_vec4s(u.data.data(), data, n / 4)) return u.at;
     return store_uniforms(block, data, bytes);
 }
@@ -6229,7 +6234,7 @@ void VulkanRenderer::draw(const DrawCmd& c) {
         std::memcpy(with_bias + nv2a::kFsLodBias * 4, shader_bias, sizeof shader_bias);
         fs_uniforms = with_bias;
     }
-    const uint32_t uniform_offsets[2] = {put_vertex_uniforms(c), put_uniforms(1, fs_uniforms, fs_bytes)};
+    const uint32_t uniform_offsets[2] = {put_vertex_uniforms(c), put_uniforms(1, fs_uniforms, fs_bytes, fs_uniforms == c.fs_uniforms ? c.fs_uniforms_id : 0)};
     // FSR 3: last frame's uniforms of a thing that moved on its own (the vec4s its program reads).
     const bool moved = c.vs_uniforms_before && c.vs_program && in_scene() && fsr3_ready_ == 1 && !motion_off_ && c.depth_test &&
                        target_has_depth() && topology_class(c.primitive) == uint8_t(Primitive::Triangles);
