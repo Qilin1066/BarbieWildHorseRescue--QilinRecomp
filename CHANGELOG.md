@@ -7,7 +7,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - When the graphics driver stops or is updated while you play, the game waits for the graphics card and goes on where it was. It ended, and what wasn't saved was lost. (Not on a Mac or iPad.)
 - A save that can't be written (a full drive, a folder that can't be written to) is told on the screen, with the reason and what to do.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
-- Phones and tablets: a new installation pauses the game when a call or another app comes over it. The setting is in the menu, as before.
+- Phones and tablets: on a new installation the settings menu opens, with the game paused, when another app comes to the front (a call's screen, the notifications). "Pause when another app is in front" in the menu turns this on or off.
 - Phones and tablets: the hint at the start and the list of keys name what a phone has (Back, a controller's Back + Start) instead of F1 and F11.
 - Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
 - Android: another game's disc image is refused after its first bytes, with its name. It was copied whole first.

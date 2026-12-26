@@ -95,6 +95,8 @@ void check_vk(VkResult r) {
 
 #if defined(__ANDROID__)
 constexpr const char* kHint = "Back (controller: Back + Start): settings";
+#elif defined(QILIN_IOS)
+constexpr const char* kHint = "Controller: Back + Start (keyboard: F1 or Esc): settings";
 #else
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
 #endif
@@ -474,7 +476,11 @@ void Menu::tick() {
     const bool went = std::exchange(pad_there_, there) && !there, left = std::exchange(away_seen_, away_) != away_ && away_;
     if (s_.auto_pause && !open_ && (went || left)) {
         toggle();
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+        pause_why_ = went ? "Paused: controller 1 is gone." : "Paused: another app was in front.";
+#else
         pause_why_ = went ? "Paused: controller 1 is gone." : "Paused: another window has the focus.";
+#endif
     }
     const uint64_t now = SDL_GetTicks();
     // A controller's button being chosen: waiting starts once nothing is held.
@@ -1110,6 +1116,8 @@ void Menu::controls_page() {
     }
 #if defined(__ANDROID__)
     dim("Back (controller: Back + Start): this menu.");
+#elif defined(QILIN_IOS)
+    dim("Controller: Back + Start (keyboard: F1 or Esc): this menu.");
 #else
     dim("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F12: a screenshot. F11 or Alt+Enter: full screen.");
 #endif
@@ -1117,7 +1125,11 @@ void Menu::controls_page() {
 
 void Menu::game_page() {
     ImGui::SeparatorText("Pause");
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+    if (ImGui::Checkbox("Pause when another app is in front", &s_.auto_pause)) changed();
+#else
     if (ImGui::Checkbox("Pause when I leave the window", &s_.auto_pause)) changed();
+#endif
     dim_beside("(or controller 1 is unplugged: this menu opens)");
 #if !defined(__ANDROID__) && !defined(QILIN_IOS)
     if (ImGui::Checkbox("Pause when the computer sleeps", &s_.pause_asleep)) changed();

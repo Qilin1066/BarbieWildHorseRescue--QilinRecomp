@@ -123,7 +123,7 @@ struct Settings {
     // takes the focus or controller 1 is unplugged; and once the computer is
     // awake again after it slept.
 #if defined(__ANDROID__) || defined(QILIN_IOS)
-    bool auto_pause = true;      // the settings menu opens while another app has the focus (split screen, a call)
+    bool auto_pause = true;      // the settings menu opens while another app has the focus (split screen, the notifications, a call's screen)
 #else
     bool auto_pause = false;
 #endif
