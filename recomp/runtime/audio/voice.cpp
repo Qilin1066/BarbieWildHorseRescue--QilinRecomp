@@ -802,7 +802,7 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t fra
         if (native_rate) {
             // No interpolation at the source rate: read only the current
             // frame, without staging eight samples or decoding lookahead.
-            float s[2];
+            float s[2] = {};
             frame_at(int64_t(f0), s);
             put(i, s);
             pos_ += 1.0;
@@ -814,7 +814,7 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t fra
         if (!started || from < wlo || from >= whi) wlo = whi = from, window.clear(), started = true;
         for (; whi < from + 8; ++whi) frame_at(whi, window.next());
         const float* x = window.at(size_t(from - wlo) * 2);  // frames f0 - 3 … f0 + 4
-        float s[2];
+        float s[2] = {};
         if (t == 0.0) {
             s[0] = x[6], s[1] = x[7];
         } else {
@@ -945,7 +945,7 @@ void Voice::render_stream(const uint8_t* mem, size_t mem_size, float* out, uint3
             return;
         }
         const uint64_t f0 = uint64_t(pos_);
-        float s[2];
+        float s[2] = {};
         if (const double t = pos_ - double(f0); t == 0.0) {
             frame_at(int64_t(f0), s);
         } else {
