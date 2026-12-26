@@ -1071,7 +1071,11 @@ void Menu::controls_page() {
         note_.clear();
         changed();
     }
+#if defined(__ANDROID__)
+    dim("Back (controller: Back + Start): this menu.");
+#else
     dim("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F12: a screenshot. F11 or Alt+Enter: full screen.");
+#endif
 }
 
 void Menu::game_page() {

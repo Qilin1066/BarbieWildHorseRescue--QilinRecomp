@@ -39,6 +39,7 @@
 #include "gfx.hpp"
 #include "host.hpp"
 #include "input.hpp"
+#include "player_language.hpp"
 #include "sched.hpp"
 #include "start_up.hpp"
 #include "short_memory.hpp"
@@ -512,8 +513,23 @@ int main(int argc, char** argv) {
         if (!headless && !d3d.max_frames && !d3d.until_ms) host::begin_start(data_folder);
         if (!headless) gfx::load_driver_ahead();  // (while the game is read and the window made)
         host::log_computer();
+        // No settings yet: the game's text in the computer's own language (the disc has these five).
+        if (settings.first_start && !headless && !d3d.max_frames && !d3d.until_ms) {
+            const int own = qilin::host::players_language({"", "en", "", "de", "fr", "es", "it"}, [](unsigned) { return true; });
+            if (own > 0 && uint32_t(own) != settings.language) {
+                settings.language = uint32_t(own);
+                platform::save_settings(data_folder, settings);
+            }
+        }
         host::log_settings(settings);
         fullscreen = fullscreen || settings.fullscreen;
+#if defined(__linux__) && !defined(__ANDROID__)
+        // Steam's game mode (gamescope) shows every window over the whole screen: a smaller one was drawn
+        // small and enlarged, blurred.
+        const char* const desktop = SDL_getenv("XDG_CURRENT_DESKTOP");
+        const char* const gamescope = SDL_getenv("GAMESCOPE_WAYLAND_DISPLAY");
+        fullscreen = fullscreen || (!headless && ((desktop && std::string_view(desktop) == "gamescope") || (gamescope && *gamescope)));
+#endif
         if (!audio_channels) audio_channels = settings.channels;
         // The game's text language (game_hooks.cpp), and the console's.
         host::set_console_language(settings.language);

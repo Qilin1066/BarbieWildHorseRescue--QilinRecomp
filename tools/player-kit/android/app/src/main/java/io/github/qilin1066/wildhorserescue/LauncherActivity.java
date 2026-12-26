@@ -54,7 +54,7 @@ public final class LauncherActivity extends Activity {
     private static String progress = "", outcome;
     private static String[] unseen;  // a message (title, text) no activity was there to show
 
-    private Button play, stop, choose, chooseImage, log, backUp, restore;
+    private Button play, stop, choose, chooseImage, log, backUp, restore, remove;
     private ScrollView scroll;
     private TextView status;
     // A picker or the game has been asked for and hasn't covered this screen yet: a second tap opened another.
@@ -149,6 +149,14 @@ public final class LauncherActivity extends Activity {
             pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain").addCategory(Intent.CATEGORY_OPENABLE)
                 .putExtra(Intent.EXTRA_TITLE, getString(R.string.qilin_game) + "-troubleshooting.log"), EXPORT_LOG);
         });
+        remove = button(view, "Remove the game from this device…", v -> new AlertDialog.Builder(this).setTitle("Remove the game?")
+            .setMessage("The disc's copy and the build are taken off this device. The saves are kept: "
+                + "choose the disc again to play on where you were.")
+            .setPositiveButton("Remove", (dialog, which) -> {
+                if (gameRunning()) { message("The game is still open", "Quit it first, then remove it."); return; }
+                start("Removing the game…", false, "Could not remove the game", null, app -> DeviceBuild.removeGame(app, importDestination(app)));
+            })
+            .setNegativeButton("Cancel", null).show());
         scroll = new ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         // From Android 15 the screen reaches under the system's bars: the title was under the clock, and the last button
@@ -349,7 +357,7 @@ public final class LauncherActivity extends Activity {
     static final String STORAGE_AWAY = "The device's storage isn't available right now, and the game is on it. If this stays so, restart the device.";
     private void update() {
         boolean busy = work != null;
-        for (Button button : new Button[] { choose, chooseImage, log, backUp, restore }) button.setEnabled(!busy);
+        for (Button button : new Button[] { choose, chooseImage, log, backUp, restore, remove }) button.setEnabled(!busy);
         stop.setVisibility(busy && stoppable ? View.VISIBLE : View.GONE);
         stop.setEnabled(!stopping);
         // The screen stays on meanwhile: once it is off, Android slows the app and its compilers.
@@ -359,6 +367,7 @@ public final class LauncherActivity extends Activity {
         int vulkan = vulkanVersion();
         boolean supported = VulkanSupport.enough(vulkan);
         boolean imported = complete(gameFolder(this));
+        remove.setVisibility(imported ? View.VISIBLE : View.GONE);
         boolean ready = imported && DeviceBuild.ready(this), away = !imported && storageAway();
         if (away) { choose.setEnabled(false); chooseImage.setEnabled(false); }
         show(!supported ? VulkanSupport.status(vulkan) : outcome != null ? outcome
@@ -398,6 +407,7 @@ public final class LauncherActivity extends Activity {
         DeviceBuild.importImage(app, importDestination(app), "disc.importing", temporary -> {
             File image = new File(temporary.getParentFile(), "disc.importing.iso");
             Files.deleteIfExists(image.toPath());  // one a stopped import left
+            checkImageBeforeCopying(app, uri);
             try {
                 DeviceBuild.needSpace(app, temporary.getParentFile(), DocumentTree.size(app.getContentResolver(), uri), "Copying the disc image here needs");
                 DocumentTree.copyFile(app.getContentResolver(), uri, image, STEP, stopSignal,
@@ -411,6 +421,33 @@ public final class LauncherActivity extends Activity {
                 throw new IOException("This disc image has no default.xbe, Packages and Video: it isn't the whole disc.");
             DeviceBuild.checkDisc(app, temporary);
         });
+    }
+    // The same for an image, read where it is: another game's was copied and extracted whole, then refused. One that can't
+    // be read a part at a time (some cloud storage), or whose start isn't an Xbox disc's, goes on: the extractor says why.
+    private static void checkImageBeforeCopying(Context app, Uri uri) throws IOException, InterruptedException {
+        File check = new File(app.getCacheDir(), "disc-check");
+        DeviceBuild.clearTree(check.toPath());
+        try (android.os.ParcelFileDescriptor file = app.getContentResolver().openFileDescriptor(uri, "r", stopSignal)) {
+            if (file == null || file.getStatSize() < 0) return;
+            try (java.nio.channels.FileChannel channel = new java.io.FileInputStream(file.getFileDescriptor()).getChannel()) {
+                DiscImage disc;
+                try {
+                    disc = new DiscImage(List.of(channel));
+                } catch (DiscImage.NotXboxException e) {
+                    return;
+                }
+                DiscImage.Entry xbe = disc.executable();
+                if (xbe == null || xbe.size > 64 << 20) return;
+                if (!check.mkdirs()) throw new IOException("Cannot make " + check + ".");
+                for (DiscImage.Entry entry : disc.entries)
+                    if (entry.folder && entry.path.indexOf('/') < 0 && !new File(check, entry.path).mkdir())
+                        throw new IOException("Cannot make " + entry.path + " in " + check + ".");
+                disc.copy(xbe, new File(check, "default.xbe").toPath(), copied -> {});
+            }
+            DeviceBuild.checkDisc(app, check);
+        } finally {
+            DeviceBuild.clearTree(check.toPath());
+        }
     }
     // The disc is checked from its default.xbe before the whole of it (hundreds of MB) is copied:
     // another folder, or another game's disc, is said at once. The check reads default.xbe and

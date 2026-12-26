@@ -122,7 +122,11 @@ struct Settings {
     // [game]: the game pauses, under the settings menu, when another window
     // takes the focus or controller 1 is unplugged; and once the computer is
     // awake again after it slept.
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+    bool auto_pause = true;      // the settings menu opens while another app has the focus (split screen, a call)
+#else
     bool auto_pause = false;
+#endif
     bool pause_asleep = true;
     // [sound]
     uint32_t volume = 100;             // 0-100
