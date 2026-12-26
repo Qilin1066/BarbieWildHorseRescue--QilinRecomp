@@ -15,6 +15,8 @@ What runs beside the lifted code. The design is GBTGhoulies--QilinRecomp's (its 
 
 Since v0.6.0 the controller library is here too (`host/xinput.cpp`), and the game's own native functions (`host/game_native.cpp`); since v0.7.0 DirectSound (`host/dsound.cpp`: the sister project's `docs/audio.md` describes the mixer's design; what differs here is in the file's opening comment and the changelog). All are registered only for the supported build. Since v0.8.0 Direct3D (`host/d3d.cpp`, `docs/graphics.md`); the XMV player is lifted. Since v0.13.0 the widescreen and language hooks (`host/aspect.cpp`, `host/game_hooks.cpp`).
 
+**The mixer's sums** (`audio/voice.cpp`): the resampler's eight weights are worked out in pairs without divisions and applied to both sides at once (`audio/resample.hpp`, Road Rage's: the same bits at each of the cursor's 65,536 positions), and a 3D voice's head-related filter sums sixteen outputs at a time (`convolve`), each in the taps' order. The mix is the same bit for bit (`qilin_audio_tests`: a battery of voices and one of streams and a turning 3D submix, by their hashes). Bench, ns an output frame: a 22 kHz voice 65-67 to 38-56, a 3D voice 114-117 to 55-59, a 44 kHz stereo stream 126-128 to 94-95.
+
 ## `qilin_run` starts at the entry point
 The sister project's `qilin_run` replaces XAPI's start-up by hand: it calls that game's process initialisation, its initializer tables and its `main` at their addresses. That was written before its scheduler existed.
 

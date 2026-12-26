@@ -9,6 +9,15 @@
 #include "audio.hpp"
 #include "audio_math.hpp"
 #include "path.hpp"
+#include "resample.hpp"
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#define QILIN_AUDIO_SSE2 1
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define QILIN_AUDIO_NEON 1
+#endif
 
 // The mix is the same sample for sample on every platform: no maths
 // library function reaches a sample (audio_math.hpp), and no multiply-add
@@ -365,6 +374,46 @@ namespace {
 bool left_side(uint32_t bin) { return bin == kFrontLeft || bin == kBackLeft || bin == kXtlkFrontLeft || bin == kXtlkBackLeft; }
 bool right_side(uint32_t bin) { return bin == kFrontRight || bin == kBackRight || bin == kXtlkFrontRight || bin == kXtlkBackRight; }
 
+// out[i] = taps[0] x[i] + taps[1] x[i-1] + ... for a block, x with count - 1
+// samples before it. Sixteen outputs at a time, their sums held in registers
+// over all the taps; each output still adds its products in the taps' order,
+// so its bits are those of the sum taken one by one.
+void convolve(const float* x, const float* taps, uint32_t count, float* out, uint32_t frames) {
+    uint32_t i = 0;
+#if defined(QILIN_AUDIO_SSE2)
+    for (; i + 16 <= frames; i += 16) {
+        __m128 a = _mm_setzero_ps(), b = a, c = a, d = a;
+        for (uint32_t k = 0; k < count; ++k) {
+            const __m128 t = _mm_set1_ps(taps[k]);
+            const float* from = x + i - k;
+            a = _mm_add_ps(a, _mm_mul_ps(t, _mm_loadu_ps(from)));
+            b = _mm_add_ps(b, _mm_mul_ps(t, _mm_loadu_ps(from + 4)));
+            c = _mm_add_ps(c, _mm_mul_ps(t, _mm_loadu_ps(from + 8)));
+            d = _mm_add_ps(d, _mm_mul_ps(t, _mm_loadu_ps(from + 12)));
+        }
+        _mm_storeu_ps(out + i, a), _mm_storeu_ps(out + i + 4, b), _mm_storeu_ps(out + i + 8, c), _mm_storeu_ps(out + i + 12, d);
+    }
+#elif defined(QILIN_AUDIO_NEON)
+    for (; i + 16 <= frames; i += 16) {
+        float32x4_t a = vdupq_n_f32(0.0f), b = a, c = a, d = a;
+        for (uint32_t k = 0; k < count; ++k) {  // (a product and a sum, each rounded: not vfmaq)
+            const float32x4_t t = vdupq_n_f32(taps[k]);
+            const float* from = x + i - k;
+            a = vaddq_f32(a, vmulq_f32(t, vld1q_f32(from)));
+            b = vaddq_f32(b, vmulq_f32(t, vld1q_f32(from + 4)));
+            c = vaddq_f32(c, vmulq_f32(t, vld1q_f32(from + 8)));
+            d = vaddq_f32(d, vmulq_f32(t, vld1q_f32(from + 12)));
+        }
+        vst1q_f32(out + i, a), vst1q_f32(out + i + 4, b), vst1q_f32(out + i + 8, c), vst1q_f32(out + i + 12, d);
+    }
+#endif
+    for (; i < frames; ++i) {
+        float sum = 0.0f;
+        for (uint32_t k = 0; k < count; ++k) sum += taps[k] * (x + i)[-std::ptrdiff_t(k)];
+        out[i] = sum;
+    }
+}
+
 }  // namespace
 
 bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
@@ -502,24 +551,14 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
         hrtf_itd_ = signed_itd;
         hrtf_live_ = true;
         const uint32_t fade = std::min(frames, kGainRampFrames - hrtf_faded_);
-        hrtf_out_.assign(size_t(frames) * 2, 0.0f);
+        hrtf_out_.resize(size_t(frames) * 2);  // (all written below)
         for (int e = 0; e < 2; ++e) {
             const uint32_t delay = e == far_ear ? itd : 0;
             float* o = &hrtf_out_[size_t(e) * frames];
-            // Tap by tap over the block, which compilers vectorise: each
-            // output still adds its 31 products in the taps' order, so its
-            // bits are those of the sum taken frame by frame.
-            for (int k = 0; k < 31; ++k) {
-                const float t = taps[e][k];
-                const float* x = &ext[hist - delay - size_t(k)];
-                for (uint32_t i = 0; i < frames; ++i) o[i] += t * x[i];
-            }
-            for (uint32_t i = 0; i < fade; ++i) {
-                float was = 0.0f;
-                const float* x = &ext[hist + i];
-                for (int k = 0; k < int(kHrtfReach); ++k) was += hrtf_from_[e][k] * x[-k];
-                o[i] = was + (o[i] - was) * (float(hrtf_faded_ + i) / float(kGainRampFrames));
-            }
+            convolve(&ext[hist - delay], taps[e], 31, o, frames);
+            float was[kGainRampFrames];
+            convolve(&ext[hist], hrtf_from_[e], kHrtfReach, was, fade);
+            for (uint32_t i = 0; i < fade; ++i) o[i] = was[i] + (o[i] - was[i]) * (float(hrtf_faded_ + i) / float(kGainRampFrames));
         }
         hrtf_faded_ += fade;
         std::copy(ext.end() - long(hist), ext.end(), hrtf_history_.begin());
@@ -621,40 +660,8 @@ void Voice::feed(Voice* target, uint32_t frames) {
 }
 
 namespace {
-// std::round (halves away from zero) for |x| below 2^62 without its library
-// call, eight for every output frame: x less its whole part is exact.
-inline double round_small(double x) {
-    const int64_t whole = int64_t(x);
-    const double part = x - double(whole);
-    return double(whole + (part >= 0.5 ? 1 : 0) - (part <= -0.5 ? 1 : 0));
-}
-// The hardware's resampler (measured on a retail console, xemu pull request
-// 3105): 8-point Lagrange interpolation over the frames at −3 … +4 around
-// the cursor, the weights rounded to 1/65536; the cursor 16.16 fixed point,
-// advancing 2^(pitch/4096) a sample.
-void lagrange8(double t, float w[8]) {
-    static constexpr double kDenominator[8] = {-5040, 720, -240, 144, -144, 240, -720, 5040};  // Π (j − k), k ≠ j, nodes −3 … 4
-    double prefix[9], suffix[9];
-    prefix[0] = 1, suffix[8] = 1;
-    for (int j = 0; j < 8; ++j) prefix[j + 1] = prefix[j] * (t - double(j - 3));
-    for (int j = 7; j >= 0; --j) suffix[j] = suffix[j + 1] * (t - double(j - 3));
-    for (int j = 0; j < 8; ++j) w[j] = float(round_small(prefix[j] * suffix[j + 1] / kDenominator[j] * 65536.0) / 65536.0);
-}
+// The cursor's step: 2^(pitch/4096) a sample, in 16.16 fixed point (resample.hpp).
 double cursor_step(int32_t pitch) { return std::round(math::exp2(double(pitch) / 4096.0) * 65536.0) / 65536.0; }
-// One output frame at frame f0 + t (t in [0, 1)): frame_at(n, lr) gives frame n.
-template <class FrameAt>
-void resample(uint64_t f0, double t, FrameAt&& frame_at, float s[2]) {
-    if (t == 0.0) return frame_at(int64_t(f0), s);
-    float w[8];
-    lagrange8(t, w);
-    s[0] = s[1] = 0;
-    for (int j = 0; j < 8; ++j) {
-        if (w[j] == 0.0f) continue;
-        float lr[2];
-        frame_at(int64_t(f0) + j - 3, lr);
-        s[0] += w[j] * lr[0], s[1] += w[j] * lr[1];
-    }
-}
 }  // namespace
 
 double Voice::resample_step() {
@@ -751,9 +758,8 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
             // the sum (from +0, of finite samples) is never −0, so adding it
             // changes nothing, and the loop has no branch.
             float w[8];
-            lagrange8(t, w);
-            s[0] = s[1] = 0;
-            for (int j = 0; j < 8; ++j) s[0] += w[j] * x[2 * j], s[1] += w[j] * x[2 * j + 1];
+            lagrange8_fast(t, w);
+            interpolate8(x, w, s);
         }
         for (uint32_t c = 0; c < ch; ++c)
             for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
@@ -845,7 +851,14 @@ void Voice::render_stream(const uint8_t* mem, size_t mem_size, float* out, uint3
         }
         const uint64_t f0 = uint64_t(pos_);
         float s[2];
-        resample(f0, pos_ - double(f0), frame_at, s);
+        if (const double t = pos_ - double(f0); t == 0.0) {
+            frame_at(int64_t(f0), s);
+        } else {
+            float w[8], x[16];
+            for (int j = 0; j < 8; ++j) frame_at(int64_t(f0) + j - 3, &x[2 * j]);
+            lagrange8_fast(t, w);
+            interpolate8(x, w, s);
+        }
         for (uint32_t c = 0; c < ch; ++c)
             for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
         // The stream waits at the end of available data. A large pitch step must not consume
