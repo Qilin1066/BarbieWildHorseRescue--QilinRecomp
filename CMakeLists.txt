@@ -475,6 +475,8 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 # The shell scripts (the build script, the packaging and checks) parsed by sh and bash: bash once
 # failed to parse a quote inside ${...} that sh took (Simpsons Road Rage's build script).
 if(Python3_Interpreter_FOUND)
+    # The Android app's texts: every one has a phrase in each language (tools/player-kit/android, Say.java).
+    add_test(NAME qilin_android_text_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_text_test.py)
     add_test(NAME qilin_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(qilin_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
     # The pinned files' downloads, against a server of the test's own: refused, wrong, gone.

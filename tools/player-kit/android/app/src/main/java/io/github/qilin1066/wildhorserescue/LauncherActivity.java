@@ -80,7 +80,7 @@ public final class LauncherActivity extends Activity {
     }
     private Button button(LinearLayout view, String text, View.OnClickListener pressed) {
         Button button = new Button(this);
-        button.setText(text);
+        button.setText(Say.it(this, text));
         button.setAllCaps(false);
         button.setOnClickListener(pressed);
         view.addView(button);
@@ -108,14 +108,14 @@ public final class LauncherActivity extends Activity {
         name.setTypeface(null, android.graphics.Typeface.BOLD);
         name.setAccessibilityHeading(true); view.addView(name);
         TextView notice = new TextView(this);
-        notice.setText("Experimental Android build\nAndroid 13+ · ARM64 · Vulkan 1.3");
+        notice.setText(Say.it(this, "Experimental Android build\nAndroid 13+ · ARM64 · Vulkan 1.3"));
         notice.setTextSize(14); notice.setPadding(0, 8, 0, pad); view.addView(notice);
         status = new TextView(this); status.setTextSize(18);
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
-        instruction.setText("Choose the folder containing default.xbe and the files from your own USA Xbox disc. "
+        instruction.setText(Say.it(this, "Choose the folder containing default.xbe and the files from your own USA Xbox disc. "
             + "Or choose its disc image (.iso), which is copied and extracted here: that needs free space for both. "
-            + "The game builds on this Android device.");
+            + "The game builds on this Android device."));
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = button(view, "Choose game folder", v -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT));
         chooseImage = button(view, "Choose disc image", v -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -149,14 +149,14 @@ public final class LauncherActivity extends Activity {
             pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain").addCategory(Intent.CATEGORY_OPENABLE)
                 .putExtra(Intent.EXTRA_TITLE, getString(R.string.qilin_game) + "-troubleshooting.log"), EXPORT_LOG);
         });
-        remove = button(view, "Remove the game from this device…", v -> new AlertDialog.Builder(this).setTitle("Remove the game?")
-            .setMessage("The disc's copy and the build are taken off this device. The saves are kept: "
-                + "choose the disc again to play on where you were.")
-            .setPositiveButton("Remove", (dialog, which) -> {
+        remove = button(view, "Remove the game from this device…", v -> new AlertDialog.Builder(this).setTitle(Say.it(this, "Remove the game?"))
+            .setMessage(Say.it(this, "The disc's copy and the build are taken off this device. The saves are kept: "
+                + "choose the disc again to play on where you were."))
+            .setPositiveButton(Say.it(this, "Remove"), (dialog, which) -> {
                 if (gameRunning()) { message("The game is still open", "Quit it first, then remove it."); return; }
                 start("Removing the game…", false, "Could not remove the game", null, app -> DeviceBuild.removeGame(app, importDestination(app)));
             })
-            .setNegativeButton("Cancel", null).show());
+            .setNegativeButton(Say.it(this, "Cancel"), null).show());
         scroll = new ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         // From Android 15 the screen reaches under the system's bars: the title was under the clock, and the last button
@@ -282,7 +282,8 @@ public final class LauncherActivity extends Activity {
 
     // What is going on, read out by TalkBack when it changes: each new count of a copy's megabytes or a build's files
     // would never let it finish.
-    private void show(String text) {
+    private void show(String english) {
+        String text = Say.it(this, english);
         String before = status.getText().toString();
         boolean count = !before.isEmpty() && text.replaceAll("\\d+", "").equals(before.replaceAll("\\d+", ""));
         status.setAccessibilityLiveRegion(count ? View.ACCESSIBILITY_LIVE_REGION_NONE : View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -372,8 +373,8 @@ public final class LauncherActivity extends Activity {
         if (away) { choose.setEnabled(false); chooseImage.setEnabled(false); }
         show(!supported ? VulkanSupport.status(vulkan) : outcome != null ? outcome
             : ready ? "Ready to play" : imported ? "Ready to build on this device" : away ? STORAGE_AWAY : "Choose your disc folder to get started");
-        choose.setText(imported ? "Change game folder" : "Choose game folder");
-        play.setText(ready ? "Play" : "Build game");
+        choose.setText(Say.it(this, imported ? "Change game folder" : "Choose game folder"));
+        play.setText(Say.it(this, ready ? "Play" : "Build game"));
         play.setEnabled(supported && imported);
     }
     private void buildGame() {
@@ -477,7 +478,7 @@ public final class LauncherActivity extends Activity {
     private void message(String title, String text) {
         // (A copy or build that ends after the player has left the app: a dialog on the closed window ended the app.)
         if (isFinishing() || isDestroyed()) return;
-        new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
+        new AlertDialog.Builder(this).setTitle(Say.it(this, title)).setMessage(Say.it(this, text)).setPositiveButton("OK", null).show();
     }
     // What went wrong, for the player: a full device said as that.
     private static String reason(Exception e) {
@@ -577,10 +578,10 @@ public final class LauncherActivity extends Activity {
             });
             break;
         case RESTORE:
-            new AlertDialog.Builder(this).setTitle("Replace the saves on this device?")
-                .setMessage("The saves in the file take the place of the ones here. Those are kept until the next restore.")
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Restore", (dialog, which) -> {
+            new AlertDialog.Builder(this).setTitle(Say.it(this, "Replace the saves on this device?"))
+                .setMessage(Say.it(this, "The saves in the file take the place of the ones here. Those are kept until the next restore."))
+                .setNegativeButton(Say.it(this, "Cancel"), null)
+                .setPositiveButton(Say.it(this, "Restore"), (dialog, which) -> {
                     if (gameRunning()) { message("The game is running", "Leave the game first, then restore your saves."); return; }
                     start("Restoring your saves…", false, "Could not restore the saves",
                         "Your saves are restored. The ones from before are kept until the next restore.", app -> {
