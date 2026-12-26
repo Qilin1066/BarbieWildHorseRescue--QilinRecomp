@@ -4,7 +4,9 @@
 // the disk's priority increment after, and a file read through it completes
 // as before (its bytes, status block, event and file position), as does a
 // save's write; a lock held by a thread without the processor is waited
-// for without it too, and counted.
+// for without it too, and counted; one that asks for it again and again
+// (a load of many reads) doesn't keep a waiting one from its turn.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -35,8 +37,22 @@ int failures = 0;
     } while (0)
 
 // Made-up start routines: the call below stands in for them. Each notes it ran.
-constexpr uint32_t kWorker = 0x12340000, kLockWorker = 0x12340010, kWriteWorker = 0x12340020, kReadWorker = 0x12340030;
+constexpr uint32_t kWorker = 0x12340000, kLockWorker = 0x12340010, kWriteWorker = 0x12340020, kReadWorker = 0x12340030, kLoader = 0x12340040;
 std::atomic<bool> g_worker_ran{false}, g_lock_worker_ran{false}, g_write_worker_ran{false}, g_read_worker_ran{false};
+
+// A load of many reads: the lock held through each "host read" of 20 ms, the next one asked for at once.
+host::sched::TurnLock g_load_lock;
+std::atomic<int> g_loads{0};
+constexpr int kLoads = 25;
+void load() {
+    for (int k = 0; k < kLoads; ++k) {
+        std::unique_lock held = host::sched::lock_without_processor(g_load_lock);
+        host::sched::Blocking read;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        ++g_loads;
+        held.unlock();
+    }
+}
 
 struct Guest {
     std::unique_ptr<uint8_t[]> ram = std::make_unique<uint8_t[]>(0x100000);
@@ -111,6 +127,7 @@ int main() {
         if (fn == kLockWorker) g_lock_worker_ran = true;
         if (fn == kWriteWorker) g_write_worker_ran = true;
         if (fn == kReadWorker) g_read_worker_ran = true;
+        if (fn == kLoader) load();
     });
     const rt::Mem mem{g.c.mem, g.c.mem_size};
     const uint32_t out = g.alloc(4), immediate = g.alloc(8);
@@ -147,7 +164,7 @@ int main() {
     // through a host read): waited for without the processor, so a thread
     // that is ready runs meanwhile; then the lock is taken, the processor back.
     {
-        std::mutex m;
+        host::sched::TurnLock m;
         std::atomic<bool> held{false};
         std::thread holder([&] {
             const std::lock_guard hold(m);
@@ -170,6 +187,26 @@ int main() {
         // host calls that gave the processor up (this one and the first).
         const host::sched::Contention waits = host::sched::contention_totals();
         CHECK(waits.lock_waits == 1 && waits.lock_wait_ns > 0 && waits.released >= 2);
+    }
+
+    // A thread loading with many reads, one right after the other: a read
+    // asked for meanwhile waits for the one under way, not for the load.
+    {
+        CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, kLoader, 0, 0, 0, 0}) == 0);
+        const uint32_t loader = g.u32(out);
+        int worst = 0;
+        for (int k = 0; k < 4; ++k) {
+            {
+                host::sched::Blocking away;  // (the loader has the processor meanwhile)
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+            const int before = g_loads;
+            const std::unique_lock mine = host::sched::lock_without_processor(g_load_lock);
+            worst = std::max(worst, g_loads - before);
+        }
+        CHECK(g_loads < kLoads && worst <= 2);
+        CHECK(g.call("NtWaitForSingleObject", {loader, 0, 0}) == 0);
+        CHECK(g_loads == kLoads);
     }
 
     // A file read that gives the processor up completes as before: its

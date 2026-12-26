@@ -8,7 +8,9 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <initializer_list>
 #include <mutex>
 
@@ -97,7 +99,37 @@ private:
 // (the thread running then may be waiting for the lock). Where Blocking
 // keeps the processor (virtual time, DISPATCH_LEVEL, off a guest thread),
 // a plain lock.
-std::unique_lock<std::mutex> lock_without_processor(std::mutex& m);
+//
+// In turn, as the console's drive takes its requests: once the lock is
+// free, a call that comes later goes behind those waiting. (With a plain
+// mutex the thread that had just let go took it again for its next read
+// before a waiting one had the processor back: a level's load of many
+// reads could keep a block of music waiting through all of them.) A turn
+// not taken within kTurn (its thread suspended, or kept from the processor
+// by one of a higher priority) holds nobody up, but isn't lost.
+class TurnLock {
+public:
+    void lock();      // whoever waits: for calls that keep the processor
+    bool try_lock();  // only if nobody's turn it is
+    void unlock();
+
+private:
+    friend std::unique_lock<TurnLock> lock_without_processor(TurnLock& m);
+    static constexpr auto kTurn = std::chrono::milliseconds(20);
+    uint64_t wait_in_line();
+    void wait_for_turn(uint64_t turn);  // until the lock is free for it (it isn't taken yet)
+    bool take_turn(uint64_t turn);      // false: another has the lock (the turn stays)
+    void leave_line(uint64_t turn);
+    bool passed_over() const { return std::chrono::steady_clock::now() - freed_ >= kTurn; }
+
+    std::mutex mutex_;  // held for moments only
+    std::condition_variable changed_;
+    bool held_ = false;
+    std::chrono::steady_clock::time_point freed_{};
+    std::deque<uint64_t> line_;
+    uint64_t next_ = 0;
+};
+std::unique_lock<TurnLock> lock_without_processor(TurnLock& m);
 
 // How often those two waited, for the long-frame log and the run's end:
 // host calls that gave the processor up (Blocking), lock_without_processor

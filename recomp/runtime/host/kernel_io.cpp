@@ -441,11 +441,11 @@ std::map<uint32_t, Handle>& handles() {
 // read keeps it until it is done with its handle. A thread that holds it
 // never waits for the processor (the read lets it go first), so a call that
 // waits for it, holding the processor, waits only for the host's read.
-std::mutex& io_lock() {
-    static auto* m = new std::mutex;  // never destroyed, as handles()
+sched::TurnLock& io_lock() {
+    static auto* m = new sched::TurnLock;  // never destroyed, as handles()
     return *m;
 }
-thread_local std::unique_lock<std::mutex>* t_io_lock = nullptr;  // the calling thread's, in a serialised call
+thread_local std::unique_lock<sched::TurnLock>* t_io_lock = nullptr;  // the calling thread's, in a serialised call
 uint32_t new_handle(Handle h) {
     uint32_t v = 4;
     while (handles().contains(v)) v += 4;

@@ -1779,22 +1779,70 @@ void Blocking::end() {
     set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
 }
 
-std::unique_lock<std::mutex> lock_without_processor(std::mutex& m) {
-    std::unique_lock lock(m, std::defer_lock);
-    if (lock.try_lock()) return lock;
+void TurnLock::lock() {
+    std::unique_lock lk(mutex_);
+    changed_.wait(lk, [&] { return !held_; });
+    held_ = true;
+}
+bool TurnLock::try_lock() {
+    const std::lock_guard lk(mutex_);
+    if (held_ || (!line_.empty() && !passed_over())) return false;
+    held_ = true;
+    return true;
+}
+void TurnLock::unlock() {
+    {
+        const std::lock_guard lk(mutex_);
+        held_ = false;
+        freed_ = std::chrono::steady_clock::now();
+    }
+    changed_.notify_all();
+}
+uint64_t TurnLock::wait_in_line() {
+    const std::lock_guard lk(mutex_);
+    line_.push_back(++next_);
+    return next_;
+}
+void TurnLock::wait_for_turn(uint64_t turn) {
+    std::unique_lock lk(mutex_);
+    while (held_ || (line_.front() != turn && !passed_over()))
+        if (held_) changed_.wait(lk);
+        else changed_.wait_until(lk, freed_ + kTurn);
+}
+bool TurnLock::take_turn(uint64_t turn) {
+    {
+        const std::lock_guard lk(mutex_);
+        if (held_) return false;
+        held_ = true;
+        std::erase(line_, turn);
+    }
+    return true;
+}
+void TurnLock::leave_line(uint64_t turn) {
+    {
+        const std::lock_guard lk(mutex_);
+        std::erase(line_, turn);
+    }
+    changed_.notify_all();
+}
+
+std::unique_lock<TurnLock> lock_without_processor(TurnLock& m) {
+    if (m.try_lock()) return {m, std::adopt_lock};
     const auto t0 = std::chrono::steady_clock::now();
-    // (Tried again with the processor back: another may have taken it first.)
+    const uint64_t turn = m.wait_in_line();
+    // (Tried again with the processor back: one that keeps it may have taken the lock first.)
     do {
         Blocking wait;
         if (!wait.released()) {
-            lock.lock();
+            m.leave_line(turn);
+            m.lock();
             break;
         }
-        const std::lock_guard let_go(m);  // until its holder lets it go (then the processor is taken back)
-    } while (!lock.try_lock());
+        m.wait_for_turn(turn);  // (then the processor is taken back)
+    } while (!m.take_turn(turn));
     g_contention.lock_waits.fetch_add(1, std::memory_order_relaxed);
     g_contention.lock_wait_ns.fetch_add(elapsed_ns(t0), std::memory_order_relaxed);
-    return lock;
+    return {m, std::adopt_lock};
 }
 
 Contention contention_totals() {
