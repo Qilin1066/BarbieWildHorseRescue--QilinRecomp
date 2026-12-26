@@ -13,8 +13,8 @@ STRING = r'"((?:[^"\\\n]|\\.)*)"'
 
 
 def code(text):
-    """Java without its comments."""
-    return re.sub(r'("(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\')|//[^\n]*|/\*.*?\*/', lambda m: m[1] or "", text, flags=re.S)
+    """Java without its comments and characters."""
+    return re.sub(r'("(?:[^"\\\n]|\\.)*")|\'(?:[^\'\\\n]|\\.)*\'|//[^\n]*|/\*.*?\*/', lambda m: m[1] or "", text, flags=re.S)
 
 
 def plain(text):
@@ -50,7 +50,7 @@ def main():
                 if sorted(re.findall(r"\{\d\}", text)) != parts or text.count("\\n") != row[0].count("\\n"):
                     failures.append(f"{name}:{number}: the {language} hasn't the same parts: {text}")
     known = [plain(p) for p in phrases]
-    unseen = [plain(l) for l in (pathlib.Path(__file__).with_name("android_text_unseen.txt")).read_text(encoding="utf-8").split("\n") if l and not l.startswith("#")]
+    unseen = [plain(l) for l in (pathlib.Path(__file__).with_name("android_text_unseen.txt")).read_text(encoding="utf-8").split("\n") if l and not l.startswith("# ")]
     used = set()
     for path in sorted(APP.glob("java/**/*.java")):
         if path.name == "Say.java":
@@ -64,7 +64,7 @@ def main():
             parts = [p for p in text.split("\n") if is_text(p) and p not in unseen]
             used.update(p for p in text.split("\n") if p in unseen)
             if not any(text in k for k in known) and not all(any(p in k for k in known) for p in parts):
-                sentences = [s for p in parts for s in re.split(r'(?<=[.!?]) (?=[A-Z"])', p)]
+                sentences = [s for p in parts for s in re.split(r'(?<=[.!?]) (?=[A-Z"])', p.strip())]
                 if not all(any(s in k for k in known) for s in sentences):
                     failures.append(f"{path.name}: no phrase for: {text!r}")
     failures += [f"android_text_unseen.txt: no longer in the app: {t!r}" for t in unseen if t not in used]
