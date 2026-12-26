@@ -154,7 +154,7 @@ AMD FidelityFX Super Resolution 3.1.6's temporal upscaler (`third_party/fsr3`, M
 - **Kept:** the ids of render and depth targets, the front and back buffers' numbers, the settings, the frame count.
 - **Not brought back:** what was drawn, in the frame buffers and the targets. They are black until the game draws them again, so a picture it draws only once (a frame copied behind a menu) stays black until it does so again. FSR 3 and frame generation begin their history afresh.
 - **The run still ends,** with the reason, at the third loss in two minutes, after 90 tries, at a loss met while the first renderer is made, and at any loss without the render thread (Apple's systems, or `QILIN_RENDER_THREAD=0`).
-- `QILIN_LOSE_DEVICE=FRAME[,FRAME...]` pretends a loss as these frames are presented (counted over the whole run, presents of the open menu too).
+- `QILIN_LOSE_DEVICE=N[,N...]` pretends a loss at the game's Nth `Swap`, counted over the whole run. Pictures of a movie and of the open menu aren't counted; `--frames` counts a movie's too, so a run with both needs a smaller N than its `--frames`, by the movies' pictures.
 
 ## The draw path
 What `d3d.cpp` does for each draw before the renderer sees it, made cheaper as GBTGhoulies made its own (after its 0.51.0):
