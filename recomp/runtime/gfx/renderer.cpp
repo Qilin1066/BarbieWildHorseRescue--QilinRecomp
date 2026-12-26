@@ -1235,8 +1235,10 @@ bool on_lost_device() {
     const VulkanRenderer* now = g_running.load();
     return now && now->device_lost();
 }
-// QILIN_LOSE_DEVICE=FRAME[,FRAME...]: a lost device pretended as these frames
-// are presented, counted over the whole run.
+// QILIN_LOSE_DEVICE=N[,N...]: a lost device pretended at the game's Nth present
+// (its Swap), counted over the whole run. A movie's pictures and the open
+// menu's aren't counted (show_front, present_again): a run of --frames N,
+// which counts the movies' too, ends before this count is at N.
 bool pretend_loss() {
     static const std::vector<uint64_t> at = [] {
         std::vector<uint64_t> frames;
