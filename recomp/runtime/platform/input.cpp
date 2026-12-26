@@ -484,6 +484,16 @@ PadState Input::state(uint32_t port) const {
         for (int i = 0; i < 8; ++i) s.analog[i] = std::max(s.analog[i], k.analog[i]);
         for (int i = 0; i < 4; ++i) s.thumbs[i] = stronger(s.thumbs[i], k.thumbs[i]);
     }
+    if (port == 0 && focused_) {
+        PadState t;
+        {
+            const std::lock_guard lock(touch_mutex_);
+            t = touch_;
+        }
+        s.buttons |= t.buttons;
+        for (int i = 0; i < 8; ++i) s.analog[i] = std::max(s.analog[i], t.analog[i]);
+        for (int i = 0; i < 4; ++i) s.thumbs[i] = stronger(s.thumbs[i], t.thumbs[i]);
+    }
     if (uint32_t wait = g_wait_release[port].load(std::memory_order_relaxed)) {
         // (Above 30 of 255: XInput's own trigger threshold, so a trigger
         // resting a little pressed counts as let go.)
@@ -497,6 +507,11 @@ PadState Input::state(uint32_t port) const {
             if (wait & (0x10000u << i)) s.analog[i] = 0;
     }
     return s;
+}
+
+void Input::set_touch(const PadState& s) {
+    const std::lock_guard lock(touch_mutex_);
+    touch_ = s;
 }
 
 void hold_until_released() {

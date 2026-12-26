@@ -119,6 +119,13 @@ struct Settings {
     // How much of each stick's travel from the centre reads as the centre,
     // 0-50 percent, the rest stretched over the whole range; 0: the game's own only.
     uint32_t stick_deadzone = 0;
+    // The controller drawn on the screen for fingers (touch_controls.hpp):
+    // Auto, on a phone or tablet as it is touched with no controller
+    // connected, and never elsewhere; Always, on any computer. Its size
+    // (50-150 percent) and how solid it is (10-100), and its sides swapped.
+    enum class Touch : uint8_t { Auto, Always, Off } touch = Touch::Auto;
+    uint32_t touch_size = 100, touch_opacity = 60;
+    bool touch_left_handed = false;
     std::vector<std::string> keys[kControlCount];  // SDL's key names ("Space", "W")
     // [controller]: which of the controller's controls (in the Xbox layout)
     // presses each control; by default each its own.

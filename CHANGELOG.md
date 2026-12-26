@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Phones and tablets: play without a controller. Touch the screen and a controller is drawn on it: the left stick is wherever your left thumb lands, the buttons and the right stick are under the other. Their size, how solid they are, a left-handed layout and turning them off are in the settings menu, which a finger now scrolls and presses.
 - Windows: less work for the processor before each picture. The game watched the clock for the last 2 thousandths of a second, an eighth of the time at 60 pictures a second; now only for as long as this computer needs to be on time. (The original frame rate keeps the whole of it.)
 - Laptops and handhelds: while the game waits for its next picture the processor can rest. A clock woke it a thousand times a second.
 - The settings menu, its notices and its questions speak German, French, Spanish and Italian as well as English: your system's language, or the one you choose under "The menu's language" on the Game page. If a wording reads wrong in your language, tell us and it is corrected.

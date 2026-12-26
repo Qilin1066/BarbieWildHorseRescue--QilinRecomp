@@ -412,6 +412,21 @@ int main() {
         const Settings bad = parse_settings("[controls]\nrumble_strength = 101\nstick_deadzone = 51\n[sound]\nmute_unfocused = maybe\n", notes);
         CHECK(notes.size() == 3 && !bad.mute_unfocused && bad.rumble_strength == 100 && bad.stick_deadzone == 0);
     }
+    // The controls on the screen: by themselves on a phone alone, kept by the file, a value out of range left at its default.
+    {
+        Settings t = default_settings();
+        CHECK(t.touch == Settings::Touch::Auto && t.touch_size == 100 && t.touch_opacity == 60 && !t.touch_left_handed);
+        std::vector<std::string> notes;
+        for (const Settings::Touch touch : {Settings::Touch::Always, Settings::Touch::Off, Settings::Touch::Auto}) {
+            t.touch = touch, t.touch_size = 135, t.touch_opacity = 25, t.touch_left_handed = true;
+            const Settings read = parse_settings(settings_text(t), notes);
+            CHECK(notes.empty() && read.touch == touch && read.touch_size == 135 && read.touch_opacity == 25 && read.touch_left_handed);
+        }
+        const Settings odd = parse_settings("[controls]\ntouch_controls = Always\ntouch_size = 40\ntouch_opacity = 0\n", notes);
+        CHECK(notes.size() == 2 && odd.touch == Settings::Touch::Always && odd.touch_size == 100 && odd.touch_opacity == 60);
+        default_controls(t);
+        CHECK(t.touch == Settings::Touch::Auto && t.touch_size == 100 && !t.touch_left_handed);
+    }
     // The controller's buttons: each its own by default and in a file without
     // [controller]; one moved exchanges places with the control that had it;
     // kept by the file, and a line naming no control named and left as it was.

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "menu_shortcut.hpp"
+#include "menu_touch.hpp"
 #include "menu_preview_input.hpp"
 
 #include "frame_times.hpp"
@@ -21,6 +22,7 @@
 
 #include "earlier_saves.hpp"
 #include "settings.hpp"
+#include "touch_controls.hpp"
 
 // A phone or tablet: the menu without what only a computer has (a window, screens to choose, F keys).
 // Defined by hand too, to draw that menu in a test (menu_layout_test.cpp).
@@ -29,6 +31,8 @@
 #endif
 
 union SDL_Event;
+struct ImDrawList;
+struct ImFont;
 
 namespace qilin::gfx {
 class Renderer;
@@ -90,6 +94,11 @@ public:
     bool take_reload_textures() { return std::exchange(reload_textures_, false); }
     // A line shown bottom left for a few seconds (where the hint goes).
     void banner(std::string text);
+    // For the preview's pictures of the pages: the page to open at, and the
+    // screen's scale to lay it out for in place of the window's own (0: that).
+    void preview_view(int page, float screen_scale) { want_page_ = page, screen_scale_ = screen_scale; }
+    // A phone or tablet: the controls on the screen come up as it is touched (or the preview's --phone).
+    void phone();
 
 private:
     friend struct MenuLayoutTest;
@@ -122,6 +131,48 @@ private:
     void game_page();
     void changed();
     bool confirmed_button(const char* label, const char* what, const char* yes);
+
+    void touch_settings();
+
+    // Fingers: the controller drawn on the screen (touch_controls.hpp), and
+    // the menu itself (menu_touch.hpp).
+    bool finger(const SDL_Event& e);
+    void place_touch();             // the layout for the window as it is now
+    float touch_unit() const;       // a 160th of an inch, in the window's units
+    void menu_finger_input();       // the menu's finger to ImGui, before its frame
+    void menu_finger_scroll();      // and what it scrolls, in it
+    void draw_touch(ImDrawList* to, const platform::TouchLayout& l, bool whole) const;
+    // The page's lists and the tables' buttons, larger where a finger works the menu (finger_menu_).
+    bool small_button(const char* label);
+    bool list(const char* label, int* value, const char* const names[], int count);
+    bool begin_list(const char* label, const char* shown);
+    void end_list();
+    void finger_rows(bool begin) const;
+    // What was last drawn while nothing but the controls was: the same again isn't.
+    struct TouchPicture {
+        platform::TouchLayout layout;
+        platform::TouchControls::Show show = platform::TouchControls::Show::None;
+        platform::TouchControls::Stick left, right;
+        uint32_t pressed = 0, opacity = 0;
+        uint16_t pad = 0;
+        bool operator==(const TouchPicture&) const = default;
+    };
+    platform::TouchControls touch_;
+    ImFont* touch_font_ = nullptr;  // one that is sharp at any size (ImGui's own is made of pixels in a small window)
+    TouchPicture touch_drawn_;
+    qilin::MenuTouch menu_touch_;
+    qilin::MenuTouch::Step menu_step_;
+    unsigned scroll_window_ = 0;    // the ImGui window the finger scrolls (its id; 0: none yet)
+#if defined(QILIN_MENU_HANDHELD)
+    bool touch_device_ = true;
+#else
+    bool touch_device_ = false;
+#endif
+    bool touch_last_ = false;       // the player's last input was a finger's, not a controller's
+    bool finger_menu_ = false;      // the menu was opened by one: laid out for fingers until it closes
+    uint64_t touch_try_until_ = 0;  // the controls shown over the menu while their settings change
+
+    float screen_scale_ = 0;        // preview_view's
 
     bool start_drawing(const gfx::Overlay& o);  // ImGui's part on the renderer's device
     bool gone_ = false;                         // let_go: until take_up
