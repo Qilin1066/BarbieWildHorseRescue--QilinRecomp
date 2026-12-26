@@ -393,6 +393,7 @@ public:
         uint64_t draws = 0, pipeline_binds = 0, set_binds = 0, vertex_binds = 0, vertex_bind_draws = 0;
         uint32_t arena_peak = 0, planes = 0;
         uint32_t own_in_arena = 0, room_submissions = 0;
+        uint64_t arena_copies = 0;  // runs of an attribute copied into the GPU's own memory (none where the arena is there itself)
     };
     virtual Counts counts() const = 0;
     // Validation messages of error severity so far (0 without the layers).
