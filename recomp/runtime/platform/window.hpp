@@ -109,6 +109,10 @@ private:
     Window() = default;
     std::atomic<bool> waiting_{false}, saves_power_{false};
     ::SDL_Window* window_ = nullptr;
+#if defined(__APPLE__) && !defined(QILIN_IOS)
+    void* metal_view_ = nullptr;  // SDL's, made with the window
+    bool vulkan_held_ = false;    // the Vulkan library, held past the view's making
+#endif
     bool quit_ = false;
     bool fullscreen_switched_ = false, fullscreen_asked_ = false;  // (take_fullscreen_switch)
     std::atomic<bool> keep_pointer_{false};
