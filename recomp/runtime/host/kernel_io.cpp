@@ -50,6 +50,7 @@
 #include "host.hpp"
 #include "file_io.hpp"
 #include "held_save.hpp"
+#include "disc_order.hpp"
 #include "earlier_saves.hpp"
 #include "file_store.hpp"
 #include "file_worker.hpp"
@@ -62,6 +63,10 @@ namespace qilin::host {
 namespace fs = std::filesystem;
 namespace {
 std::atomic<uint64_t> g_io_ns{0};  // time spent reading the game's files, for the long-frame log
+DiscOrder& disc_order() {
+    static DiscOrder& order = *new DiscOrder;  // (threads may still use it as the program ends)
+    return order;
+}
 std::atomic<int> g_game_reads{0};                                 // reads of the game's in progress
 std::atomic<std::chrono::steady_clock::rep> g_last_game_read{0};  // when its last one ended
 // Reads on handles opened for asynchronous I/O (no FILE_SYNCHRONOUS_IO_*),
@@ -1080,6 +1085,7 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
     h.host = r->host;
     h.object = r->object;
     h.file = std::move(f);
+    if (!r->device->writable) disc_order().opened(r->host, r->device->root);
     h.history_saved = truncate;  // kept just now, or nothing to keep
     h.changed = truncate;
     h.writable = writable;
@@ -2073,8 +2079,14 @@ constexpr IoFn kIo[] = {
 // (which it makes on the thread that draws) don't wait for the disk. On a
 // hard disk that wait is 15-20 ms a read (GBTGhoulies' measurement, its
 // 0.43.0, where this comes from): three dropped frames at 144 Hz.
-void warm_disc(fs::path disc) try {
-    std::thread([disc = std::move(disc)] {
+//
+// First those the game opened in earlier runs, in that order (`list`, disc_order.hpp),
+// then the rest by name. No more than `limit` bytes: on a computer with little
+// memory more would only push out what was read first, and other programs'. The
+// thread stands behind the game's.
+void warm_disc(fs::path disc, fs::path list, uint64_t limit) try {
+    std::thread([disc = std::move(disc), list = std::move(list), limit] {
+        sched::run_behind();
         const auto t0 = std::chrono::steady_clock::now();
         // A quarter megabyte at a time, and none while the game is reading
         // or has read in the last 50 ms: on a hard disk the two would
@@ -2094,16 +2106,19 @@ void warm_disc(fs::path disc) try {
         for (auto it = fs::recursive_directory_iterator(disc, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::recursive_directory_iterator();
              it.increment(ec))
             if (it->is_regular_file(ec)) files.push_back(it->path());
-        std::ranges::sort(files);
+        DiscOrder::arrange(files, disc, DiscOrder::read(list));
+        size_t read = 0;
         for (const fs::path& f : files) {
+            if (total >= limit) break;
+            ++read;
             std::ifstream in(f, std::ios::binary);
-            for (;;) {
+            while (total < limit) {
                 stand_aside();
                 if (!in.read(block.data(), std::streamsize(block.size())) && in.gcount() <= 0) break;
                 total += uint64_t(in.gcount());
             }
         }
-        std::fprintf(stderr, "qilin: the disc's %zu files (%.0f MB) read into the system's memory in %.1f s\n", files.size(), double(total) / 1e6,
+        std::fprintf(stderr, "qilin: %zu of the disc's %zu files (%.0f MB) read into the system's memory in %.1f s\n", read, files.size(), double(total) / 1e6,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }).detach();
 } catch (const std::system_error&) {
@@ -2117,7 +2132,10 @@ AsyncReads async_reads() {
 }
 
 void register_kernel_io(const IoConfig& cfg) {
-    if (cfg.warm_disc) warm_disc(cfg.disc);
+    // (Kept only where the disc is read ahead: a test's run says nothing of a player's.)
+    const fs::path order = cfg.warm_disc ? cfg.data / "disc-order.txt" : fs::path();
+    disc_order().begin(order);
+    if (cfg.warm_disc) warm_disc(cfg.disc, order, cfg.warm_limit);
     devices().clear();
     links().clear();
     handles().clear();
@@ -2142,6 +2160,7 @@ void add_disc_fallback(const std::string& missing, const std::string& stand_in) 
 
 // (And the settings and the window's place, still being written.)
 void finish_file_work() {
+    disc_order().keep();
     closer().wait_closed({});
     platform::file_writes().wait();
 }

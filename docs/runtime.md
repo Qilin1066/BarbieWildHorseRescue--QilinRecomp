@@ -66,6 +66,10 @@ The XBE's preloaded sections that are neither writable nor code (`.rdata`, after
 
 So the whole path, from an executable through the lifter and each CI compiler to a running native program over the native kernel, is exercised on every push. New kernel work gets a program here.
 
+## Reading the disc ahead
+
+With a window, the disc's files (585 MB) are read through once in the background as the game starts (`warm_disc`, `kernel_io.cpp`), a quarter megabyte at a time and never while the game is reading or has read in the last 50 ms, so the system has them in memory before the game's own reads ask for them. First come the files the game opened in earlier runs, in that order, which `disc-order.txt` in the data folder keeps (`disc_order.hpp`), then the rest by path; at most a third of the computer's memory, on a thread behind the game's. In a headless run, which reads only what the game does, on a busy disk, a 256 KB read of the game's took 10 to 40 ms, and reading files was most of the longest frames of loading.
+
 ## Measuring stutter: `QILIN_PROFILE` (Windows)
 `QILIN_PROFILE=1` (or `=<file>`) samples the game thread's call stack about a thousand times a second, each sample with the frame it fell in, and records every frame's time (`host/profiler.cpp`, from Grabbed by the Ghoulies). At exit it writes `profile.txt` (or the file named): the average, 1% and 0.1% lows, frame-time percentiles, consistency, how late frame waits ended, the slowest 1% of frames against the rest by function (inclusive and leaf), the 25 slowest frames with their heaviest functions, and `<file>.folded` (every stack, `slow;` or `other;` first) and `<file>.worst.folded` for flame-graph tools. `QILIN_PROFILE_THREAD=render` samples the render thread instead; `QILIN_PROFILE_LINES=<part of a name>` adds source lines for the functions so named. Names need the build's PDB (`/Zi` and `/DEBUG` in the Release flags); lifted functions are named by guest address (`fn_0011C240`).
 
