@@ -628,8 +628,12 @@ bool publish_copy(const fs::path& folder, const std::string& bytes) {
         std::error_code same;
         std::string kept;
         if (fs::is_regular_file(newest, same) && fs::file_size(newest, same) == bytes.size() && !same &&
-            platform::read_file(newest, kept) && kept == bytes)
+            platform::read_file(newest, kept) && kept == bytes) {
+            // (Dated anew: the file held this until now, which is what the
+            // menu's list of earlier saves goes by.)
+            fs::last_write_time(newest, fs::file_time_type::clock::now(), same);
             return true;
+        }
     }
     std::array<fs::path, kSaveHistory + 1> slots;
     std::array<bool, kSaveHistory + 1> present{}, moved{};
