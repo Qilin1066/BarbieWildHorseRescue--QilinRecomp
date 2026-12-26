@@ -30,6 +30,7 @@
 #include "menu_language.hpp"
 #include "menu_scale.hpp"
 #include "menu_widgets.hpp"
+#include "pad_words.hpp"
 #include "path.hpp"
 #include "screenshot_name.hpp"
 #include "texture.hpp"
@@ -109,6 +110,16 @@ constexpr const char* kHint = "Back (controller: Back + Start): settings";
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
 #endif
 constexpr const char* kTouchHint = "Touch the screen for the controls; the cog at the top opens the settings (controller: Back + Start)";
+
+// A controller's button, as the controller calls it.
+const char* pad_label(platform::Control c) {
+    // (The first four letters: what the player's own controller has there.)
+    const std::array kFaces{platform::kCtlA, platform::kCtlB, platform::kCtlX, platform::kCtlY};
+    if (const auto* words = qilin::text::g_buttons.load(std::memory_order_relaxed))
+        for (std::size_t i = 0; i < kFaces.size(); ++i)
+            if (c == kFaces[i] && words->faces[i]) return words->faces[i];
+    return platform::control_label(c);
+}
 #if defined(QILIN_MENU_HANDHELD)
 constexpr const char* kCloseLabel = "Close";
 constexpr const char* kDisplayDefaults = "Every setting on this page goes back to its default.";
@@ -375,8 +386,8 @@ bool Menu::handle(const SDL_Event& e) {
             note_.clear();
             for (uint32_t other = 0; other < platform::kControlCount; ++other)
                 if (other != uint32_t(c) && s_.pad[other] == from && from != before)
-                    note_ = std::string(platform::control_label(from)) + " moved here from " + platform::control_label(platform::Control(other)) +
-                            ", which takes " + platform::control_label(before) + ".";
+                    note_ = std::string(pad_label(from)) + " moved here from " + platform::control_label(platform::Control(other)) +
+                            ", which takes " + pad_label(before) + ".";
             platform::bind_pad(s_, c, from);
             capture_ = -1;
             pad_quiet_ = true;  // (ImGui would take the button still held as a press)
@@ -681,6 +692,7 @@ void Menu::tick() {
         if (fonts->Fonts.empty()) fonts->AddFontDefault();  // (the menu's stays the first)
         touch_font_ = fonts->AddFontDefaultVector();
     }
+    qilin::text::name_buttons();
     ImGui_ImplVulkan_NewFrame();
     apply_menu_size(window_.sdl(), s_.menu_size, screen_scale_, open_ && finger_menu_);
     // The pointer is ImGui's to show while the menu is up; otherwise the
@@ -1374,7 +1386,7 @@ void Menu::controls_page() {
             ImGui::TableSetColumnIndex(2);
             if (capture_ == int(c) && capture_pad_) {
                 ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), pad_armed_ ? "Press a button (Esc: cancel)" : "Let go of the controller");
-            } else if (small_button((std::string(platform::control_label(s_.pad[c])) + "##pad").c_str())) {
+            } else if (small_button((std::string(pad_label(s_.pad[c])) + "##pad").c_str())) {
                 capture_ = int(c);
                 capture_pad_ = true;
                 pad_armed_ = false;

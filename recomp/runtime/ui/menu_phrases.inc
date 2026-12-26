@@ -64,3 +64,8 @@
 {"Resume the game to compare.", {"Zum Vergleichen weiterspielen.", "Reprenez le jeu pour comparer.", "Sigue jugando para comparar.", "Riprendi il gioco per confrontare."}},
 {"Untick Original to use your display settings.", {"Original abwählen, um die eigenen Einstellungen zu benutzen.", "Décochez Original pour utiliser vos réglages d'affichage.", "Desmarca Original para usar tus ajustes de pantalla.", "Togli la spunta a Originale per usare le tue impostazioni."}},
 {"The settings couldn't be saved to {0}: they last until the game closes", {"Die Einstellungen konnten nicht in {0} gespeichert werden: Sie gelten, bis das Spiel beendet wird", "Les réglages n'ont pas pu être enregistrés dans {0} : ils durent jusqu'à la fermeture du jeu", "No se pudieron guardar los ajustes en {0}: duran hasta cerrar el juego", "Impossibile salvare le impostazioni in {0}: durano fino alla chiusura del gioco"}},
+// What a PlayStation pad's buttons are called.
+{"Cross", {"Kreuz", "Croix", "Cruz", "Croce"}},
+{"Circle", {"Kreis", "Rond", "Círculo", "Cerchio"}},
+{"Square", {"Quadrat", "Carré", "Cuadrado", "Quadrato"}},
+{"Triangle", {"Dreieck", "Triangle", "Triángulo", "Triangolo"}},
