@@ -360,6 +360,21 @@ std::vector<uint8_t> make_xbe() {
         0xC3,                          // 12147 ret
     };
     std::memcpy(&d[0x1520], leafcalls, sizeof leafcalls);
+    // 12150: two results of four products each, a float run (float_run).
+    const uint8_t products[] = {
+        0xD9, 0x00, 0xD8, 0x09,                                // 12150 fld [eax]; fmul [ecx]
+        0xD9, 0x40, 0x04, 0xD8, 0x49, 0x04, 0xDE, 0xC1,        // 12154 fld [eax+4]; fmul [ecx+4]; faddp
+        0xD9, 0x40, 0x08, 0xD8, 0x49, 0x08, 0xDE, 0xC1,        // 1215C
+        0xD9, 0x40, 0x0C, 0xD8, 0x49, 0x0C, 0xDE, 0xC1,        // 12164
+        0xD9, 0x1A,                                            // 1216C fstp [edx]
+        0xD9, 0x00, 0xD8, 0x49, 0x10,                          // 1216E fld [eax]; fmul [ecx+0x10]
+        0xD9, 0x40, 0x04, 0xD8, 0x49, 0x14, 0xDE, 0xC1,        // 12173
+        0xD9, 0x40, 0x08, 0xD8, 0x49, 0x18, 0xDE, 0xC1,        // 1217B
+        0xD9, 0x40, 0x0C, 0xD8, 0x49, 0x1C, 0xDE, 0xC1,        // 12183
+        0xD9, 0x5A, 0x04,                                      // 1218B fstp [edx+4]
+        0xC3,                                                  // 1218E ret
+    };
+    std::memcpy(&d[0x1550], products, sizeof products);
     return d;
 }
 
@@ -1434,9 +1449,8 @@ int main(int argc, char** argv) {
         CHECK(fst32(1e39) == 0x7F800000u);                  // overflow to infinity
         CHECK(fst32(dfrom(0xFFF8000000000000ull)) == 0xFFC00000u);
         // The lifter's shortcuts give the same bits as the general forms:
-        // the operands it proved narrow (N; narrow24 or a NaN) skip their
-        // test, a float operand from memory is converted by the host
-        // (x87_m32), and fld32, fst32 and f32_cmp test the converted value.
+        // a float operand from memory is converted by the host (x87_m32), and
+        // so are fld32's, fst32's and f32_cmp's values.
         {
             uint64_t s = 0x9E3779B97F4A7C15ull;
             auto next = [&s] { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; };
@@ -1463,40 +1477,31 @@ int main(int argc, char** argv) {
             auto same = [](double xa, double xb) { return dbits(xa) == dbits(xb); };
             auto old_op = [](int op, uint32_t cw, double a, double b) {  // the forms before the shortcuts
                 const double r = op == 0 ? a + b : op == 1 ? a - b : op == 2 ? a * b : a / b;
-                if (x87_common(cw, a, b, r)) return round24(r);
-                if (x87_plain(cw, r)) return r;
+                if (x87_pc(cw) != 0u && r == r) return r;
                 return op == 0 ? fadd_all(cw, a, b, r) : op == 1 ? fsub_all(cw, a, b, r) : op == 2 ? fmul_all(cw, a, b, r)
                                                                                                    : fdiv_all(cw, a, b, r);
             };
-            auto ok = [](double xv) { return narrow24(xv) || xv != xv; };
             int bad = 0;
             for (int t = 0; t < 400000; ++t) {
                 const uint32_t cw = (t & 3) == 3 ? 0x027Fu : (t & 7) == 2 ? 0x037Fu : 0x007Fu;
                 const double a = value(), b = value();
                 const uint32_t u = f32bits();
                 const int op = int(next() & 3u);
-                auto pick = [&]<unsigned N>(double xa, double xb) {
-                    return op == 0 ? fadd<N>(cw, xa, xb) : op == 1 ? fsub<N>(cw, xa, xb) : op == 2 ? fmul<N>(cw, xa, xb) : fdiv<N>(cw, xa, xb);
-                };
-                auto pick_m32 = [&]<unsigned N>(double xa) {
-                    return op == 0 ? fadd_m32<N>(cw, xa, u) : op == 1 ? fsub_m32<N>(cw, xa, u) : op == 2 ? fmul_m32<N>(cw, xa, u)
-                                                                                                     : fdiv_m32<N>(cw, xa, u);
-                };
                 const double want = old_op(op, cw, a, b);
-                if (!same(pick.template operator()<0>(a, b), want)) ++bad;
-                if (ok(a) && !same(pick.template operator()<kNarrowA>(a, b), want)) ++bad;
-                if (ok(b) && !same(pick.template operator()<kNarrowB>(a, b), want)) ++bad;
-                if (ok(a) && ok(b) && !same(pick.template operator()<kNarrowA | kNarrowB>(a, b), want)) ++bad;
+                if (!same(op == 0 ? fadd(cw, a, b) : op == 1 ? fsub(cw, a, b) : op == 2 ? fmul(cw, a, b) : fdiv(cw, a, b), want)) ++bad;
                 // A float from memory: a op m32, and m32 op a.
                 const double l = f32_raw(u), fwd = old_op(op, cw, a, l), rev = old_op(op, cw, l, a);
-                if (!same(pick_m32.template operator()<0>(a), fwd) || (ok(a) && !same(pick_m32.template operator()<kNarrowA>(a), fwd))) ++bad;
-                if (op == 1 && (!same(fsubr_m32(cw, a, u), rev) || (ok(a) && !same(fsubr_m32<kNarrowA>(cw, a, u), rev)))) ++bad;
-                if (op == 3 && (!same(fdivr_m32(cw, a, u), rev) || (ok(a) && !same(fdivr_m32<kNarrowA>(cw, a, u), rev)))) ++bad;
+                const double got = op == 0 ? fadd_m32(cw, a, u) : op == 1 ? fsub_m32(cw, a, u) : op == 2 ? fmul_m32(cw, a, u) : fdiv_m32(cw, a, u);
+                if (!same(got, fwd)) ++bad;
+                if (op == 1 && !same(fsubr_m32(cw, a, u), rev)) ++bad;
+                if (op == 3 && !same(fdivr_m32(cw, a, u), rev)) ++bad;
                 // fsqrt, the memory conversions, the compare's operand.
                 const double sq = std::sqrt(a);
-                const double sq_old = x87_common(cw, a, 0.0, sq) ? round24(sq) : x87_plain(cw, sq) ? sq : fsqrt_all(cw, a, sq);
-                if (!same(fsqrt(cw, a), sq_old) || (ok(a) && !same(fsqrt<kNarrowA>(cw, a), sq_old))) ++bad;
+                const double sq_old = x87_pc(cw) != 0u && sq == sq ? sq : fsqrt_all(cw, a, sq);
+                if (!same(fsqrt(cw, a), sq_old)) ++bad;
                 if (!same(fld32(u), l == l ? l : quiet64(l))) ++bad;
+                // A float copied by fld and fst: only a signalling NaN changes, to a quiet one.
+                if (fst32(fld32(u)) != (is_nan32(u) ? u | 0x00400000u : u)) ++bad;
                 const uint64_t ab = dbits(a);
                 if (fst32(a) != (is_nan64(ab) ? uint32_t(ab >> 63) << 31 | 0x7FC00000u | uint32_t((ab >> 29) & 0x3FFFFFu) : u32(float(a)))) ++bad;
                 if (fcom_codes(0x0200u, a, f32_cmp(u)) != fcom_codes(0x0200u, a, l)) ++bad;
@@ -1514,6 +1519,21 @@ int main(int argc, char** argv) {
                 if (!same(sv, fsin(xs)) || !same(cv, fcos(xs))) ++bad_sc;
             }
             CHECK(bad_sc == 0);
+        }
+        // A float run: where its products may be the host's, and its results' test and store.
+        {
+            CHECK(!float_run(pc24) && float_run(pc53) && float_run(0x037F) && !float_run(0x0E7F) && !float_run(0x067F));
+            CHECK(floats_apart(0x1000, 64, 0x1040, 64) && floats_apart(0x1040, 64, 0x1000, 64) && !floats_apart(0x1000, 64, 0x103C, 64) &&
+                  !floats_apart(0x103C, 64, 0x1000, 64) && !floats_apart(0x1000, 64, 0x1000, 64));
+            CHECK(!floats_apart(0x80001000u, 64, 0x1000, 64) && floats_apart(0x80001000u, 64, 0x1040, 64));  // RAM's other views
+            std::vector<uint8_t> memory(32);
+            const Mem m{memory.data(), memory.size()};
+            st_floats(m, 4u, 4u, floats4(1.0f, 2.0f, 3.0f, -4.0f), 0);
+            CHECK(ld32(m, 4u, 0) == 0 && ld32(m, 8u, 0) == 0x3F800000u && ld32(m, 12u, 0) == 0x40000000u && ld32(m, 16u, 0) == 0x40400000u &&
+                  ld32(m, 20u, 0) == 0xC0800000u && ld32(m, 24u, 0) == 0);
+            const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+            CHECK(ordered(floats4(inf, -inf, 0.0f, 1.0f)) && !ordered(floats4(nan, 0, 0, 0)) && !ordered(floats4(0, nan, 0, 0)) &&
+                  !ordered(floats4(0, 0, nan, 0)) && !ordered(floats4(0, 0, 0, nan)) && ordered(inf) && !ordered(nan));
         }
         // Compares and integer stores.
         CHECK(fcom_codes(0, 1.0, 2.0) == 0x0100u && fcom_codes(0, 2.0, 1.0) == 0u && fcom_codes(0, 1.0, 1.0) == 0x4000u);
@@ -1574,10 +1594,10 @@ int main(int argc, char** argv) {
             CHECK(r->contains("double fr6 = 0.0, fr7 = 0.0;"));  // both written before they are read: not loaded
             // A register plus a small displacement: added in 64 bits by the helper (rt::kDispMax).
             CHECK(r->contains("{ const double v_ = rt::fld32(rt::ld32(m, esp, 0x4u, 0x11370u)); fr7 = v_; rtag |= 0x80u; }"));
-            // fld m32 makes a narrow value; a float operand from memory is converted by the helper.
-            CHECK(r->contains("fr7 = rt::fmul_m32<1u>(fpcw, fr7, rt::ld32(m, esp, 0x8u, 0x11374u));"));
+            // A float operand from memory is converted by the helper.
+            CHECK(r->contains("fr7 = rt::fmul_m32(fpcw, fr7, rt::ld32(m, esp, 0x8u, 0x11374u));"));
             CHECK(r->contains("{ const double v_ = fr7; fr6 = v_; rtag |= 0x40u; }"));  // fld st0
-            CHECK(r->contains("fr7 = rt::fadd<3u>(fpcw, fr7, fr6);") && r->contains("rtag &= 0xBFu;"));  // both narrow (fld st0 copies)
+            CHECK(r->contains("fr7 = rt::fadd(fpcw, fr7, fr6);") && r->contains("rtag &= 0xBFu;"));
             CHECK(r->contains("const double a_ = fr6, b_ = fr7;"));
             CHECK(r->contains("zf = un_ || a_ == b_;") && r->contains("cf = un_ || a_ < b_;"));
             CHECK(r->contains("fr7 = rt::dfrom(rt::dbits(fr7) ^ 0x8000000000000000ull);"));
@@ -1766,6 +1786,34 @@ int main(int argc, char** argv) {
         }
     }
     {
+        // A float run: the products in the host's doubles where the tests
+        // allow it, all read before anything is stored; else the x87's own.
+        Function run;
+        run.start = 0x12150;
+        run.insns = {0x12150, 0x12152, 0x12154, 0x12157, 0x1215A, 0x1215C, 0x1215F, 0x12162, 0x12164, 0x12167, 0x1216A,
+                     0x1216C, 0x1216E, 0x12170, 0x12173, 0x12176, 0x12179, 0x1217B, 0x1217E, 0x12181, 0x12183, 0x12186,
+                     0x12189, 0x1218B, 0x1218E};
+        auto r = lifter.lift(run);
+        CHECK(r.has_value());
+        if (r) {
+            CHECK(r->contains("    { bool run_ = false;\n    if (rt::float_run(fpcw) && rt::floats_apart(edx + 0x0u, 8u, eax + 0x0u, 16u) && "
+                              "rt::floats_apart(edx + 0x0u, 8u, ecx + 0x0u, 32u)) {\n"
+                              "        const double eax_0 = double(rt::f32(rt::ld32(m, eax, 0x0u, 0x12150u)));\n"));
+            CHECK(r->contains("        const float to_4 = float((((eax_0 * ecx_10 + eax_4 * ecx_14) + eax_8 * ecx_18) + eax_C * ecx_1C));\n"
+                              "        if (rt::ordered(to_0) && rt::ordered(to_4)) {\n"
+                              "            rt::st32(m, edx, 0x0u, rt::u32(to_0), 0x12150u);\n"
+                              "            rt::st32(m, edx, 0x4u, rt::u32(to_4), 0x12150u);\n"
+                              "            rtag &= 0x3Fu;\n            run_ = true;\n        }\n    }\n    if (!run_) {\n"));
+            CHECK(r->contains("rt::st32(m, edx, 0x4u, rt::fst32(fpcw, fr7), 0x1218Bu);\n    rtag &= 0x7Fu;\n    } }\n"));
+        }
+        // The second result alone, four products: not worth the tests.
+        Function few;
+        few.start = 0x1216E;
+        few.insns.assign(run.insns.begin() + 12, run.insns.end());
+        r = lifter.lift(few);
+        CHECK(r.has_value() && !r->contains("rt::float_run"));
+    }
+    {
         // A loop that pushes each time round: the depth isn't known at lift
         // time, and the stack stays in the Context.
         Function loop;
@@ -1830,7 +1878,7 @@ int main(int argc, char** argv) {
         if (r) {
             CHECK(r->contains("rt::st32(m, esp, 0x12087u, 0x12082u); c.esp = esp; fn_00011370(c); esp = c.esp; "
                               "rt::check_return(c, 0x12087u, 0x12082u);"));
-            CHECK(r->contains("fr0 = rt::fadd<2u>(fpcw, fr0, fr7);"));  // the depth carries over the call, fld1's value narrow
+            CHECK(r->contains("fr0 = rt::fadd(fpcw, fr0, fr7);"));  // the depth carries over the call
             CHECK(r->contains("c.esp = esp; c.st[(fb + 0u) & 7u] = fr0; c.st[(fb + 7u) & 7u] = fr7; c.ftop = fb; c.ftag = rtag; return;"));
         }
         // The callee as a small leaf run inline (Lifter::set_inline): its
