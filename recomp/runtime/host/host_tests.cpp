@@ -872,6 +872,8 @@ int main() {
         // the history at the next save, before that save's own copy.
         fs::create_directories(history / ".history-1-0");
         std::ofstream(history / ".history-1-0" / "incoming.bin", std::ios::binary) << "77";
+        // (Later than 1.bin beyond doubt: a file system can date a write some milliseconds back.)
+        fs::last_write_time(history / ".history-1-0" / "incoming.bin", fs::last_write_time(history / "1.bin") + std::chrono::seconds(1));
         change_save(0);
         host::finish_file_work();
         CHECK(!fs::exists(history / ".history-1-0"));
