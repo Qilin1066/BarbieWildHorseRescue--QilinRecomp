@@ -237,6 +237,7 @@ bool notification_passed(uint32_t offset, uint32_t prev, uint32_t pos, uint32_t 
 // loops read QueryPerformanceCounter), at most every 16 ms: what each
 // library added (D3D the window's events, DirectSound the mix).
 void idle(rt::Context& c);
+inline constexpr uint64_t kTscHz = 733333333;  // the console's processor clock
 // The Xbox's time-stamp counter (rdtsc, 733 MHz), from the host's clock: what
 // XAPI's QueryPerformanceCounter reads.
 uint64_t tsc_now(std::chrono::nanoseconds work = {});

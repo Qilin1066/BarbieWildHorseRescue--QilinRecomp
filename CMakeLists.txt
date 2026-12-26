@@ -754,6 +754,9 @@ set_tests_properties(qilin_run_twice PROPERTIES PASS_REGULAR_EXPRESSION "--frame
 set_tests_properties(qilin_run_two_scripts PROPERTIES PASS_REGULAR_EXPRESSION "two scripts for controller port 1" TIMEOUT 60)
 set_tests_properties(qilin_run_frames_zero PROPERTIES PASS_REGULAR_EXPRESSION "--frames takes a positive whole number" TIMEOUT 60)
 set_tests_properties(qilin_run_dump_every_alone PROPERTIES PASS_REGULAR_EXPRESSION "--dump-every goes with --dump-frames" TIMEOUT 60)
+# --prepare-shaders takes an empty folder only: never the player's saves.
+add_test(NAME qilin_run_prepare_shaders_folder COMMAND qilin_program_hello --any-build --prepare-shaders ${qilin_hello_disc} ${qilin_hello_disc})
+set_tests_properties(qilin_run_prepare_shaders_folder PROPERTIES PASS_REGULAR_EXPRESSION "--prepare-shaders takes an empty folder" TIMEOUT 60)
 # The options for runs at other frame rates (--refresh, --dump-ms, --until-ms), refused out of range or alone.
 add_test(NAME qilin_run_refresh_range COMMAND qilin_program_hello --any-build --refresh 5 ${qilin_hello_disc})
 add_test(NAME qilin_run_dump_ms_alone COMMAND qilin_program_hello --any-build --dump-ms 100 ${qilin_hello_disc})

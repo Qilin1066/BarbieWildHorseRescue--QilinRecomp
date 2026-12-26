@@ -79,5 +79,9 @@ Files the game writes are closed, and the save history's copies written, on a th
 
 `QILIN_START_STEPS=1` has the log say each step of the start as it is reached (the game's program read, the settings, window and controllers, the sound device, the disc and the hard disk, the graphics card, the first picture handed over, the first that isn't black; `start_steps.hpp`), with the milliseconds since the program began and since the step before (on Windows its loading by the system included). For the last one each picture is read back until one isn't black, which makes these few pictures slower than a player's. Unset, a step costs one test. The first start after the computer's is the slow one: the files aren't in the system's memory yet.
 
+## Shaders made after a build: `--prepare-shaders`
+
+`qilin_run --prepare-shaders DIR` plays the start by itself, without a window or sound, in virtual time and on the empty folder DIR as the hard disk: past the logos and the film, a new adventure, the dressing room, the stables and out into the yard on Blossom (2,300 frames; 26 pipelines). They are then in the pipeline library and the driver's cache of the player's data folder, and nothing else there is changed. It ends after 14 seconds wherever it is; a slower computer gets less far. The launcher runs it once after each build (`prepare_shaders=1` in `game.txt`), so the first start has them ready.
+
 ## Next
 Whatever later scenes call that the opening, the stables and the trails haven't: a stop names it, and it is provided then: run, read the stop, provide it, run again (`QILIN_TRACE_HLE=1` shows the calls before a stop in the kernel, with their arguments and callers).

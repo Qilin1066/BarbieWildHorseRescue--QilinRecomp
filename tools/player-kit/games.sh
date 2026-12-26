@@ -73,6 +73,8 @@ write_game_txt() {
         printf 'step.1={qilin} lift {input} --out {gen}\n'
         printf 'compile_memory_mb=1300\nbuild_space_mb=2048\ncache_mb=2048\n'
         printf 'run_args={input}\n'
+        # A shader warm-up after a build (qilin_run --prepare-shaders, host/run.cpp).
+        printf 'prepare_shaders=1\n'
         # Launcher 16's crash report, with the newest F9 capture from the game's
         # data folder (as The Simpsons: Road Rage has it).
         printf 'crash_report=1\ncrash_captures=captures\n'

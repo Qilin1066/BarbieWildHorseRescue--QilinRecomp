@@ -310,7 +310,11 @@ public:
     bool arena_alloc(uint32_t vertices, uint32_t* first) override;
     float* arena_attribute(uint32_t attribute, uint32_t first) override;
     void arena_free(uint32_t first, uint32_t vertices) override;
-    Counts counts() const override { return counts_; }
+    Counts counts() const override {
+        Counts c = counts_;
+        for (const auto& made : plane_made_) c.planes += made.load(std::memory_order_relaxed);
+        return c;
+    }
     void draw(const DrawCmd& cmd) override;
     uint32_t create_render_target(uint32_t width, uint32_t height) override;
     void copy_frame_to_target(uint32_t frame_index, uint32_t target_id, const std::vector<CopyRegion>& regions) override;
@@ -318,9 +322,6 @@ public:
     void set_render_target(uint32_t id, uint32_t depth) override;
     bool pack_depth(uint32_t depth_target, uint32_t render_target) override;
     bool packs_depth() const override { return depth_sampled_; }
-    void prepare_threads() override {
-        for (uint32_t a = 0; a < 16; ++a) plane(a);
-    }
     Image read_front_buffer() override { return read(color_[front_]); }
     Image read_front_buffer_full() override { return read(color_[front_], true); }
     void present_again() override;
@@ -1113,9 +1114,18 @@ private:
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         uint8_t* mapped = nullptr;
+        std::thread toucher;  // reads its pages in (make_plane)
     } planes_[16];
-    Plane& plane(uint32_t attribute) { return planes_[attribute].buffer ? planes_[attribute] : make_plane(attribute); }
-    Plane& make_plane(uint32_t attribute);
+    // A plane is made by whichever thread first wants it: the render thread
+    // drawing, or the game's writing a run into the arena (gfx::make_threaded).
+    std::atomic<bool> plane_made_[16] = {};
+    std::mutex plane_locks_[16];  // held while its plane is made
+    std::thread plane_maker_;     // Config::vertex_planes
+    Plane& plane(uint32_t attribute) { return plane_made_[attribute].load(std::memory_order_acquire) ? planes_[attribute] : make_plane(attribute); }
+    Plane& make_plane(uint32_t attribute, bool ahead = false);
+    static void touch_pages(const uint8_t* at, size_t bytes) {
+        for (size_t i = 0; i < bytes; i += 4096) (void)static_cast<const volatile uint8_t*>(at)[i];
+    }
     uint32_t arena_vertices_ = 0;  // the arena's size, by the GPU's memory (create_draw_objects)
     std::map<uint32_t, uint32_t> arena_free_;  // first vertex → vertices, merged with neighbours
     // Vertices given back while this submission is recorded: its slot's at
@@ -1124,7 +1134,7 @@ private:
     std::vector<std::pair<uint32_t, uint32_t>> arena_freed_;
     uint32_t arena_used_ = 0;
     // arena_free_, arena_used_ and the arena's peak: arena_alloc may come from
-    // another thread than the rest (prepare_threads).
+    // another thread than the rest (make_threaded).
     std::mutex arena_lock_;
     uint32_t slot_vertices_ = 0;
     void arena_release(uint32_t first, uint32_t vertices);
@@ -1770,6 +1780,17 @@ bool VulkanRenderer::init(const Config& config, std::string* error) {
     submit();
     start_library();
     start_builder();
+    // Now, not at the first draw that wants each: GBTGhoulies' first frames
+    // made 14 of them, each a GPU allocation and its pages touched (a 34 ms
+    // frame). On a thread: the start waited 0.6 s for all sixteen here.
+    if (config_.vertex_planes) {
+        try {
+            plane_maker_ = std::thread([this, wanted = config_.vertex_planes] {
+                for (uint32_t a = 0; a < 16; ++a)
+                    if (wanted >> a & 1) make_plane(a, true);
+            });
+        } catch (const std::system_error&) {}  // no thread to be had: each is made when it is wanted
+    }
     return true;
 }
 
@@ -1778,6 +1799,7 @@ void VulkanRenderer::destroy() {
     g_save_at_exit.compare_exchange_strong(self, nullptr);
     bool keep_device = false;
     if (device_) {
+        if (plane_maker_.joinable()) plane_maker_.join();
         stop_library();
         stop_builder();
         vkDeviceWaitIdle(device_);
@@ -1848,6 +1870,7 @@ void VulkanRenderer::destroy() {
         if (early_signal_) vkDestroySemaphore(device_, early_signal_, nullptr), early_signal_ = VK_NULL_HANDLE;
         if (times_) vkDestroyQueryPool(device_, times_, nullptr), times_ = VK_NULL_HANDLE;
         for (Plane& p : planes_) {
+            if (p.toucher.joinable()) p.toucher.join();
             if (p.buffer) vkDestroyBuffer(device_, p.buffer, nullptr);
             if (p.memory) vkFreeMemory(device_, p.memory, nullptr);
         }
@@ -4470,19 +4493,16 @@ void VulkanRenderer::create_draw_objects() {
         }
     }
     use_slot(0);
-    // With memory to spare every attribute's plane is made now, not at the
-    // first draw that wants it: GBTGhoulies' first frames made 14 of them,
-    // each a GPU allocation and its pages touched (a 34 ms frame).
-    if (device_memory >= kLargeArenaMemory)
-        for (uint32_t a = 0; a < 16; ++a) plane(a);
 }
 
 // An attribute's plane, made when first wanted: device-local memory the
 // CPU can write where the GPU has it (integrated GPUs, Apple's, the
 // Raspberry Pi's, resizable BAR), else host memory, which the GPU reads as
 // it reads the ring.
-VulkanRenderer::Plane& VulkanRenderer::make_plane(uint32_t attribute) {
+VulkanRenderer::Plane& VulkanRenderer::make_plane(uint32_t attribute, bool ahead) {
+    std::unique_lock<std::mutex> hold(plane_locks_[attribute]);
     Plane& p = planes_[attribute];
+    if (plane_made_[attribute].load(std::memory_order_relaxed)) return p;  // by the other thread meanwhile
     const VkDeviceSize bytes = VkDeviceSize(arena_vertices_ + kSlots * kSlotVertices) * 16;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = bytes;
@@ -4506,17 +4526,29 @@ VulkanRenderer::Plane& VulkanRenderer::make_plane(uint32_t attribute) {
     // out: then host memory.)
     VkResult made = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (type != UINT32_MAX) alloc.memoryTypeIndex = type, made = vkAllocateMemory(device_, &alloc, nullptr, &p.memory);
-    if (made != VK_SUCCESS) {
-        check(allocate(req, visible, &p.memory), "vkAllocateMemory");
+    if (made != VK_SUCCESS) made = allocate(req, visible, &p.memory);
+    if (ahead && no_memory(made)) {  // no draw wants it yet: asked for again when one does
+        vkDestroyBuffer(device_, p.buffer, nullptr);
+        p.buffer = VK_NULL_HANDLE, p.memory = VK_NULL_HANDLE;
+        return p;
     }
+    check(made, "vkAllocateMemory");
     check(vkBindBufferMemory(device_, p.buffer, p.memory, 0), "vkBindBufferMemory");
     void* mapped = nullptr;
     check(vkMapMemory(device_, p.memory, 0, bytes, 0, &mapped), "vkMapMemory");
     p.mapped = static_cast<uint8_t*>(mapped);
-    // Its pages touched now, not as the vertices go in (a fault for each
-    // page then, mid-frame).
-    std::memset(p.mapped, 0, size_t(bytes));
-    ++counts_.planes;
+    // Its pages touched ahead of the vertices (a fault for each page as they
+    // go in, else, mid-frame), on a thread. Read, not written: vertices are
+    // going in meanwhile. (Those made ahead are read by the thread that
+    // makes them.)
+    if (!ahead) {
+        try {
+            p.toucher = std::thread(touch_pages, p.mapped, size_t(bytes));
+        } catch (const std::system_error&) {}  // no thread to be had: a fault for each page, then
+    }
+    plane_made_[attribute].store(true, std::memory_order_release);
+    hold.unlock();
+    if (ahead) touch_pages(p.mapped, size_t(bytes));
     return p;
 }
 

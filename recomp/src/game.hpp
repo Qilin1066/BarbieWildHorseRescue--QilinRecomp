@@ -139,6 +139,7 @@ inline const std::vector<Replaced> kNative = {
     {0x0EF4E4, "XAPI swapping two descriptor-table words with interrupts off (sgdt; cli; xchg; sti): the runtime has no descriptor table"},
     {0x150018, "OutputDebugStringA: int 0x2D, the kernel debugger's print service; the runtime prints the string"},
     {0x115580, "the engine's cache flush (wbinvd; ret): nothing to flush"},
+    {0x0F6010, "the engine measuring the processor's clock rate, half a second of waiting at every start: the runtime knows it"},
 };
 // A library's own data section holding tables of its functions, and the
 // range those point into ("" for none).
@@ -241,6 +242,7 @@ inline const std::vector<RuntimeAddress> kRuntimeAddresses = {
     {"XAPI kernel patch", 0x0EBDEC},    // game_native.cpp
     {"engine cache flush", 0x115580},   // game_native.cpp
     {"OutputDebugStringA", 0x150018},   // game_native.cpp
+    {"clock rate measured", 0x0F6010},  // game_native.cpp
     {"XInitDevices jump", 0x20421F},    // xinput.cpp: a jump to XInitDevices, which the engine calls
     {"projection built", 0xF2E60},      // game_hooks.cpp: after_return
     {"package begins", 0x321C0},        // game_hooks.cpp: before_entry
@@ -297,6 +299,7 @@ inline const std::vector<PinnedOnly> kRuntimePinned = {
     {"dsound.cpp: DirectSound's tables, vtables and globals",
      {0x1C0F18, 0x1C0F4C, 0x1C0F88, 0x1C0FB4, 0x1C110C, 0x1C125C, 0x1C1260, 0x1C1914, 0x20B87C, 0x229EFC, 0x229F0C}},
     {"game_hooks.cpp: the language call's return address", {0x0E9BD3}},
+    {"game_native.cpp: the processor's clock rate as the engine keeps it", {0x28F928}},
 };
 
 // Every address with an anchor: the code addresses above and the runtime's.

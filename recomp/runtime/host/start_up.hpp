@@ -35,6 +35,7 @@ void log_settings(const platform::Settings& s);
 // counted here and the run ends as with the window's close button.
 void catch_quit_requests(bool window);
 bool quit_asked();
+void ask_quit();  // the same from the runtime itself: at the next frame, in order
 
 // Windows: signing out, restarting and shutting down, which the system tells a
 // program that has windows by a message to them and not through its console,

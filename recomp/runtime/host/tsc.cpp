@@ -12,7 +12,6 @@
 namespace qilin::host {
 
 namespace {
-constexpr uint64_t kTscHz = 733333333;  // the console's processor clock
 // Pause transitions and effective counter readings share one clock snapshot.
 std::mutex g_lock;
 std::atomic<bool> g_paused{false};

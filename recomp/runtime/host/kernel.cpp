@@ -1017,7 +1017,7 @@ void ke_raise_irql_to_dpc_level(rt::Context& c) {
 // each read costs at least one ACPI tick. Samples advance strictly (some
 // titles expect it): two host reads inside one ACPI tick wait, a bounded
 // time, for its next tick. (From The Simpsons: Road Rage.)
-constexpr uint64_t kPerformanceHz = 3375000, kTscHz = 733333333;
+constexpr uint64_t kPerformanceHz = 3375000;
 constexpr std::chrono::nanoseconds kPerformanceCounterCost{300};
 uint64_t performance_counter_ticks() {
     const uint64_t t = tsc_now();

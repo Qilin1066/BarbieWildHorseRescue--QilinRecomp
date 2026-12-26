@@ -40,6 +40,10 @@ struct Config {
     // of textures and samplers, made in pools of an eighth of it (16 to
     // 1024); small for the tests, so the map is emptied and its sets reused.
     uint32_t descriptor_sets = 8192;
+    // The vertex attributes whose planes are made ahead, on a thread of their
+    // own (attribute n for bit n): those the game is known to draw with. The
+    // others are made at the first draw that has them.
+    uint32_t vertex_planes = 0;
 
     // A window to show frames in; without one (create empty) frames are
     // only kept, to read back. The renderer stays free of any windowing
@@ -422,11 +426,6 @@ public:
     };
     virtual Refusals refusals() const = 0;
 
-    // For make_threaded, before its render thread starts: from then on
-    // arena_alloc and arena_attribute may be called on one thread while
-    // everything else runs on another (the arena's bookkeeping under a lock,
-    // every attribute's plane made now).
-    virtual void prepare_threads() {}
     // Returns once every overlay callback of the frames presented so far has
     // run: what it draws from (the menu's draw data) can change after that.
     // At once where presenting happens in the call itself.

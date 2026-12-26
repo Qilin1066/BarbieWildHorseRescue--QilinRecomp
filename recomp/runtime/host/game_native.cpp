@@ -19,6 +19,18 @@ void xapi_patch_kernel(rt::Context& c) { ret(c, c.eax, 0); }
 // 0x115580, the engine: wbinvd; ret. Nothing to flush.
 void flush_caches(rt::Context& c) { ret(c, c.eax, 0); }
 
+// 0x0F6010, the engine's timer set up: counts the time-stamp counter for half
+// a second of QueryPerformanceCounter's time, busily, and keeps the ticks a
+// second (64 bits at 0x28F928), which every step of the game is timed by.
+// Here both read one counter of kTscHz: the half second is spared.
+constexpr uint32_t kClockRate = 0x28F928;
+void measure_clock_rate(rt::Context& c) {
+    const rt::Mem m{c.mem, c.mem_size};
+    rt::st32(m, kClockRate, uint32_t(kTscHz), 0);
+    rt::st32(m, kClockRate + 4, uint32_t(kTscHz >> 32), 0);
+    ret(c, c.eax, 0);
+}
+
 // 0x150018, VOID OutputDebugStringA(LPCSTR): XAPI hands the string to the
 // kernel debugger (int 0x2D). The runtime prints it.
 void output_debug_string_a(rt::Context& c) {
@@ -40,6 +52,7 @@ void register_game_natives() {
     register_hle(build_address("XAPI kernel patch"), "XAPI's kernel patch", xapi_patch_kernel);
     register_hle(build_address("engine cache flush"), "the engine's cache flush", flush_caches);
     register_hle(build_address("OutputDebugStringA"), "OutputDebugStringA", output_debug_string_a);
+    register_hle(build_address("clock rate measured"), "the engine's measuring of the clock rate", measure_clock_rate);
     // The German loading screen (the game asks for it when its language is
     // German, which the settings can choose: game_hooks.cpp) is on European
     // discs only; the US one stands in.
