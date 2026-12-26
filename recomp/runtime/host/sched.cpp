@@ -159,7 +159,8 @@ struct Thread {
 
 struct State {
     std::mutex mu;
-    FineCondition clock_cv;  // (the clock's waits are a millisecond long at most: fine_condition.hpp)
+    FineCondition clock_cv;  // (the clock's waits are a millisecond long while a thread runs: fine_condition.hpp)
+    std::atomic<uint64_t> clock_looks{0};  // how often the clock thread woke
     Clock::time_point clock_until = Clock::time_point::min();  // what the clock thread waits for (min while it doesn't)
     std::vector<std::unique_ptr<Thread>> threads;
     Thread* current = nullptr;   // holding the processor
@@ -242,6 +243,8 @@ Thread* best_ready() {
     return nullptr;
 }
 
+void ticks_go_on();
+
 // Gives the processor to `t` (ready): the KPCR's thread fields become its.
 void run(Thread* t) {
     auto& q = s().ready[t->priority];
@@ -258,6 +261,7 @@ void run(Thread* t) {
     s().quantum_end = clock::now() + (t->quantum_left > Clock::duration::zero() ? t->quantum_left : kQuantum);
     t->quantum_left = {};
     note_due(s().quantum_end);
+    if (!clock::is_virtual()) ticks_go_on();
     t->cv.notify_one();
 }
 
@@ -622,8 +626,26 @@ Clock::time_point next_wait_or_timer() {
     return next;
 }
 
+//
+// With no thread on the processor nobody reads KeTickCount, and no quantum
+// runs: the clock sleeps until the next wait's end or timer (a tenth of a
+// second at most, so that a computer's sleep still shows), and run() has the
+// ticks go on. A game that keeps its frame rate with time to spare waits
+// most of each frame, and a thousand wakes a second kept a handheld's or a
+// laptop's processor from resting then.
 Clock::time_point next_clock_deadline() {
+    if (!clock::is_virtual() && !s().current) return std::min(s().next_ms + std::chrono::milliseconds(100), next_wait_or_timer());
     return std::min(s().next_ms + std::chrono::milliseconds(1), next_wait_or_timer());
+}
+
+// A thread has the processor after none had: KeTickCount as it is now, and
+// the clock's thread back at its ticks if it sleeps past the next one.
+void ticks_go_on() {
+    if (const Clock::time_point now = clock::now(); now >= s().next_ms + std::chrono::milliseconds(1)) {
+        s().next_ms = now - (now - s().next_ms) % std::chrono::milliseconds(1);
+        write_tick_count(now);
+    }
+    if (next_clock_deadline() < s().clock_until) s().clock_cv.notify_one();
 }
 
 // Virtual time: when preempt() next has work (see g_due).
@@ -693,6 +715,7 @@ void clock_thread() {
         s().clock_cv.wait_until(lk, s().clock_until);
         s().clock_until = Clock::time_point::min();
         const Clock::time_point now = clock::now();
+        s().clock_looks.fetch_add(1, std::memory_order_relaxed);
         process_time(lk, now);
         watch_frames(now);
     }
@@ -1686,6 +1709,8 @@ void init_main(rt::Context& c, uint32_t kthread, GuestCall call) {
 bool started() { return s().main != nullptr; }
 bool on_main_thread() { return !started() || std::this_thread::get_id() == s().main_host; }
 
+uint64_t clock_looks() { return s().clock_looks.load(std::memory_order_relaxed); }
+
 void sleep_until(Clock::time_point t) {
     if (!t_self || !started()) {
         std::this_thread::sleep_until(t);
@@ -1757,7 +1782,7 @@ Blocking::Blocking() {
     me->blocked = true;
     s().current = nullptr;
     dispatch();
-    s().clock_cv.notify_one();
+    wake_clock();
     released_ = true;
     g_contention.released.fetch_add(1, std::memory_order_relaxed);
 }

@@ -266,6 +266,26 @@ int main() {
     CHECK(written == "new savenew ");
     CHECK(kept == "old");
 
+    // The clock's thread rests while no guest thread has the processor, not a
+    // look each millisecond; KeTickCount is right as soon as one has it again,
+    // and goes on.
+    {
+        const uint32_t ticks = g.alloc(4);
+        host::sched::set_data_export(156, ticks);  // KeTickCount
+        const auto now = [] { return std::chrono::steady_clock::now(); };
+        host::sched::sleep_until(now() + std::chrono::milliseconds(30));
+        const uint32_t first = g.u32(ticks);
+        const auto from = now();
+        const uint64_t looks = host::sched::clock_looks();
+        host::sched::sleep_until(from + std::chrono::milliseconds(400));
+        const uint64_t looked = host::sched::clock_looks() - looks;
+        CHECK(looked >= 1 && looked <= 30);  // (400 before)
+        CHECK(g.u32(ticks) - first >= 399);
+        const uint32_t held = g.u32(ticks);
+        for (int k = 0; k < 1000 && g.u32(ticks) - held < 20; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(g.u32(ticks) - held >= 20);  // this thread has the processor: the ticks go on by themselves
+    }
+
     fs::remove_all(root, ec);
     if (!failures) std::printf("sched blocking tests passed\n");
     std::fflush(nullptr);

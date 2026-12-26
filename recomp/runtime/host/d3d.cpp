@@ -699,6 +699,7 @@ void frame_pacing(rt::Context& c, Device& d) {
     debug_memory(c, d);
     using Rate = platform::Settings::FrameRate;
     using Clock = std::chrono::steady_clock;
+    host::sched::spare_processor(d.frame_rate != Rate::Original);
     if (d.frame_rate == Rate::Original) {
         const uint32_t target = std::max(d.vblanks + d.interval, vblanks_elapsed(d) + 1);
         // The thread blocks until then, as on the console: other guest threads run.

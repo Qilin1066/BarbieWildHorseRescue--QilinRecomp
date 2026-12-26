@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Windows: less work for the processor before each picture. The game watched the clock for the last 2 thousandths of a second, an eighth of the time at 60 pictures a second; now only for as long as this computer needs to be on time. (The original frame rate keeps the whole of it.)
+- Laptops and handhelds: while the game waits for its next picture the processor can rest. A clock woke it a thousand times a second.
 - When the graphics driver stops or is updated while you play, the game waits for the graphics card and goes on where it was. It ended, and what wasn't saved was lost. (Not on a Mac or iPad.)
 - A save that can't be written (a full drive, a folder that can't be written to) is told on the screen, with the reason and what to do.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.

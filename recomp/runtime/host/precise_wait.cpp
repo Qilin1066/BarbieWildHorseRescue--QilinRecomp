@@ -3,6 +3,8 @@
 #include "sched.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +36,12 @@ struct WaitTimer {
 
 namespace qilin::host::sched {
 
+namespace {
+std::atomic<bool> g_spare{false};
+}
+
+void spare_processor(bool spare) { g_spare.store(spare, std::memory_order_relaxed); }
+
 std::chrono::microseconds next_spin(std::chrono::microseconds was, std::chrono::microseconds late, std::chrono::microseconds least) {
     const auto need = std::clamp(2 * late, least, std::chrono::microseconds(2000));
     return need > was ? need : was - (was - need) / 16;
@@ -49,20 +57,28 @@ void precise_wait_until(Clock::time_point t) {
     // timer's short waits still ended up to 1.7 ms late in GBTGhoulies' self
     // test.
 #if defined(_WIN32)
-    constexpr auto kSpin = milliseconds(2);
-    if (const auto left = t - kSpin - Clock::now(); left > Clock::duration::zero()) {
+    // Following its lateness instead, when the processor is to be spared: on a
+    // computer busy with other programs that was half as long in GBTGhoulies,
+    // and frames ended as punctually. (From the 2 ms each time that begins.)
+    constexpr microseconds kSpin{2000};
+    static thread_local microseconds spared = kSpin;
+    const bool spare = g_spare.load(std::memory_order_relaxed);
+    if (!spare) spared = kSpin;
+    const microseconds spin = spared;
+    if (const auto left = t - spin - Clock::now(); left > Clock::duration::zero()) {
         static thread_local WaitTimer timer;
         LARGE_INTEGER due;
         due.QuadPart = -std::max<long long>(1, duration_cast<nanoseconds>(left).count() / 100);  // relative, 100 ns units
         if (!timer.handle || !SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) ||
             WaitForSingleObject(timer.handle, INFINITE) != WAIT_OBJECT_0)
-            std::this_thread::sleep_until(t - kSpin);
+            std::this_thread::sleep_until(t - spin);
+        if (spare) spared = next_spin(spin, duration_cast<microseconds>(Clock::now() - (t - spin)), microseconds(300));
     }
     // The spin keeps the processor, at a raised priority, rather than
     // yielding it at each look at the clock: on a machine busy with other
     // programs a yielded thread got no boost back, and waited for its turn
     // for up to 2.8 s (the system's rescue of starved threads comes after
-    // about 4 s). At most kSpin of it.
+    // about 4 s). At most 2 ms of it.
     if (Clock::now() < t) {
         const HANDLE self = GetCurrentThread();
         const int was = GetThreadPriority(self);

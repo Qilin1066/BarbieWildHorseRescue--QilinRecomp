@@ -55,6 +55,11 @@ void precise_wait_until(Clock::time_point t);
 // How long before a wait's end its sleep is to end next, the rest spent looking at the clock: twice what the last one ended
 // late, `least` to 2 ms. One that ends later counts at once, and is forgotten over some 16 waits. In precise_wait.cpp.
 std::chrono::microseconds next_spin(std::chrono::microseconds was, std::chrono::microseconds late, std::chrono::microseconds least);
+// Windows: that spin follows the timer's lateness, as it does elsewhere,
+// rather than being 2 ms whatever happens: always but with the console's own
+// frame rate (frame_pacing). A timer suddenly later than it has been ends
+// that one frame late.
+void spare_processor(bool spare);
 // Windows: the process at above-normal priority (QILIN_PRIORITY=normal
 // leaves it), so a busy machine's other programs (a build, say) don't take
 // the processor from the game's threads for seconds: in GBTGhoulies' self
@@ -156,6 +161,9 @@ bool signal_event_handle(uint32_t handle);
 // A user-mode APC for the calling guest thread (an I/O completion routine),
 // run the next time it waits alertably: as NtQueueApcThread on itself.
 void queue_apc_self(uint32_t routine, uint32_t context, uint32_t arg1, uint32_t arg2);
+
+// How often the clock's thread has woken (tests).
+uint64_t clock_looks();
 
 // The interrupt clock: 100 ns since the runtime started.
 uint64_t interrupt_time();
