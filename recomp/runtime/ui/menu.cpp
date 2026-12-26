@@ -17,6 +17,7 @@
 
 #include "audio_out.hpp"
 #include "file_worker.hpp"
+#include "device_lost.hpp"
 #include "gfx.hpp"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
@@ -87,7 +88,9 @@ VkFormat g_format = VK_FORMAT_UNDEFINED;  // the window's, which ImGui's pipelin
 ImGui_ImplVulkan_PipelineInfo g_main_pipeline{};  // as given at the start, made again for a new format
 
 void check_vk(VkResult r) {
-    if (r != VK_SUCCESS) std::fprintf(stderr, "qilin: Vulkan error %d in the settings menu\n", int(r));
+    if (r == VK_SUCCESS) return;
+    std::fprintf(stderr, "qilin: Vulkan error %d in the settings menu\n", int(r));
+    gfx::overlay_failed(int(r));
 }
 
 #if defined(__ANDROID__)
@@ -166,6 +169,14 @@ Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings
     // (which can be a virtual pad, or a wheel's base).
     ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
     sdl_backend_ = true;
+    if (!start_drawing(o)) return;
+    ok_ = true;
+    if (input_) input_->set_chord_filter([this](uint32_t id, unsigned physical) { return game_buttons(id, physical); });
+    // (Only the first time: it lay over the picture at every start.)
+    if (std::exchange(s_.first_start, false)) hint_until_ = SDL_GetTicks() + 10000;
+}
+
+bool Menu::start_drawing(const gfx::Overlay& o) {
     g_format = VkFormat(o.format);
     ImGui_ImplVulkan_InitInfo info{};
     info.ApiVersion = VK_API_VERSION_1_3;
@@ -184,12 +195,38 @@ Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings
     info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &g_format;
     info.CheckVkResultFn = check_vk;
     g_main_pipeline = info.PipelineInfoMain;
-    if (!ImGui_ImplVulkan_Init(&info)) return;
-    vulkan_backend_ = true;
-    ok_ = true;
-    if (input_) input_->set_chord_filter([this](uint32_t id, unsigned physical) { return game_buttons(id, physical); });
-    // (Only the first time: it lay over the picture at every start.)
-    if (std::exchange(s_.first_start, false)) hint_until_ = SDL_GetTicks() + 10000;
+    vulkan_backend_ = ImGui_ImplVulkan_Init(&info);
+    return vulkan_backend_;
+}
+
+// ImGui's textures are made again from its own copy of their texels: its
+// backend marks them as wanted as it lets them go.
+void Menu::let_go() {
+    if (!ok_ || gone_) return;
+    renderer_.set_overlay({});
+    renderer_.finish_overlay();
+    drawing_ = textures_waiting_ = false;
+    if (vulkan_backend_) ImGui_ImplVulkan_Shutdown();
+    vulkan_backend_ = false;
+    gone_ = true;
+}
+bool Menu::take_up() {
+    gfx::Overlay o;
+    if (!gone_ || !renderer_.overlay(o) || !start_drawing(o)) return false;
+    gone_ = false;
+    return true;
+}
+void Menu::card_back(bool another) {
+    const char* const said = another ? "The graphics card stopped or is gone: another one draws now, and the game goes on where it was."
+                                     : "The graphics card stopped and was started again: the game goes on where it was. If it happens often, update its driver.";
+#if !defined(__ANDROID__) && !defined(QILIN_IOS)
+    if (ok_ && !open_ && s_.pause_asleep) {
+        toggle();
+        pause_why_ = said;
+        return;
+    }
+#endif
+    banner(said);
 }
 
 Menu::~Menu() {
@@ -427,7 +464,7 @@ void Menu::tick() {
         s_.fullscreen = full;
         if (!open_) save();
     }
-    if (!ok_) return;
+    if (!ok_ || gone_) return;
     for (std::string& said : platform::file_writes().take_notes()) banner(std::move(said));
     if (std::exchange(screenshot_wanted_, false)) save_screenshot();
     // The game paused by itself, under this menu, as the player has asked:

@@ -147,6 +147,15 @@ AMD FidelityFX Super Resolution 3.1.6's temporal upscaler (`third_party/fsr3`, M
 - **Three submissions in flight** (`QILIN_GPU_SLOTS=2` for two): with two the render thread waited for the GPU's last frame and the GPU then idled until the next submit. `QILIN_GPU_STATS=1` adds the GPU's busy time a frame by timestamps.
 - On by default on Windows and Linux; off on Apple's systems (the window's calls belong on the main thread there; the iPad included). `QILIN_RENDER_THREAD=0` turns it off, `=1` on. The renderer tests run again through it (`qilin_gfx_tests_threaded`). On Windows the process runs at above-normal priority (`QILIN_PRIORITY=normal` keeps it normal) and the render thread above that.
 
+## A lost device
+`VK_ERROR_DEVICE_LOST` (the driver updated or reset, a frame that ran into Windows' time limit, a card pulled out) no longer ends a run with the render thread (from GBTGhoulies). Most Vulkan calls have no way to say so (`vkAllocateMemory`, `vkMapMemory`, `vkCreate…`): when one fails, the device is asked, by the status of a fence that is never submitted. The call that meets it throws `DeviceLost` (`gfx/device_lost.hpp`) on threads that catch it. `ThreadedRenderer` keeps the reason, passes over what is queued and answers the game's side without a renderer: reads are black, `arena_alloc` has no room. At the next `Swap`, picture of a movie or frame of the open menu `graphics_anew` (`d3d.cpp`) holds the game's time and sound and makes another renderer (`Renderer::renew`), once a second: ten times on the same card, then on any that isn't a software renderer, 90 times in all.
+
+- **Made again when next drawn:** textures and vertices, from the console's memory (texture packs from their files), and with the vertices their copies in the graphics card's own memory. Pipelines come from the driver's cache file and the pipeline library, the menu's font and pictures from ImGui's own copy.
+- **Kept:** the ids of render and depth targets, the front and back buffers' numbers, the settings, the frame count.
+- **Not brought back:** what was drawn, in the frame buffers and the targets. They are black until the game draws them again, so a picture it draws only once (a frame copied behind a menu) stays black until it does so again. FSR 3 and frame generation begin their history afresh.
+- **The run still ends,** with the reason, at the third loss in two minutes, after 90 tries, at a loss met while the first renderer is made, and at any loss without the render thread (Apple's systems, or `QILIN_RENDER_THREAD=0`).
+- `QILIN_LOSE_DEVICE=FRAME[,FRAME...]` pretends a loss as these frames are presented (counted over the whole run, presents of the open menu too).
+
 ## The draw path
 What `d3d.cpp` does for each draw before the renderer sees it, made cheaper as GBTGhoulies made its own (after its 0.51.0):
 

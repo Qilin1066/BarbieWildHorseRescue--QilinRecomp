@@ -26,6 +26,7 @@ union SDL_Event;
 
 namespace qilin::gfx {
 class Renderer;
+struct Overlay;
 }
 namespace qilin::platform {
 class Window;
@@ -68,6 +69,15 @@ public:
     // The computer slept in the middle of the game: this menu opens, unless
     // the settings say not to.
     void computer_slept();
+    // A renderer was made in a lost one's place (gfx::Renderer::renew). Before
+    // it, on the lost device still: what the menu has there is given up, and
+    // it draws nothing. After it, once the window has shown a frame: made
+    // again; false where it can't be yet. Then said to the player, the game
+    // paused as after the computer's sleep.
+    void let_go();
+    bool take_up();
+    bool let_go_of() const { return gone_; }
+    void card_back(bool another);
     // F9 was pressed since the last call: a capture of the next frames is wanted.
     bool take_capture() { return std::exchange(capture_frames_, false); }
     // Reload (texture packs) was pressed since the last call: the load folder is read again.
@@ -106,6 +116,8 @@ private:
     void changed();
     bool confirmed_button(const char* label, const char* what, const char* yes);
 
+    bool start_drawing(const gfx::Overlay& o);  // ImGui's part on the renderer's device
+    bool gone_ = false;                         // let_go: until take_up
     platform::Window& window_;
     gfx::Renderer& renderer_;
     platform::Settings& s_;
