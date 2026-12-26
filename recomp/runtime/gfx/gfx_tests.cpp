@@ -1054,6 +1054,7 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     cfg.width = 64;
     cfg.height = 48;
     cfg.validation = true;  // if the layers are installed
+    cfg.vertex_planes = 1u << 14;  // one no test draws with: made ahead all the same
     cfg.descriptor_sets = 32;  // a small pool, so the regressions roll over
     std::string error;
     auto r = gfx::Renderer::create(cfg, &error);

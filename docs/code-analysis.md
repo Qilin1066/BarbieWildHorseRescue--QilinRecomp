@@ -59,6 +59,7 @@ The same hand-written assembly as the sister game's C runtime, at other addresse
 | `0x0EF4E4` | the descriptor-table swap itself (`sgdt`, `cli`, `xchg`, a far jump) | not registered: reached only through the above; stops, named, if anything else calls it |
 | `0x150018` | `OutputDebugStringA` (`int 0x2D`) | prints the string |
 | `0x115580` | the engine's `wbinvd; ret` | does nothing |
+| `0x0F6010` | the engine counts `rdtsc` for half a second of `QueryPerformanceCounter`'s time, busily, and keeps the ticks a second at `0x28F928` | writes 733,333,333 there, the rate of the one counter both read here: the start is half a second shorter |
 
 `rdtsc` (XAPI's `QueryPerformanceCounter` at `0x14FFF7`, the engine's timers at `0x0F6026`–`0x0F60F4`) is lifted and reads the runtime's 733 MHz counter.
 

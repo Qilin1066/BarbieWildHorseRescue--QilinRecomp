@@ -925,6 +925,7 @@ void create_device(rt::Context& c) {
     if (d->config.settings) gc.card = d->config.settings->graphics_card;
     gc.pipeline_cache = d->config.pipeline_cache;
     gc.background_thread = host::sched::run_behind;
+    gc.vertex_planes = 0x23F;  // 0 to 5 and 9: what the menus, the stables and the yard are drawn with
     if (platform::Window* w = d->config.window) {
         gc.surface.instance_extensions = w->vulkan_instance_extensions();
         gc.surface.loader = w->vulkan_loader();

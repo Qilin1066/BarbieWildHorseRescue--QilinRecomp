@@ -11,9 +11,9 @@
 // something the renderer has to look at (reading pixels back, the counts)
 // wait until the queue is empty and the render thread idle, then call the
 // renderer on this thread, so the renderer never runs on two threads at once
-// (the vertex arena excepted: prepare_threads). Ids for textures and targets
-// are this side's own, given at once, and the render thread keeps what each
-// became.
+// (the vertex arena excepted: its bookkeeping and its planes have locks). Ids
+// for textures and targets are this side's own, given at once, and the render
+// thread keeps what each became.
 //
 // The game's thread runs at most one frame ahead: a present waits until the
 // one before it is done.
@@ -147,7 +147,6 @@ struct Batch {
 class ThreadedRenderer final : public Renderer {
 public:
     explicit ThreadedRenderer(std::unique_ptr<Renderer> inner) : r_(std::move(inner)) {
-        r_->prepare_threads();
         buffers_ = r_->config().back_buffers + 1;
         device_name_ = r_->device_name(), cards_ = r_->cards();
         takes_blocks_ = r_->takes_blocks(), wide_lines_ = r_->wide_lines(), packs_depth_ = r_->packs_depth();
@@ -324,7 +323,7 @@ public:
     }
 
     // The arena's allocations are the renderer's own, under its lock
-    // (prepare_threads); a free goes in order with the draws, as the
+    // and whichever thread wants a plane first makes it; a free goes in order with the draws, as the
     // renderer frees after what was recorded before it.
     bool arena_alloc(uint32_t vertices, uint32_t* first) override { return r_->arena_alloc(vertices, first); }
     float* arena_attribute(uint32_t attribute, uint32_t first) override { return r_->arena_attribute(attribute, first); }
