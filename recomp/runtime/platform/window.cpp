@@ -3,6 +3,8 @@
 #include "file_store.hpp"
 #include "file_worker.hpp"
 #include "input.hpp"
+#include "power_saving.hpp"
+#include "screen_rest.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -554,6 +556,11 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         }
     }
     tell_left();
+#if defined(__ANDROID__)
+    static uint64_t next_look = 0;
+    if (const uint64_t now = SDL_GetTicks(); now >= next_look) next_look = now + 5000, saves_power_ = platform::saves_power();
+#endif
+    rest_screen(waiting_);  // (the open menu: the game waits, and the screen may go off)
     if (input) input->keep_rumbling();
 #if !defined(QILIN_IOS)
     // (SDL hides it only over this window.)

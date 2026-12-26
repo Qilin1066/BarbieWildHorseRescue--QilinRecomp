@@ -71,6 +71,15 @@ struct Settings {
     // as many as the computer draws (capped at the refresh rate with vsync).
     enum class FrameRate : uint8_t { Original, Sixty, Display, Unlimited } frame_rate = FrameRate::Display;
     uint32_t frame_limit = 0;          // with Display and Unlimited, no more frames a second than this, 30-1000; 0: no limit
+    // The rate while a phone saves its battery (power_saving.hpp): no more than 60 pictures a second.
+    static constexpr FrameRate saving_rate(FrameRate chosen, uint32_t limit) {
+        return chosen == FrameRate::Original || (chosen != FrameRate::Sixty && limit && limit <= 60) ? chosen : FrameRate::Sixty;
+    }
+    // The pictures a second a phone's screen is asked to follow (picture_rate.hpp), twice as many with one put between each
+    // two (FSR 3's frame generation); 0: no wish.
+    static constexpr int picture_rate(FrameRate rate, uint32_t limit, bool generated) {
+        return (generated ? 2 : 1) * (rate == FrameRate::Original || rate == FrameRate::Sixty ? 60 : int(limit));
+    }
     // With vsync, one frame at most waiting for the display (fewer swapchain
     // images): the least lag, a little less slack for a GPU near its limit.
     bool low_latency = true;
