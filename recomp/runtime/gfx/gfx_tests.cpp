@@ -153,6 +153,7 @@ void kept_on_the_card(bool threaded) {
         r->set_picture(upscaled);
         std::vector<float> before = vsu;
         gfx::Renderer::SceneEnd end;
+        end.elapsed_ms = 1000.0f / 60.0f;  // Compare the same temporal history even when draws take longer.
         end.camera = true, end.reproject[0] = end.reproject[5] = end.reproject[10] = end.reproject[15] = 1;
         d.depth_test = d.depth_write = true;
         d.vs_uniforms_before = before.data();
@@ -178,7 +179,10 @@ void kept_on_the_card(bool threaded) {
     const auto here = pictures(Card::Used), there = pictures(Card::Off), full = pictures(Card::Full);
     CHECK(here.size() == 16 && there.size() == 16 && full.size() == 16);
     for (size_t i = 0; i < std::min({here.size(), there.size(), full.size()}); ++i) {
-        CHECK(here[i].rgba == there[i].rgba && here[i].rgba == full[i].rgba);
+        const bool same = here[i].rgba == there[i].rgba && here[i].rgba == full[i].rgba;
+        if (!same) std::fprintf(stderr, "kept vertices: frame %zu differs (copies off: %d, copies full: %d)\n",
+                                i, int(here[i].rgba != there[i].rgba), int(here[i].rgba != full[i].rgba));
+        CHECK(same);
         CHECK(std::ranges::count_if(here[i].rgba, [](uint8_t v) { return v != 0 && v != 255; }) > 10000);  // (something is drawn)
     }
     if (copies) std::printf("kept vertices in the graphics card's own memory, %llu runs copied: the same pictures as without\n", static_cast<unsigned long long>(copies));
