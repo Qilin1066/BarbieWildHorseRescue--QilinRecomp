@@ -710,7 +710,7 @@ private:
             {
                 std::lock_guard<std::mutex> hold(m_);
                 costs_.pipelines += k.pipelines, costs_.textures += k.textures;
-                costs_.pipeline_ms += k.pipeline_ms, costs_.texture_ms += k.texture_ms;
+                costs_.pipeline_ms += k.pipeline_ms, costs_.texture_ms += k.texture_ms, costs_.card_wait_ms += k.card_wait_ms;
                 if (posted) posted_ = *posted;
                 presents_done_ += presents;
                 texels_waiting_ -= texels;

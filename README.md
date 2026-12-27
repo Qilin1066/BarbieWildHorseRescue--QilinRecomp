@@ -33,6 +33,8 @@ Another release is recognised by its certificate (title ID and game regions), bu
 
 The settings are in the game's own menu (F1 or Esc; on a controller, Back and Start together).
 
+Something wrong? [Troubleshooting](docs/troubleshooting.md) says what the messages mean and what helps.
+
 In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
 
 ### Picture

@@ -70,6 +70,7 @@
 #include "window.hpp"
 #include "input.hpp"
 #include "file_worker.hpp"
+#include "held_back.hpp"
 #include "menu.hpp"
 #include "path.hpp"
 #include "profiler.hpp"
@@ -153,6 +154,8 @@ struct Device {
     // whatever the rate (see frame_pacing).
     platform::Settings::FrameRate frame_rate = platform::Settings::FrameRate::Original;
     uint32_t frame_limit = 0;                            // the settings': frames a second at most, 0 for none
+    ui::HeldBackWatch held_back;  // what holds the frame rate back, for the counter (long_frames)
+    double paced_ms = 0;          // the last frame's wait for its time (frame_pacing)
     bool saves_power = false;                            // the phone saves its battery, as last looked at (Window::saves_power)
     std::chrono::steady_clock::time_point next_frame{};  // the next frame's time, pacing without vsync
     std::chrono::steady_clock::time_point last_refresh{};
@@ -1796,7 +1799,7 @@ void clear(rt::Context& c) {
 // mute_unfocused on (followed at each Swap: mute_follows_focus).
 void apply_volume(Device& d, const platform::Settings& s) {
     d.muted = s.mute_unfocused && d.config.window && d.config.input && !d.config.input->focused();
-    set_output_volume(d.muted ? 0.0f : float(s.volume) / 100.0f);
+    set_output_volume(d.muted || s.muted ? 0.0f : float(s.volume) / 100.0f);
 }
 void mute_follows_focus(Device& d) {
     const platform::Settings* s = d.config.settings;
@@ -1846,6 +1849,7 @@ void apply_settings(Device& d, const platform::Settings& s) {
         d.packs.configure(s.texture_packs ? textures / "load" : std::filesystem::path{}, s.dump_textures ? textures / "dump" : std::filesystem::path{});
     }
     apply_volume(d, s);
+    set_night_mode(s.night_mode);
     set_output_sides(s.mono, (float(s.balance) - 50.0f) / 50.0f);
     set_audio_latency(s.sound_latency);
     // The sound's device and layout as the menu changes them: they took
@@ -1860,6 +1864,7 @@ void apply_settings(Device& d, const platform::Settings& s) {
         in->set_keys(s.keys);
         in->set_pad(s.pad);
         in->set_rumble(s.rumble);
+        in->set_phone_rumble(s.phone_rumble);
         in->set_rumble_strength(s.rumble_strength);
         in->set_stick_deadzone(s.stick_deadzone);
     }
@@ -1948,6 +1953,7 @@ void pump_window(const Device& d) {
         // The window closed with the menu open: its changes are saved as
         // its own close saves them (they were lost).
         if (d.menu && d.menu->open()) d.menu->close_and_save();
+        w->hide();  // (gone at once: what is still to be saved or written follows)
         std::fflush(stderr);
         if (!g_stop_asked)
             std::printf(asked ? "qilin_run: the system asked the game to end, after %u frames\n" : "qilin_run: the window was closed after %u frames\n", d.swaps);
@@ -2068,6 +2074,15 @@ void long_frames(Device& d, std::chrono::steady_clock::time_point present_from, 
     if (d.frame_began != std::chrono::steady_clock::time_point{}) {
         auto ms = [](auto t) { return std::chrono::duration<double, std::milli>(t).count(); };
         const double total = ms(now - d.frame_began);
+        // What held the frames back, for the frame rate counter.
+        if (d.config.window) {
+            using Rate = platform::Settings::FrameRate;
+            const double hz = double(d.config.window->refresh_rate());
+            double target = d.frame_rate == Rate::Original ? double(kVblankHz) / std::max(d.interval, 1u) : d.frame_rate == Rate::Sixty ? 60.0 : d.picture.vsync || d.frame_rate == Rate::Display ? hz : 0.0;
+            if (d.frame_limit && d.frame_rate != Rate::Original && d.frame_rate != Rate::Sixty) target = target > 0 ? std::min(target, double(d.frame_limit)) : double(d.frame_limit);
+            if (movie) d.held_back.restart();
+            else d.held_back.frame(total, costs.card_wait_ms, d.paced_ms, target);
+        }
         if (total > (movie ? 150 : 50))
             std::fprintf(stderr,
                          "qilin: %sframe %u took %.0f ms: the game %.0f ms (reading and writing files %.1f ms; %u pipelines made for draws, %.0f ms; "
@@ -2238,6 +2253,7 @@ void swap(rt::Context& c) {
                                                                : "unlimited";
             const float hz = d.config.refresh_hz > 0 ? d.config.refresh_hz : d.config.window ? d.config.window->refresh_rate() : 0.0f;
             std::vector<std::string> details;
+            if (const auto held = d.held_back.answer(); held != ui::HeldBack::Nothing) details.push_back(ui::held_back_text(held));
             details.push_back(hz > 0 ? strf("target: %s  (display %.0f Hz)", rate, double(hz)) : strf("target: %s", rate));
             if (d.frame_limit && (d.frame_rate == Rate::Display || d.frame_rate == Rate::Unlimited)) details.push_back(strf("at most %u a second", d.frame_limit));
             details.push_back(strf("vsync %s%s", d.picture.vsync ? "on" : "off", d.picture.vsync && d.picture.low_latency ? ", low latency" : ""));
@@ -2265,7 +2281,7 @@ void swap(rt::Context& c) {
         if (m->ok()) d.menu = std::move(m);
     }
     if (const uint32_t sleeps = host::times_slept(host::clock::now()); std::exchange(d.sleeps_seen, sleeps) != sleeps && d.menu) d.menu->computer_slept();
-    if (const bool saves = d.config.window && d.config.window->saves_power(); d.config.settings && std::exchange(d.saves_power, saves) != saves)
+    if (const bool saves = d.config.window && (d.config.window->saves_power() || d.config.window->hot()); d.config.settings && std::exchange(d.saves_power, saves) != saves)
         apply_settings(d, *d.config.settings);
     // The menu open: the game stands still under it. Its frame is shown again
     // with the menu over it until it closes; the time it was open is taken off
@@ -2286,8 +2302,10 @@ void swap(rt::Context& c) {
 #endif
             graphics_anew(d);
             menu_anew(d);
-            d.menu->tick();
-            d.renderer->present_again();
+            if (d.menu->wants_frame()) {
+                d.menu->tick();
+                d.renderer->present_again();
+            }
             guest_pause(std::chrono::milliseconds(15));  // the events' thread takes its turn (guest_pause)
         }
         if (d.config.window) d.config.window->set_waiting(false);
@@ -2297,6 +2315,7 @@ void swap(rt::Context& c) {
         d.epoch += host::clock::now() - paused;  // (in virtual time, the pauses' time)
         d.last_shown = {};
         d.menu->restart_frame_times();
+        d.held_back.restart();
         d.frame_began = {};
     }
     update_aspect(c, d, std::exchange(d.settings_changed, false));
@@ -2308,7 +2327,9 @@ void swap(rt::Context& c) {
     if (d.swaps % 16 == 0)  // a run not drawn again within 16 frames starts over as new
         std::erase_if(d.run_candidates, [&](const auto& kv) { return d.swaps - kv.second > 16; });
     // (The render target stays: the back buffer's object is still the back buffer.)
+    const auto pacing_from = std::chrono::steady_clock::now();
     frame_pacing(c, d);
+    d.paced_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pacing_from).count();
     long_frames(d, present_from);
     // QILIN_FPS=1: frames per second, and the game's time step, once a second.
     static const bool fps = std::getenv("QILIN_FPS") != nullptr;

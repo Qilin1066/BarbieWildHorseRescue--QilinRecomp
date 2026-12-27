@@ -49,6 +49,9 @@ public:
     void set_waiting(bool waiting) { waiting_ = waiting; }
     // The phone or tablet saves its battery (power_saving.hpp; looked at every five seconds). Any thread.
     bool saves_power() const { return saves_power_; }
+    void hide();  // the end: gone from the screen at once, while saving goes on. The window's thread.
+    // It is too hot to go on as it is (looked at as often). Any thread.
+    bool hot() const { return hot_; }
     // The shape (width / height) of the desktop on the display the window is
     // on, or of the main display before there's a window; 0 if unknown.
     float screen_aspect() const;
@@ -107,7 +110,7 @@ public:
 
 private:
     Window() = default;
-    std::atomic<bool> waiting_{false}, saves_power_{false};
+    std::atomic<bool> waiting_{false}, saves_power_{false}, hot_{false};
     ::SDL_Window* window_ = nullptr;
 #if defined(__APPLE__) && !defined(QILIN_IOS)
     void* metal_view_ = nullptr;  // SDL's, made with the window
@@ -126,6 +129,9 @@ private:
     WindowPlace place_, seen_;
     bool place_kept_ = false;
     uint64_t seen_at_ = 0;
+    bool take_full_mode();           // full screen's mode, chosen for the screen the window is on now
+    uint32_t mode_screen_ = 0, moved_screen_ = 0;  // (SDL_DisplayID) the screen it was chosen for; the one the window was last seen on
+    uint64_t moved_at_ = 0;
     bool even_refresh_ = false;   // set_even_refresh
     uint32_t place_display_ = 0;  // SDL's display id, maximised or full screen
 };

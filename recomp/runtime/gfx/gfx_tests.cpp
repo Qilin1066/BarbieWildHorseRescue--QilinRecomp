@@ -25,6 +25,7 @@
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
 #include "overlay_layers.hpp"
+#include "save_moment.hpp"
 #include "show_watch.hpp"
 #include "spirv.hpp"
 #include "texture.hpp"
@@ -1000,6 +1001,13 @@ void card_gone_checks(gfx::Renderer& r, const gfx::Config& cfg) {
     CHECK(r.validation_errors() == 0);
     std::puts("a card gone for good, met by a texture, a pipeline, vertices and a new resolution: each time a renderer made anew goes on");
 }
+
+// When the compiled shaders are saved: at rest a second after the last, in play only once they have waited long.
+static_assert(qilin::gfx::shaders_due(true, std::chrono::seconds(2), std::chrono::seconds(3)));
+static_assert(!qilin::gfx::shaders_due(true, std::chrono::milliseconds(500), std::chrono::hours(1)));
+static_assert(!qilin::gfx::shaders_due(false, std::chrono::seconds(6), qilin::gfx::kMostUnsaved));
+static_assert(qilin::gfx::shaders_due(false, std::chrono::seconds(6), qilin::gfx::kMostUnsaved + std::chrono::seconds(1)));
+static_assert(!qilin::gfx::shaders_due(false, std::chrono::seconds(4), std::chrono::hours(1)));
 
 int main(int argc, char** argv) {
     rules();

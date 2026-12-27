@@ -413,13 +413,18 @@ static const SDL_DisplayMode* full_mode(SDL_Window* window, bool even) {
     else std::printf("qilin_run: the screen has no refresh rate at its size that is a multiple of 60 Hz: full screen stays at %.2f Hz\n", double(desktop->refresh_rate));
     return found ? &chosen : nullptr;
 }
+// Whether the system took it.
+bool Window::take_full_mode() {
+    mode_screen_ = SDL_GetDisplayForWindow(window_);
+    return SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_));
+}
 void Window::set_even_refresh(bool on) {
     if (std::exchange(even_refresh_, on) == on || !fullscreen()) return;
-    if (!SDL_SetWindowFullscreenMode(window_, full_mode(window_, on))) std::printf("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
+    if (!take_full_mode()) std::printf("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
 }
 bool Window::set_fullscreen(bool on) {
     if (on == fullscreen()) return true;
-    if (on) SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_));  // (refused: borderless, as without)
+    if (on) take_full_mode();  // (refused: borderless, as without)
     if (SDL_SetWindowFullscreen(window_, on)) return true;
     std::printf("qilin_run: can't switch full screen %s (SDL: %s)\n", on ? "on" : "off", SDL_GetError());
     std::fflush(stdout);
@@ -545,6 +550,12 @@ void Window::note_place() {
 }
 #endif
 
+void Window::hide() {
+#if !defined(__ANDROID__) && !defined(QILIN_IOS)
+    if (window_) SDL_HideWindow(window_);
+#endif
+}
+
 void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hook) {
     const SDL_WindowID window_id = SDL_GetWindowID(window_);
     // (The app left: said before any event of its coming back.)
@@ -600,9 +611,13 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         }
     }
     tell_left();
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(QILIN_IOS)
     static uint64_t next_look = 0;
-    if (const uint64_t now = SDL_GetTicks(); now >= next_look) next_look = now + 5000, saves_power_ = platform::saves_power();
+    if (const uint64_t now = SDL_GetTicks(); now >= next_look) {
+        next_look = now + 5000;
+        if (const bool was = hot_, hot = hot_after(was, thermal_status()); hot != was) hot_ = hot;
+        saves_power_ = platform::saves_power();
+    }
 #endif
     rest_screen(waiting_);  // (the open menu: the game waits, and the screen may go off)
     if (input) input->keep_rumbling();
@@ -613,6 +628,14 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
 #endif
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)
     note_place();
+    // Full screen taken to another screen (the system's own keys do that): the
+    // mode chosen was the first one's, and its refresh rate went along. Looked
+    // at again once the window has stayed there for half a second.
+    if (even_refresh_ && fullscreen()) {
+        if (const SDL_DisplayID on = SDL_GetDisplayForWindow(window_); on != moved_screen_) moved_screen_ = on, moved_at_ = SDL_GetTicks();
+        else if (on && on != mode_screen_ && SDL_GetTicks() - moved_at_ >= 500 && !take_full_mode())
+            std::printf("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
+    }
     // A window opened behind another (Windows refuses the focus to a program
     // started while the player types elsewhere) gets no event saying so, and
     // a controller played it all the same. Only where the system always

@@ -53,6 +53,7 @@
 #include "file_store.hpp"
 #include "overlay_layers.hpp"
 #include "path.hpp"
+#include "save_moment.hpp"
 #include "show_watch.hpp"
 #include "spirv.hpp"
 #include "stop_notice.hpp"
@@ -177,6 +178,17 @@ bool on_lost_device();  // whether it is one, asked of the device (below the cla
 void overlay_failed(int result) {
     if (t_catches == Catches::Loss && (result == VK_ERROR_DEVICE_LOST || on_lost_device())) fatal("a call of the settings menu's", VkResult(result));
 }
+
+// An instance done with. It stays until the next one is: NVIDIA's driver is
+// unloaded with the last instance, also while a thread of its own is still
+// busy with a device just ended, which can crash there.
+static void let_go_of_instance(VkInstance instance) {
+    static std::mutex lock;
+    static VkInstance kept = VK_NULL_HANDLE;
+    const std::lock_guard l(lock);
+    if (const VkInstance before = std::exchange(kept, instance)) vkDestroyInstance(before, nullptr);
+}
+
 namespace {
 
 // Where red is in a 4-byte texel of an 8-bit colour format: byte 0 (RGBA
@@ -363,6 +375,7 @@ public:
         out.device = device_;
         out.queue_family = queue_family_;
         out.queue = queue_;
+        out.pipeline_cache = pipeline_cache_;
         out.format = uint32_t(swap_format_);
         overlay_format_ = swap_format_;
         // The overlay's buffers are a ring of `images`, rewritten (or grown,
@@ -707,6 +720,8 @@ public:
 private:
     uint32_t unsaved_pipelines_ = 0;
     std::chrono::steady_clock::time_point last_pipeline_{};
+    std::optional<std::chrono::steady_clock::time_point> unsaved_since_;  // the oldest of them
+    void save_when_due(bool resting);
     std::atomic<size_t> cache_written_{0};  // a hash of the bytes the cache file holds (0: unknown)
     std::string cache_file_;                // config_.pipeline_cache, or this card's own beside it (load_pipeline_cache)
     std::string card_refused_;              // why config_.card doesn't draw (card_refused())
@@ -883,6 +898,14 @@ private:
     PipelineKey found_key_{};
     VkPipeline found_ = VK_NULL_HANDLE;
     Costs costs_;
+    struct CardWait {  // for as long as it lives, a wait for the GPU or the display
+        explicit CardWait(Costs& c) : costs(c) {}
+        CardWait(const CardWait&) = delete;
+        CardWait& operator=(const CardWait&) = delete;
+        ~CardWait() { costs.card_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(); }
+        Costs& costs;
+        std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+    };
     VkPipeline make_pipeline(const PipelineKey& k, VkShaderModule vs, VkShaderModule fs) const;
     // A pipeline no draw has needed before is made on a thread of its own
     // (builder_), not on the game's: the draw that wants it, and every draw
@@ -2056,7 +2079,7 @@ void VulkanRenderer::destroy() {
     if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
     surface_ = VK_NULL_HANDLE;
     if (messenger_) vkDestroyDebugUtilsMessengerEXT(instance_, messenger_, nullptr);
-    if (instance_ && !keep_device) vkDestroyInstance(instance_, nullptr);
+    if (instance_ && !keep_device) let_go_of_instance(instance_);
     instance_ = VK_NULL_HANDLE;
 }
 
@@ -2572,6 +2595,7 @@ void VulkanRenderer::stop_saver() {
 }
 
 void VulkanRenderer::present_again() {
+    save_when_due(true);  // (the settings menu's: the game waits under it)
     if (!surface_ && !surface_lost_) return;
     end_pass(EndWhy::Show);
     fg_pair_ = false;
@@ -2725,6 +2749,7 @@ bool VulkanRenderer::acquire_early() {
     if (config_.surface.size) config_.surface.size(&w, &h);
     if (w != swap_requested_.width || h != swap_requested_.height) return false;  // the next present makes the swapchain again
     uint32_t index = 0;
+    const CardWait waited(costs_);
     if (!last_shown(kShownWaitNs)) return false;
     const VkSemaphore sem = take_acquire_semaphore();
     const VkResult got = vkAcquireNextImageKHR(device_, swapchain_, acquire_starved_ ? kStarvedWaitNs : kAcquireWaitNs, sem, VK_NULL_HANDLE, &index);
@@ -2744,27 +2769,33 @@ bool VulkanRenderer::acquire_early() {
     return true;
 }
 
-void VulkanRenderer::present() {
-    if (pretend_loss()) fatal("QILIN_LOSE_DEVICE", VK_ERROR_DEVICE_LOST);
+// The shaders made since the last time, written to the disk at a moment when
+// that isn't felt (save_moment.hpp).
+void VulkanRenderer::save_when_due(bool resting) {
     if (saver_.failed.exchange(false)) {
-        // Again in a minute (or five seconds after the next new pipeline):
-        // on a full disk the whole cache was written again every 5 s.
+        // Again in a minute: on a full disk the whole cache was written
+        // again every 5 s.
         ++unsaved_pipelines_;
         last_pipeline_ = std::chrono::steady_clock::now() + std::chrono::seconds(55);
     }
-    if (unsaved_pipelines_ && std::chrono::steady_clock::now() - last_pipeline_ > std::chrono::seconds(5)) {
-        if (saver_.worker.joinable()) {  // on the saver's thread
-            if (library_.out.is_open()) library_.out.flush();
-            {
-                std::lock_guard<std::mutex> hold(saver_.lock);
-                saver_.wanted = true;
-            }
-            saver_.wake.notify_one();
-            unsaved_pipelines_ = 0;
-        } else {
-            save_pipeline_cache();
-        }
+    if (!unsaved_pipelines_) return unsaved_since_.reset();
+    const auto now = std::chrono::steady_clock::now();
+    if (!unsaved_since_) unsaved_since_ = now;
+    if (!shaders_due(resting, now - last_pipeline_, now - *unsaved_since_)) return;
+    unsaved_since_.reset();
+    if (!saver_.worker.joinable()) return save_pipeline_cache();
+    if (library_.out.is_open()) library_.out.flush();
+    {
+        std::lock_guard<std::mutex> hold(saver_.lock);
+        saver_.wanted = true;
     }
+    saver_.wake.notify_one();  // on the saver's thread
+    unsaved_pipelines_ = 0;
+}
+
+void VulkanRenderer::present() {
+    if (pretend_loss()) fatal("QILIN_LOSE_DEVICE", VK_ERROR_DEVICE_LOST);
+    save_when_due(false);
     if (scene_.active && !scene_.ended) finish_scene(nullptr);  // the game's side said nothing: no motion known
     end_pass(EndWhy::Present);
     fg_pair_ = false;
@@ -3035,6 +3066,7 @@ void VulkanRenderer::show(Target& frame) {
         // (The frame so far goes to the GPU before a wait for the last one's turn on the display.)
         if (!last_shown(0)) {
             submit();
+            const CardWait waited(costs_);
             last_shown(kShownWaitNs);
         }
         // An image is there at once, as a rule. With none (vsync, every one
@@ -3044,6 +3076,7 @@ void VulkanRenderer::show(Target& frame) {
         VkResult got = vkAcquireNextImageKHR(device_, swapchain_, 0, sem, VK_NULL_HANDLE, &index);
         if (got == VK_NOT_READY || got == VK_TIMEOUT) {
             submit();
+            const CardWait waited(costs_);
             got = vkAcquireNextImageKHR(device_, swapchain_, acquire_starved_ ? kStarvedWaitNs : kAcquireWaitNs, sem, VK_NULL_HANDLE, &index);
         }
         if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR || got == VK_TIMEOUT || got == VK_NOT_READY) {
@@ -5055,7 +5088,10 @@ void VulkanRenderer::retire(uint32_t i) {
     Slot& sl = slots_[i];
     if (sl.pending) {
         if (!given_up_) {
-            wait_fence(device_, sl.fence);
+            {
+                const CardWait waited(costs_);
+                wait_fence(device_, sl.fence);
+            }
             check(vkResetFences(device_, 1, &sl.fence), "vkResetFences");
         }
         sl.pending = false;

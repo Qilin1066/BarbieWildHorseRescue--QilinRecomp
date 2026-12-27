@@ -2,6 +2,8 @@
 // files read and written by SDL 3.4's own coder (as Ridge Racer 7's
 // host/image.cpp does).
 #include "texture_packs.hpp"
+
+#include "png_read.hpp"
 #include "short_memory.hpp"
 
 #include <SDL3/SDL.h>
@@ -15,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <new>
+#include <span>
 #include <string_view>
 #include <system_error>
 
@@ -97,24 +100,40 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
         return error = "Cannot read PNG file: " + qilin::utf8_path(file), false;
     const std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> stream(SDL_IOFromFile(qilin::utf8_path(file).c_str(), "rb"), SDL_CloseIO);
     if (!stream) return error = SDL_GetError(), false;
+    // (What's wrong said so a pack's author can mend it: the file's size, a
+    // picture of another kind saved under a .png name, the picture's size.)
     const auto size = SDL_GetIOSize(stream.get());
-    if (size < 24) return error = "invalid PNG file", false;
+    if (size < 24) return error = "it's too short to be a PNG (" + std::to_string(std::max<Sint64>(size, 0)) + " bytes)", false;
     uint8_t header[24];
     constexpr uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
     if (SDL_ReadIO(stream.get(), header, sizeof header) != sizeof header || std::memcmp(header, signature, sizeof signature))
-        return error = "invalid PNG header", false;
+        return error = "it isn't a PNG (another kind of picture with a .png name?)", false;
     const auto be32 = [&](size_t i) {
         return uint32_t{header[i]} << 24 | uint32_t{header[i + 1]} << 16 | uint32_t{header[i + 2]} << 8 | header[i + 3];
     };
     const auto w = be32(16), h = be32(20);
-    if (!w || !h || w > 16384 || h > 16384) return error = "an empty or too large picture", false;
+    if (!w || !h || w > 16384 || h > 16384)
+        return error = "the picture is " + std::to_string(w) + "x" + std::to_string(h) + " (each side must be 1 to 16384 pixels)", false;
     if (w > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) ||
         h > static_cast<uint32_t>(std::numeric_limits<int>::max()) || uint64_t{w} * h > rgba.max_size())
         return error = "PNG dimensions exceed the pixel buffer limits", false;
+    // The usual kinds, read whole and unpacked at once, faster than by SDL.
+    try {
+        std::vector<uint8_t> whole(static_cast<size_t>(size) + kPngPadding);
+        if (SDL_SeekIO(stream.get(), 0, SDL_IO_SEEK_SET) == 0 && SDL_ReadIO(stream.get(), whole.data(), static_cast<size_t>(size)) == static_cast<size_t>(size) &&
+            png_pixels(std::span<const uint8_t>(whole).first(static_cast<size_t>(size)), w, h, rgba)) {
+            width = w;
+            height = h;
+            error.clear();
+            return true;
+        }
+    } catch (const std::bad_alloc&) {
+        return error = "Cannot allocate PNG pixels", false;
+    }
     if (SDL_SeekIO(stream.get(), 0, SDL_IO_SEEK_SET) != 0) return error = SDL_GetError(), false;
     using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
     Surface loaded(SDL_LoadPNG_IO(stream.get(), false), SDL_DestroySurface);
-    if (!loaded) return error = SDL_GetError(), false;
+    if (!loaded) return error = std::string("it can't be decoded (damaged or cut short?): ") + SDL_GetError(), false;
     if (loaded->w != static_cast<int>(w) || loaded->h != static_cast<int>(h))
         return error = "PNG dimensions differ from header", false;
     // SDL_ConvertSurface makes a copy even if the format already matches.

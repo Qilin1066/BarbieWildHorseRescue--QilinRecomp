@@ -537,6 +537,7 @@ void Input::try_rumble() {
 void Input::stop_rumble() {
     rumble_paused_ = true;
     try_until_ = 0;
+    motor_.set(0);
 #ifdef _WIN32
     xinput().stop_rumble();
 #endif
@@ -556,6 +557,7 @@ void Input::keep_rumbling() {
         try_until_ = 0;
         for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
     }
+    motor_.keep(now);
     for (uint32_t n = 0; n < kPorts; ++n)
         if (const Port& p = ports_[n]; p.pad && p.sent_at && now - p.sent_at >= 30000) apply_rumble(n, true);
 }
@@ -590,6 +592,10 @@ void stick_dead_zone(int16_t* x, int16_t* y, uint32_t percent) {
     *x = axis(fx), *y = axis(fy);
 }
 
+void Input::set_phone_rumble(bool on) {
+    if (std::exchange(phone_rumble_, on) != on) apply_rumble(0);
+}
+
 void Input::set_rumble(bool on) {
     if (rumble_on_ == on) return;
     rumble_on_ = on;
@@ -619,6 +625,7 @@ void Input::apply_rumble(uint32_t port, bool again) {
         return;
     }
 #endif
+    if (port == 0) motor_.set(phone_rumble_ && !slot.pad ? std::max(left, right) : uint16_t(0));
     if (!slot.pad) return;
     // XInputSetState's motors run until the game sets them again (as the
     // XInput path above has them), so the rumble is held as long as SDL

@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "phone_motor.hpp"
 #include "quick_presses.hpp"
 #include "settings.hpp"
 
@@ -106,6 +107,9 @@ public:
     // have it now: added to player 1's, its buttons by their names (the
     // settings' own places for a controller's buttons aren't for these).
     void set_touch(const PadState& s);
+    // The phone's own motor plays controller 1's rumble while none is connected (Android).
+    void set_phone_rumble(bool on);
+    void touch_tick() { motor_.tick(); }  // under a button pressed on the screen
     // The keyboard's keys for each control (SDL's key names).
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);
     void drop_quick();  // presses the menu took: none of them the game's
@@ -152,6 +156,8 @@ private:
     ChordFilter chord_filter_;
     mutable std::mutex touch_mutex_;  // (on iPadOS the events' thread isn't the game's)
     PadState touch_;
+    PhoneMotor motor_;
+    bool phone_rumble_ = false;
     void quick_press(const SDL_Event& e);
     void attach(uint32_t id);
     void detach(uint32_t id);
