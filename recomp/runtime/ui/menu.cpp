@@ -371,7 +371,7 @@ bool Menu::handle(const SDL_Event& e) {
         const std::lock_guard lock(shortcut_mutex_);
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
                                              e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
-                                             !peek_ && !preview_input_.waiting() && capture_ < 0, SDL_GetTicks());
+                                             !peek_ && !preview_input_.waiting() && capture_ < 0 && !trying_pads_, SDL_GetTicks());
     }
     if (capture_ >= 0 && lost_focus) {
         capture_ = -1;
@@ -547,6 +547,7 @@ void Menu::close() {
     preview_input_.clear();
     menu_touch_.cancel();
     arranging_ = false;
+    stop_trying();
     touch_try_until_ = 0;
     capture_ = -1;
     note_.clear();
@@ -729,6 +730,7 @@ void Menu::tick() {
     if (!((SDL_GetWindowFlags(window_.sdl()) & SDL_WINDOW_INPUT_FOCUS)) || peek_ || preview_input_.waiting() ||
         (capture_ >= 0 && capture_pad_) || pad_quiet_)
         ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
+    if (std::exchange(trying_pads_, false)) ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_HasGamepad;  // (its page sets it again)
     ImGui::NewFrame();
     menu_finger_scroll();
 #if defined(QILIN_MENU_HANDHELD)

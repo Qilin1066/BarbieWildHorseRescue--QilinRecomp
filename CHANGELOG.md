@@ -7,6 +7,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Load PNG images with short repeating patterns faster.
 - Texture packs can load PNG files from long Windows paths.
 - FSR 3 and its frame generation: the first pictures after turning them on show the game alone, nothing left over from what the graphics card's memory held before.
+- A save cut off by a full disk, a crash or a power cut: the one from before it is put back. A damaged save could be left in its place.
+- Windows: the game saves in a data folder with a very long path too.
+- Android: the phone stops shaking as a controller is connected in the middle of a rumble.
 - A PC or phone short of memory no longer loses the game when the graphics driver's compiled shaders are saved.
 
 - Mute: a switch on the Game page, and a key or a spare controller button of your choice for it.
@@ -17,7 +20,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - NVIDIA cards: a crash that could follow when the graphics card stopped and was started again is mended.
 - Texture packs: PNG textures load faster. Screenshots and dumped textures are smaller files.
 - Night mode (Game page): quiet sounds louder and loud ones quieter.
-- Try the controllers (Controls page): each controller's sticks, triggers, buttons and battery.
+- Try the controllers (Controls page): each controller's sticks, triggers, buttons and battery. The menu leaves the controllers alone meanwhile, so that every button can be tried; hold B for a second to close it.
 - Quick choices (Display page): Light, Balanced or Best, and Least delay.
 - Phones and tablets: move the buttons on the screen to where your thumbs are.
 - Android: the phone's own motor can play the game's rumble while no controller is connected, and can be felt at each press. Both are off until you turn them on.
