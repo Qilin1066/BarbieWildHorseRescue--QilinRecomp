@@ -23,6 +23,7 @@
 #include <map>
 #include <utility>
 #include <limits>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <system_error>
@@ -2539,7 +2540,9 @@ void VulkanRenderer::save_pipeline_cache() {
     if (write_pipeline_cache()) unsaved_pipelines_ = 0;
 }
 
-bool VulkanRenderer::write_pipeline_cache() {
+// (On the saver's thread too, where nothing else would catch a want of memory
+// for its megabytes: the save failed, to be tried again, and the game goes on.)
+bool VulkanRenderer::write_pipeline_cache() try {
     size_t size = 0;
     if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || !size) return false;
     std::vector<char> data(kCacheSealBytes + size);  // (the seal goes before the driver's bytes)
@@ -2560,6 +2563,8 @@ bool VulkanRenderer::write_pipeline_cache() {
     if (ec || !platform::atomic_write(to, {data.data(), kCacheSealBytes + size})) return false;
     cache_written_ = now;
     return true;
+} catch (const std::bad_alloc&) {
+    return false;
 }
 
 void VulkanRenderer::start_saver() {
