@@ -78,4 +78,4 @@
 {"Paddle 4", {"Paddle 4", "Palette 4", "Paleta 4", "Paletta 4"}},
 {"Touchpad", {"Touchpad", "Pavé tactile", "Panel táctil", "Touchpad"}},
 {"Share button", {"Teilen-Taste", "Bouton Partager", "Botón Compartir", "Pulsante Condividi"}},
-{"{0} moved here from Mute.", {"{0} ist jetzt hier statt bei Stumm.", "{0} est maintenant ici, et plus sur Muet.", "{0} est? ahora aqu? y ya no en Silencio.", "{0} ora ? qui e non pi? su Muto."}},
+{"{0} moved here from Mute.", {"{0} ist jetzt hier statt bei Stumm.", "{0} est maintenant ici, et plus sur Muet.", "{0} está ahora aquí y ya no en Silencio.", "{0} ora è qui e non più su Muto."}},

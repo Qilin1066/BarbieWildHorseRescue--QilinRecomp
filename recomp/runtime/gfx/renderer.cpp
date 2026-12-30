@@ -4341,7 +4341,7 @@ void VulkanRenderer::finish_scene(const SceneEnd* s) {
     in.render_w = scene_.width, in.render_h = scene_.height, in.out_w = back.width, in.out_h = back.height;
     in.jitter_x = scene_.jitter_x, in.jitter_y = scene_.jitter_y;
     const auto now = std::chrono::steady_clock::now();
-    float elapsed_ms = s->elapsed_ms;
+    float elapsed_ms = s ? s->elapsed_ms : 0.0f;  // (none: the game's side said nothing)
     if (!(elapsed_ms > 0.0f)) {
         elapsed_ms = scene_.last.time_since_epoch().count()
                          ? float(std::chrono::duration<double, std::milli>(now - scene_.last).count())
