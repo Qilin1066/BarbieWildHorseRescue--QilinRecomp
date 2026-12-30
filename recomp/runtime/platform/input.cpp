@@ -268,6 +268,7 @@ void Input::attach(uint32_t id) {
 #endif
         p.id = id;
         p.left = p.right = 0;
+        apply_rumble(n);  // (the phone's own motor, if it was playing the game's rumble until now)
         SDL_SetGamepadPlayerIndex(p.pad, int(n));  // the player light, where the controller has one
         const char* name = SDL_GetGamepadName(p.pad);
         std::printf("qilin_run: controller %u: %s\n", n + 1, name ? name : "(unnamed)");
