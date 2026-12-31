@@ -47,7 +47,10 @@ int failures = 0;
     } while (0)
 
 // Made-up start routines: the call below stands in for them. Each notes it ran.
-constexpr uint32_t kWorker = 0x12340000, kLockWorker = 0x12340010, kWriteWorker = 0x12340020, kReadWorker = 0x12340030, kLoader = 0x12340040, kSender = 0x12340050;
+constexpr uint32_t kWorker = 0x12340000, kLockWorker = 0x12340010, kWriteWorker = 0x12340020, kReadWorker = 0x12340030, kLoader = 0x12340040;
+#if defined(_WIN32)
+constexpr uint32_t kSender = 0x12340050;
+#endif
 std::atomic<bool> g_worker_ran{false}, g_lock_worker_ran{false}, g_write_worker_ran{false}, g_read_worker_ran{false};
 
 // A load of many reads: the lock held through each "host read" of 20 ms, the next one asked for at once.
