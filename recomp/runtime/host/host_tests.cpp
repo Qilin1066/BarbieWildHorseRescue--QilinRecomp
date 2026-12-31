@@ -141,7 +141,18 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
 }
 }  // namespace
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#if defined(_WIN32)
+    // (This program again, for the game's own failed check: see below.)
+    if (argc == 2 && std::string_view(argv[1]) == "--failed-check") {
+        host::use_test_build_tables();
+        host::register_kernel();
+        Guest g;
+        host::note_guest_message("a check failed");
+        g.call("DbgBreakPoint", {});
+        std::_Exit(0);
+    }
+#endif
     // No lifted build here: the replacements find made-up addresses for what they look up.
     host::use_test_build_tables();
     // The build's line (build_line.hpp), the log's first: the game, the
@@ -840,6 +851,10 @@ int main() {
         CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 4, 8}) == 0 && g.u32(buf) == 0x120089);
         CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 4, 16}) == 0 && g.u32(buf) == 0x20);
         CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 4, 17}) == 0 && g.u32(buf) == 0);
+        // Classes and requests not known here are refused, as the kernel does. (They ended the game.)
+        CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 64, 99}) == 0xC0000003 && g.u32(iosb) == 0xC0000003);
+        CHECK(g.call("NtSetInformationFile", {h, iosb, buf, 64, 99}) == 0xC0000003);
+        CHECK(g.call("NtFsControlFile", {h, 0, 0, 0, iosb, 0x90999, 0, 0, 0, 0}) == 0xC0000010);
         g.put32(off, 0);
         g.put32(off + 4, 0);
         CHECK(g.call("NtReadFile", {h, 0, 0, 0, iosb, buf, 5, off}) == 0 && g.u32(iosb + 4) == 5);
@@ -1231,6 +1246,7 @@ int main() {
         CHECK(!fs::exists(root / "hdd" / "partition3" / "old"));
         CHECK(g.call("NtOpenFile", {handle, 0x80100001, g.attributes("\\Device\\Harddisk0\\Partition3\\"), iosb, 3, 0x21}) == 0);
         CHECK(g.call("NtQueryVolumeInformationFile", {g.u32(handle), iosb, buf, 24, 3}) == 0);
+        CHECK(g.call("NtQueryVolumeInformationFile", {g.u32(handle), iosb, buf, 64, 99}) == 0xC0000003);
         CHECK(g.u32(buf) == 0x2EE00000 / 0x10000 && g.u32(buf + 16) == 128 && g.u32(buf + 20) == 512);
 
         // The configuration area: sectors read back what was written, and zero before.
@@ -1620,6 +1636,20 @@ int main() {
         CHECK(b > a && b - a < 1000);  // 20 ns of work at 733 MHz: about 15 ticks
     }
 
+#if defined(_WIN32)
+    // The game's own failed check (DbgBreakPoint) stops the run with its caller and its last message.
+    {
+        std::string text;
+        FILE* const child = _popen(("\"\"" + std::string(argv[0]) + "\" --failed-check 2>&1\"").c_str(), "r");
+        CHECK(child != nullptr);
+        char buf[256];
+        while (child && std::fgets(buf, sizeof buf, child)) text += buf;
+        const int status = child ? _pclose(child) : -1;
+        const bool said = text.find("called from 00005555); its last message: a check failed") != std::string::npos;
+        if (status != 3 || !said) std::printf("a failed check ended with %d and said: %s\n", status, text.c_str());
+        CHECK(status == 3 && said);
+    }
+#endif
 #if !defined(_WIN32)
     // A stop over a failed driver (the renderer's notify_stop) stops the
     // controllers' motors as rt::trap does, and only the first of the two.

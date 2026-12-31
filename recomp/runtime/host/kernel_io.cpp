@@ -78,6 +78,7 @@ std::array<std::atomic<uint64_t>, 3> g_async_reads{};
 // ---------------------------------------------------------------- statuses
 constexpr uint32_t kSuccess = 0, kNoMoreFiles = 0x80000006, kBufferOverflow = 0x80000005,
                    kInfoLengthMismatch = 0xC0000004, kInvalidHandle = 0xC0000008, kInvalidParameter = 0xC000000D,
+                   kInvalidInfoClass = 0xC0000003,
                    kNoSuchFile = 0xC000000F, kInvalidDeviceRequest = 0xC0000010, kBufferTooSmall = 0xC0000023, kEndOfFile = 0xC0000011,
                    kAccessDenied = 0xC0000022, kObjectTypeMismatch = 0xC0000024, kDiskFull = 0xC000007F, kObjectNameInvalid = 0xC0000033, kNameNotFound = 0xC0000034,
                    kNameCollision = 0xC0000035, kPathNotFound = 0xC000003A, kDeletePending = 0xC0000056, kWriteProtected = 0xC00000A2,
@@ -204,6 +205,13 @@ uint32_t ld(const rt::Context& c, uint32_t a) { return rt::ld32(mem(c), a, 0); }
 void st(const rt::Context& c, uint32_t a, uint32_t v) { rt::st32(mem(c), a, v, 0); }
 void st64(const rt::Context& c, uint32_t a, uint64_t v) { rt::st64(mem(c), a, v, 0); }
 
+// A question or a request the kernel's own answer to isn't modelled: refused as
+// the kernel refuses one it doesn't know, which a game must be ready for, and
+// said once for each. (It ended the game. The Simpsons: Road Rage's.)
+void refused(const char* fn, const char* what, uint32_t number) {
+    static std::set<std::pair<std::string, uint32_t>> said;
+    if (said.emplace(fn, number).second) std::fprintf(stderr, "qilin: %s: %s %#x isn't known here: refused\n", fn, what, number);
+}
 [[noreturn]] void unmodelled(const char* fn, const std::string& what) {
     static std::string why;
     why = strf("%s: %s isn't modelled yet", fn, what.c_str());
@@ -1711,7 +1719,11 @@ void nt_query_information_file(rt::Context& c) {
         case 7: case 8: case 16: case 17: need = 4; break;
         case 14: need = 8; break;   // FilePositionInformation
         case 34: need = 56; break;  // FileNetworkOpenInformation
-        default: unmodelled("NtQueryInformationFile", strf("information class %u", cls));
+        default:
+            refused("NtQueryInformationFile", "information class", cls);
+            io_status(c, iosb, kInvalidInfoClass, 0);
+            ret(c, kInvalidInfoClass, 20);
+            return;
     }
     if (len < need) {
         io_status(c, iosb, kInfoLengthMismatch, 0);
@@ -1919,7 +1931,8 @@ void nt_set_information_file(rt::Context& c) {
             break;
         }
         default:
-            unmodelled("NtSetInformationFile", strf("information class %u", cls));
+            refused("NtSetInformationFile", "information class", cls);
+            status = kInvalidInfoClass;
     }
     io_status(c, iosb, status, 0);
     ret(c, status, 20);
@@ -2037,7 +2050,10 @@ void nt_query_volume_information_file(rt::Context& c) {
             st(c, out + 28, uint32_t(sector));
             break;
         default:
-            unmodelled("NtQueryVolumeInformationFile", strf("information class %u", cls));
+            refused("NtQueryVolumeInformationFile", "information class", cls);
+            io_status(c, iosb, kInvalidInfoClass, 0);
+            ret(c, kInvalidInfoClass, 20);
+            return;
     }
     if (len < need) {
         ret(c, kInfoLengthMismatch, 20);
@@ -2104,7 +2120,11 @@ void nt_query_directory_file(rt::Context& c) {
     const uint32_t out = arg(c, 5), len = arg(c, 6), cls = arg(c, 7),
                    mask = arg(c, 8);
     const bool restart = (arg(c, 9) & 0xFF) != 0;
-    if (cls != 1) unmodelled("NtQueryDirectoryFile", strf("information class %u", cls));
+    if (cls != 1) {
+        refused("NtQueryDirectoryFile", "information class", cls);
+        ret(c, kInvalidInfoClass, 40);
+        return;
+    }
     if (!h || h->kind != Handle::Kind::Directory) {
         ret(c, h ? kInvalidParameter : kInvalidHandle, 40);
         return;
@@ -2213,7 +2233,7 @@ void nt_device_io_control_file(rt::Context& c) {
             info = 32;
         }
     } else if (part >= 0) {
-        unmodelled("NtDeviceIoControlFile", strf("control code %#x on %s", code, h->device->name.c_str()));
+        refused("NtDeviceIoControlFile", "control code", code);
     }
     // The disc: no drive behind it, so SCSI pass-through (XAPI's DVD
     // authentication check, whose result it ignores) fails as on an empty drive.
@@ -2231,8 +2251,8 @@ void nt_fs_control_file(rt::Context& c) {
     }
     uint32_t event_object;
     if (!begin_io_completion(c, event_object)) return;
-    if (code != 0x90020) unmodelled("NtFsControlFile", strf("control code %#x", code));
-    complete_io(c, event_object, kSuccess, 0);
+    if (code != 0x90020) refused("NtFsControlFile", "control code", code);
+    complete_io(c, event_object, code == 0x90020 ? kSuccess : kInvalidDeviceRequest, 0);
 }
 
 // ---------------------------------------------------------------- symbolic links
