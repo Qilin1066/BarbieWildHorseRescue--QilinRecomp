@@ -50,7 +50,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Sound: when the system changes to another playback device (a Bluetooth headset connecting), the game no longer stands still until that one is open.
 - Steam Deck: in game mode the full screen box in the menu is the desktop's setting only, F11 leaves the game over the whole screen, and the screen's refresh rate is left to game mode.
 - A message the game writes for the console's debugger goes into the log. It ended the game.
-- The first press of Enter, or of a controller's A, does what the menu's highlighted button says, in its questions too, and a key held since the game answers nothing. It did nothing where a mouse or the program itself had opened the question.
+- The first press of Enter, or of a controller's A, does what the menu's highlighted button says, in its questions too, and a key held since the game answers nothing. It did nothing where a mouse or the program itself had opened the question. The same goes for the launcher.
 
 ## [0.22.0] - 2026-12-27
 
