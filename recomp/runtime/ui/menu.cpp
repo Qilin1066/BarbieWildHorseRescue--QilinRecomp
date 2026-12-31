@@ -490,15 +490,17 @@ bool Menu::handle(const SDL_Event& e) {
         }
         default: break;
     }
+    // F11 and Alt+Enter switch full screen with the menu up too, as its
+    // Full screen entry says (the window does it: window.cpp). They aren't
+    // ImGui's: its Enter also pressed the item the keyboard was on.
+    if (platform::Window::fullscreen_keys(e)) return false;
+    if (e.type == SDL_EVENT_KEY_DOWN && (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT)) return open_;  // held: its repeats
     // (A key held since before the menu or a question came up only repeats: ImGui would take that for a new press, and
     // answer. It makes its own repeats of the keys it has seen pressed.)
     const bool repeated = e.type == SDL_EVENT_KEY_DOWN && e.key.repeat;
     if (!repeated && !sync_backend && (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED))
         ImGui_ImplSDL3_ProcessEvent(&e);
     if (!open_) return false;
-    // F11 and Alt+Enter switch full screen with the menu up too, as its
-    // Full screen entry says (the window does it: window.cpp).
-    if (platform::Window::fullscreen_keys(e)) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP:
