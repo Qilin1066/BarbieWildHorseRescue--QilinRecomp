@@ -20,9 +20,8 @@ void Window::pixel_size(uint32_t* width, uint32_t* height) const { *width = 1280
 float Window::refresh_rate() const { return 60.0f; }
 bool Window::fullscreen_keys(const SDL_Event&) { return false; }
 std::vector<std::string> Window::screens(int* current) const { return *current = 0, std::vector<std::string>{"Dell Inc. AW3423DWF (DisplayPort)", "LG TV"}; }
-bool Window::move_to_screen(int) { return true; }
 bool Window::fullscreen() const { return false; }
-bool Window::set_fullscreen(bool) { return true; }
+void Window::request_fullscreen(bool) {}
 bool Window::take_fullscreen_switch(bool*) { return false; }
 }  // namespace qilin::platform
 

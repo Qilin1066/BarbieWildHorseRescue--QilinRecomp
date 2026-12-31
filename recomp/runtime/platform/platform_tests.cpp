@@ -36,6 +36,7 @@
 #include "quick_presses.hpp"
 #include "path.hpp"
 #include "settings.hpp"
+#include "window.hpp"
 
 namespace {
 int failures = 0;
@@ -674,6 +675,43 @@ int main() {
         CHECK(!rest.may(661 * kSecond, 661 * kSecond, true) && !rest.may(720 * kSecond, 661 * kSecond, true) && rest.may(721 * kSecond, 661 * kSecond, true));
         CHECK(!rest.may(722 * kSecond, 661 * kSecond, false) && !rest.may(723 * kSecond, 661 * kSecond, true));
     }
+#if !defined(__ANDROID__) && !defined(QILIN_IOS)
+    // What SDL tells its watchers alone reaches the window all the same, and
+    // what the menu asks of the window is done by the window's own thread.
+    // (SDL's driver without a screen: nothing is seen, no focus taken.)
+    {
+        SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE);  // (over the environment's)
+        std::string why;
+        const auto window = Window::create("test", 640, 480, false, &why);
+        if (!window) std::printf("no window without a screen here, its checks are skipped: %s\n", why.c_str());
+        if (window) {
+            window->pump();
+            CHECK(!window->take_low_memory());
+            std::thread(SDL_OnApplicationDidReceiveMemoryWarning).join();  // (the system's own thread, as Android's)
+            window->pump();
+            CHECK(window->take_low_memory() && !window->take_low_memory());
+            int left = 0;
+            const auto hook = [&left](const SDL_Event& e) { return left += e.type == SDL_EVENT_DID_ENTER_BACKGROUND, false; };
+            SDL_OnApplicationDidEnterBackground();
+            window->pump(nullptr, hook);
+            SDL_OnApplicationDidEnterForeground();
+            window->pump(nullptr, hook);
+            CHECK(left == 1 && window->take_new_surface() && !window->take_new_surface());
+
+            std::thread(Window::surface_replaced).join();  // (from the app's own thread, with no word from SDL)
+            CHECK(window->take_new_surface() && !window->take_new_surface());
+
+            bool full = false;
+            std::thread([&] { window->request_fullscreen(true); }).join();
+            CHECK(!window->fullscreen() && !window->take_fullscreen_switch(&full));  // (not by the thread that asked)
+            window->pump();
+            CHECK(window->take_fullscreen_switch(&full) && full && window->fullscreen());
+            window->request_fullscreen(false);
+            window->pump();
+            CHECK(window->take_fullscreen_switch(&full) && !full && !window->fullscreen());
+        }
+    }
+#endif
     if (failures) return 1;
     std::printf("all platform tests passed\n");
     return 0;

@@ -22,6 +22,16 @@
 #include <string>
 #include <thread>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "host.hpp"
 #include "sched.hpp"
 
@@ -37,7 +47,7 @@ int failures = 0;
     } while (0)
 
 // Made-up start routines: the call below stands in for them. Each notes it ran.
-constexpr uint32_t kWorker = 0x12340000, kLockWorker = 0x12340010, kWriteWorker = 0x12340020, kReadWorker = 0x12340030, kLoader = 0x12340040;
+constexpr uint32_t kWorker = 0x12340000, kLockWorker = 0x12340010, kWriteWorker = 0x12340020, kReadWorker = 0x12340030, kLoader = 0x12340040, kSender = 0x12340050;
 std::atomic<bool> g_worker_ran{false}, g_lock_worker_ran{false}, g_write_worker_ran{false}, g_read_worker_ran{false};
 
 // A load of many reads: the lock held through each "host read" of 20 ms, the next one asked for at once.
@@ -53,6 +63,23 @@ void load() {
         held.unlock();
     }
 }
+
+#if defined(_WIN32)
+// The game's thread keeps the processor while a graphics driver's thread sends
+// the window messages and waits for their answers.
+HWND g_window = nullptr;
+std::atomic<int> g_answered{-1};
+void send_messages() {
+    std::thread([] {
+        int length = 0;
+        for (int k = 0; k < 3; ++k) {
+            DWORD_PTR said = 0;
+            if (SendMessageTimeoutW(g_window, WM_GETTEXTLENGTH, 0, 0, SMTO_NORMAL, 3000, &said)) length += int(said);
+        }
+        g_answered = length;
+    }).join();
+}
+#endif
 
 struct Guest {
     std::unique_ptr<uint8_t[]> ram = std::make_unique<uint8_t[]>(0x100000);
@@ -128,6 +155,9 @@ int main() {
         if (fn == kWriteWorker) g_write_worker_ran = true;
         if (fn == kReadWorker) g_read_worker_ran = true;
         if (fn == kLoader) load();
+#if defined(_WIN32)
+        if (fn == kSender) send_messages();
+#endif
     });
     const rt::Mem mem{g.c.mem, g.c.mem_size};
     const uint32_t out = g.alloc(4), immediate = g.alloc(8);
@@ -285,6 +315,23 @@ int main() {
         for (int k = 0; k < 1000 && g.u32(ticks) - held < 20; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         CHECK(g.u32(ticks) - held >= 20);  // this thread has the processor: the ticks go on by themselves
     }
+
+#if defined(_WIN32)
+    // The window's thread, waiting for the processor, answers what the window
+    // is sent. (The game stood still for good.)
+    {
+        g_window = CreateWindowExW(0, L"STATIC", L"window", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        CHECK(g_window != nullptr);
+        CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, kSender, 0, 0, 0, 0}) == 0);
+        const auto from = std::chrono::steady_clock::now();
+        while (g_answered < 0 && std::chrono::steady_clock::now() - from < std::chrono::seconds(20))
+            host::sched::sleep_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(10));
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
+        if (g_answered != 18 || took >= 2000) std::printf("the window's messages: %d answered in %lld ms\n", g_answered / 6, static_cast<long long>(took));
+        CHECK(g_answered == 18 && took < 2000);
+        DestroyWindow(g_window);
+    }
+#endif
 
     fs::remove_all(root, ec);
     if (!failures) std::printf("sched blocking tests passed\n");

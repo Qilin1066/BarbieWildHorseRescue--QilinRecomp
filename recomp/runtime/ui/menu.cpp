@@ -1121,18 +1121,15 @@ void Menu::display_page() {
 #if !defined(QILIN_MENU_HANDHELD)  // a phone or tablet: the whole screen, always
     ImGui::SeparatorText("Window");
     bool full = window_.fullscreen();
-    if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
-        // Saved only as the window is: a switch the system refused isn't
-        // kept as full screen for the next start.
-        if (window_.set_fullscreen(full)) s_.fullscreen = full;
-    }
+    // (Saved only as the window is, by tick: a switch the system refused isn't
+    // kept as full screen for the next start.)
+    if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) window_.request_fullscreen(full);
     {
         int on = -1;
         const std::vector<std::string> screens = window_.screens(&on);
         if (screens.size() > 1 && begin_list("Screen", on >= 0 ? screens[size_t(on)].c_str() : "?")) {
             for (int k = 0; k < int(screens.size()); ++k)
-                if (::ImGui::Selectable(screens[size_t(k)].c_str(), k == on) && k != on && !window_.move_to_screen(k))
-                    note_ = "The system refused the switch.";
+                if (::ImGui::Selectable(screens[size_t(k)].c_str(), k == on) && k != on) window_.request_screen(k);
             end_list();
         }
     }

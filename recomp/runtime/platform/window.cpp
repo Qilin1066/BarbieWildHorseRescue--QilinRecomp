@@ -35,6 +35,9 @@
 #define VK_USE_PLATFORM_METAL_EXT 1
 #include <vulkan/vulkan_metal.h>
 
+#if defined(__ANDROID__)
+#include <jni.h>
+#endif
 #include <atomic>
 #include <chrono>
 
@@ -128,16 +131,20 @@ bool start_video(std::string* error) {
 // The app went to the background since pump last looked. Only watchers are
 // told; what a finger or key held must be let go all the same.
 std::atomic<bool> g_left{false};
+std::atomic<bool> g_low_memory{false};  // (take_low_memory: told to watchers alone, too, and on the system's own thread)
 
 #if !defined(QILIN_IOS)
 std::atomic<void (*)(bool)> g_away{nullptr};
+std::atomic<bool> g_new_surface{false};  // (Window::take_new_surface)
 
 // The app's coming and going, which SDL gives to watchers alone (they are
 // never queued), from inside SDL_PollEvent.
 bool SDLCALL on_away_event(void*, SDL_Event* e) {
+    if (e->type == SDL_EVENT_LOW_MEMORY) g_low_memory.store(true);
     if (e->type != SDL_EVENT_DID_ENTER_BACKGROUND && e->type != SDL_EVENT_DID_ENTER_FOREGROUND) return true;
     const bool away = e->type == SDL_EVENT_DID_ENTER_BACKGROUND;
     if (away) g_left.store(true);
+    else g_new_surface.store(true);
     std::printf("qilin_run: the app is %s\n", away ? "in the background: the game is paused" : "in front again: the game goes on");
     std::fflush(stdout);
     if (const auto action = g_away.load()) action(away);
@@ -152,6 +159,7 @@ std::atomic<void (*)()> g_park_pause{nullptr};
 // UIKit's app delegate), before the events are queued.
 bool SDLCALL on_app_event(void*, SDL_Event* e) {
     switch (e->type) {
+    case SDL_EVENT_LOW_MEMORY: g_low_memory.store(true); break;
     case SDL_EVENT_WILL_ENTER_BACKGROUND:
         g_left.store(true);
         if (!g_background.exchange(true)) {
@@ -215,6 +223,9 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
 #else
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;  // borderless, at the desktop's mode
+#if defined(__ANDROID__)
+    flags |= SDL_WINDOW_FULLSCREEN;  // always: without it the phone's status and navigation bars lie over the picture
+#endif
     if (hidden) flags = (flags & ~SDL_WINDOW_FULLSCREEN) | SDL_WINDOW_HIDDEN;
     int w0 = int(width), h0 = int(height);
     SDL_Rect usable{};
@@ -290,6 +301,8 @@ Window::~Window() {
 }
 
 void Window::set_away(void (*away)(bool)) { g_away.store(away); }
+bool Window::take_new_surface() { return g_new_surface.exchange(false); }
+void Window::surface_replaced() { g_new_surface.store(true); }
 
 std::vector<const char*> Window::vulkan_instance_extensions() const {
     Uint32 n = 0;
@@ -418,11 +431,10 @@ bool Window::take_full_mode() {
     mode_screen_ = SDL_GetDisplayForWindow(window_);
     return SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_));
 }
-void Window::set_even_refresh(bool on) {
-    if (std::exchange(even_refresh_, on) == on || !fullscreen()) return;
-    if (!take_full_mode()) std::printf("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
-}
 bool Window::set_fullscreen(bool on) {
+#if defined(__ANDROID__)
+    on = true;  // (the whole screen, always)
+#endif
     if (on == fullscreen()) return true;
     if (on) take_full_mode();  // (refused: borderless, as without)
     if (SDL_SetWindowFullscreen(window_, on)) return true;
@@ -435,7 +447,6 @@ bool Window::set_fullscreen(bool on) {
 bool Window::minimized() const { return g_background.load(); }
 bool Window::fullscreen() const { return true; }  // the whole screen, always
 bool Window::set_fullscreen(bool) { return true; }
-void Window::set_even_refresh(bool) {}
 #endif
 
 #if defined(QILIN_IOS) || defined(__ANDROID__)
@@ -492,10 +503,13 @@ bool Window::move_to_screen(int index) {
 }
 #endif
 
+void Window::request_fullscreen(bool on) { fullscreen_wanted_ = on ? Full::On : Full::Off; }
+bool Window::take_low_memory() { return g_low_memory.exchange(false); }
+
 bool Window::take_fullscreen_switch(bool* on) {
-    if (!fullscreen_switched_) return false;
-    fullscreen_switched_ = false;
-    *on = fullscreen_asked_;
+    const Full switched = fullscreen_switched_.exchange(Full::None);
+    if (switched == Full::None) return false;
+    *on = switched == Full::On;
     return true;
 }
 
@@ -557,6 +571,14 @@ void Window::hide() {
 }
 
 void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hook) {
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    // What the menu asked of the window (request_...).
+    if (const Full wanted = fullscreen_wanted_.exchange(Full::None); wanted != Full::None && set_fullscreen(wanted == Full::On)) fullscreen_switched_ = wanted;
+    if (const bool even = even_wanted_; std::exchange(even_refresh_, even) != even && fullscreen() && !take_full_mode())
+        std::printf("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
+    if (const int to = screen_wanted_.exchange(-1); to >= 0 && !move_to_screen(to))
+        std::printf("qilin_run: the system didn't move the window to the other screen (SDL: %s)\n", SDL_GetError());
+#endif
     const SDL_WindowID window_id = SDL_GetWindowID(window_);
     // (The app left: said before any event of its coming back.)
     const auto tell_left = [&hook] {
@@ -600,10 +622,7 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         case SDL_EVENT_KEY_DOWN:
             if (fullscreen_keys(e)) {
                 const bool requested = !fullscreen();
-                if (set_fullscreen(requested)) {  // (refused: said in the log)
-                    fullscreen_asked_ = requested;
-                    fullscreen_switched_ = true;
-                }
+                if (set_fullscreen(requested)) fullscreen_switched_ = requested ? Full::On : Full::Off;  // (refused: said in the log)
             }
             break;
 #endif
@@ -654,3 +673,9 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
 }
 
 }  // namespace qilin::platform
+
+#if defined(__ANDROID__)
+extern "C" JNIEXPORT void JNICALL Java_io_github_qilin1066_wildhorserescue_GameActivity_nativeSurface(JNIEnv*, jclass) {
+    qilin::platform::Window::surface_replaced();
+}
+#endif

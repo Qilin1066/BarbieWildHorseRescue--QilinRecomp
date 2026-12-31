@@ -73,13 +73,17 @@ public:
     // The screens by name, the one the window is on in *current (-1: not
     // known), for the settings menu; none where there's no choice (phones).
     std::vector<std::string> screens(int* current) const;
-    bool move_to_screen(int index);  // by screens' order; full screen stays full screen there
     bool fullscreen() const;
-    bool set_fullscreen(bool on);  // false if the system refused (logged)
+    // Asked for from any thread, done by the next pump (a refusal is logged).
+    // Never done from the game's: a window's change from another thread waits
+    // for the window's own, which waits for the processor the game's holds, and
+    // the game stood still for good.
+    void request_fullscreen(bool on);
+    void request_screen(int index) { screen_wanted_ = index; }  // by screens' order; full screen stays full screen there
     // Full screen at a refresh that is a whole multiple of 60 Hz, where the
     // desktop's isn't and the screen has one at its size.
-    void set_even_refresh(bool on);
-    // F11 or Alt+Enter switched full screen since the last call: true once,
+    void request_even_refresh(bool on) { even_wanted_ = on; }
+    // F11, Alt+Enter or request_fullscreen switched full screen since the last call: true once,
     // with *on what was asked for (the window may still be on its way), so
     // the setting can follow it.
     bool take_fullscreen_switch(bool* on);
@@ -106,7 +110,14 @@ public:
     // guest's processor, so the game stands still without parking. No
     // desktop sends these events.
     void set_away(void (*away)(bool));
+    // True once after Android gave the window another surface. Any thread.
+    bool take_new_surface();
+    // GameActivity's surfaceCreated says so, after SDL's own (nativeSurface, window.cpp). SDL's "did enter
+    // foreground" does too, but a pause and its end queued between two pumps cancel each other out.
+    static void surface_replaced();
 #endif
+    // The system said since the last call that it is short of memory. Any thread.
+    bool take_low_memory();
 
 private:
     Window() = default;
@@ -117,7 +128,12 @@ private:
     bool vulkan_held_ = false;    // the Vulkan library, held past the view's making
 #endif
     bool quit_ = false;
-    bool fullscreen_switched_ = false, fullscreen_asked_ = false;  // (take_fullscreen_switch)
+    enum class Full { None, Off, On };
+    std::atomic<Full> fullscreen_wanted_{Full::None}, fullscreen_switched_{Full::None};  // (request_fullscreen, take_fullscreen_switch)
+    std::atomic<int> screen_wanted_{-1};      // request_screen
+    std::atomic<bool> even_wanted_{false};    // request_even_refresh
+    bool set_fullscreen(bool on);     // on the window's thread, as those below; false if the system refused (logged)
+    bool move_to_screen(int index);
     std::atomic<bool> keep_pointer_{false};
     uint64_t pointer_until_ = 0;  // SDL's milliseconds: the pointer shows until then
     bool focus_checked_ = false;
@@ -132,7 +148,7 @@ private:
     bool take_full_mode();           // full screen's mode, chosen for the screen the window is on now
     uint32_t mode_screen_ = 0, moved_screen_ = 0;  // (SDL_DisplayID) the screen it was chosen for; the one the window was last seen on
     uint64_t moved_at_ = 0;
-    bool even_refresh_ = false;   // set_even_refresh
+    bool even_refresh_ = false;   // as pump last applied it
     uint32_t place_display_ = 0;  // SDL's display id, maximised or full screen
 };
 
