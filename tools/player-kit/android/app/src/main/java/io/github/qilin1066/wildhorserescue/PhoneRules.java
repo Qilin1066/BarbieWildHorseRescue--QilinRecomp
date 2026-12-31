@@ -5,8 +5,8 @@ final class PhoneRules {
     private PhoneRules() {}
     // Whether the game has been told that it is in front. Another window can keep Android's focus while the player
     // plays (a handheld's floating panel, a chat bubble, the other half of a split screen): the game was then paused,
-    // or took no control, for as long. What a player does reaches a window only when it is meant for it, so a touch
-    // or a press that arrives puts the game in front again. (Mario Kart Double Dash QilinRecomp's.)
+    // or took no control, for as long. A touch goes to the window it lands on, so one that arrives puts the game in
+    // front again. (Keys and a controller go to the window that has the focus; where a device sends them here, they do too.) (Mario Kart Double Dash QilinRecomp's.)
     static final class Focus {
         private boolean told = true;
         void system(boolean has) { told = has; }
