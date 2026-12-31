@@ -3,6 +3,9 @@ package io.github.qilin1066.wildhorserescue;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.view.Display;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.app.GameManager;
@@ -14,6 +17,8 @@ public final class GameActivity extends SDLActivity {
     // Opened again from the recent apps after the game was removed, or after an update that needs a new build: there is
     // nothing to start, and the app's own screen says what to do.
     private boolean stale;
+
+    static native void nativeSurface();  // (window.cpp)
 
     @Override public void loadLibraries() {
         stale = !DeviceBuild.ready(this);
@@ -34,6 +39,51 @@ public final class GameActivity extends SDLActivity {
         }
         if (isTaskRoot()) startActivity(new android.content.Intent(this, LauncherActivity.class));
         finish();
+    }
+
+    // Another window can keep Android's focus while the player plays (PhoneRules.Focus): a touch, or a press that arrives, puts the game in
+    // front again.
+    private final PhoneRules.Focus focus = new PhoneRules.Focus();
+    private boolean resumed;
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        super.onPause();
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        focus.system(hasFocus);
+    }
+
+    private void playedHere() {
+        if (!stale && !mBrokenLibraries && resumed && focus.input()) nativeFocusChanged(true);
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) playedHere();
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) playedHere();
+        return super.dispatchKeyEvent(event);
+    }
+
+    private static final int[] STICKS = { MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z, MotionEvent.AXIS_RZ,
+        MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y, MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_RTRIGGER };
+
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_MOVE && event.isFromSource(InputDevice.SOURCE_JOYSTICK))
+            for (int axis : STICKS)
+                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { playedHere(); break; }
+        return super.dispatchGenericMotionEvent(event);
     }
 
     @Override protected String getMainSharedObject() {
@@ -83,7 +133,16 @@ public final class GameActivity extends SDLActivity {
     private void followPictureRate() {
         if (mSurface == null) return;
         mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder holder) { askPictureRate(); }  // (a new one after each time away)
+            // A new one after each time away, and SDL's window is on it already (its callback was there first). SDL's own events
+            // don't say it for sure: a pause and its end between two of the game's looks cancel each other out.
+            @Override public void surfaceCreated(SurfaceHolder holder) {
+                askPictureRate();
+                try {
+                    nativeSurface();
+                } catch (UnsatisfiedLinkError e) {
+                    android.util.Log.w("qilin", "The game isn't told of a new surface: it was built by an older app");
+                }
+            }
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder holder) {}
         });

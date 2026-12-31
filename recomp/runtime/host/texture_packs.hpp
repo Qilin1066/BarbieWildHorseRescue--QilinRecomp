@@ -84,13 +84,16 @@ public:
     bool want_dump(const std::string& name) const { return !dump_.empty() && !dumped_.contains(name); }
     void dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba);
     uint32_t replaced() const { return replaced_; }
+    // The system is short of memory: the replacements already drawn are let go (the GPU has them; read
+    // again if asked for again). How many bytes that gave back.
+    size_t low_memory();
     // Until the worker has nothing left to do (tests).
     void wait_idle();
 
 private:
     void run();
     void ask(const std::string& name, bool mipmapped);
-    void let_go();
+    void let_go(size_t keep);
 
     // Asked from any thread (configure, reload).
     std::mutex asked_m_;

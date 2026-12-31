@@ -25,6 +25,15 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The game no longer writes the graphics driver's compiled shaders in the middle of play, but while the settings menu is open, or when you quit; the window closes at once.
 - Texture packs: PNG textures load faster. Screenshots and dumped textures are smaller files.
 - A guide for when something goes wrong: docs/troubleshooting.md.
+- Android: with another app's window or a floating panel in front, a touch on the game makes it go on. It took no control for as long as the other window was there.
+- Android: the phone's status and navigation bars no longer lie over the game.
+- Android: coming back to the game from another app shows the picture again on phones whose graphics driver reports the old window in an unusual way. The game could end there.
+- Android: changing the system's bold text setting, or a SIM card, while the game is open no longer starts the game anew.
+- Android and iPad: what texture packs keep in memory after drawing is given back when the system runs short of memory.
+- When the graphics driver stops, the log says the reason the driver gives, where it gives one.
+- A sound effect channel closed while one of its finished sounds was still being put away no longer ends the game.
+- Windows: switching full screen or the screen in the settings menu no longer freezes the game, and a graphics driver that asks something of the window while the game draws is answered.
+- When one of the game's own checks fails, the message names the check and what the game said of it.
 
 ## [0.22.0] - 2026-12-27
 

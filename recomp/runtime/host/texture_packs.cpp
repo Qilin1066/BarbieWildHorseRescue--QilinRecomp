@@ -416,15 +416,15 @@ bool TexturePacks::update() {
             ready_bytes_ += done[i].second->pixels.size() * sizeof(uint32_t);
             kept = Ready{std::move(done[i].second), 0};
         }
-    let_go();
+    let_go(keep_bytes_);
     return false;
 }
 
-// Past keep_bytes_: the replacements drawn longest ago dropped (the GPU has
+// Past `keep` bytes: the replacements drawn longest ago dropped (the GPU has
 // them; those not drawn yet stay). Every one drawn was kept before, 85 MB for
 // each 4096x4096 one with its levels, until the program ended.
-void TexturePacks::let_go() {
-    while (ready_bytes_ > keep_bytes_) {
+void TexturePacks::let_go(size_t keep) {
+    while (ready_bytes_ > keep) {
         auto oldest = ready_.end();
         for (auto it = ready_.begin(); it != ready_.end(); ++it)
             if (it->second.drawn && (oldest == ready_.end() || it->second.drawn < oldest->second.drawn)) oldest = it;
@@ -433,6 +433,12 @@ void TexturePacks::let_go() {
         if (auto asked = requested_.extract(oldest->first)) gone_.insert(std::move(asked));
         ready_.erase(oldest);
     }
+}
+
+size_t TexturePacks::low_memory() {
+    const size_t before = ready_bytes_;
+    let_go(0);
+    return before - ready_bytes_;
 }
 
 bool TexturePacks::ready(const std::string& name) {

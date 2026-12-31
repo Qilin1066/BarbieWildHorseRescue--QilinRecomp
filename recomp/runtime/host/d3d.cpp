@@ -947,6 +947,10 @@ void create_device(rt::Context& c) {
             if (w->minimized()) *pw = *ph = 0;
             else w->pixel_size(pw, ph);
         };
+#if !defined(QILIN_IOS)
+        (void)w->take_new_surface();  // (the one it is made on)
+        gc.surface.renewed = [w] { return w->take_new_surface(); };
+#endif
     }
     std::string error;
     qilin::start_step("the game asks for its picture");
@@ -1837,8 +1841,8 @@ void apply_settings(Device& d, const platform::Settings& s) {
     }
     d.frame_limit = s.frame_limit;
     if (d.config.window)
-        d.config.window->set_even_refresh(s.match_refresh && s.vsync && !host::clock::is_virtual() &&
-                                          (d.frame_rate == platform::Settings::FrameRate::Original || d.frame_rate == platform::Settings::FrameRate::Sixty));
+        d.config.window->request_even_refresh(s.match_refresh && s.vsync && !host::clock::is_virtual() &&
+                                              (d.frame_rate == platform::Settings::FrameRate::Original || d.frame_rate == platform::Settings::FrameRate::Sixty));
     p.aspect = d.aspect ? d.aspect : 16.0f / 9.0f;  // a new shape comes with the game's next frame (update_aspect)
     show_picture(d);
     d.renderer->set_anisotropy(s.anisotropy);
@@ -2270,6 +2274,10 @@ void swap(rt::Context& c) {
     capture_step(d);
     if (d.menu && d.menu->take_reload_textures()) d.packs.reload();
     d.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
+    if (d.config.window && d.config.window->take_low_memory()) {
+        const size_t given = d.packs.low_memory();
+        std::printf("qilin_run: the system is short of memory: %zu MB of texture packs' pictures given back\n", given >> 20);
+    }
     mute_follows_focus(d);
     // The settings menu, once the window has shown a frame (it draws with the window's images).
     if (!d.menu && d.config.window && d.config.settings) {

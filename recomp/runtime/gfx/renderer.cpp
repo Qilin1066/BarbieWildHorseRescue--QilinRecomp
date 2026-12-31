@@ -146,6 +146,15 @@ std::string vk_result_text(VkResult r) {
     return text;
 }
 
+// What a driver says of a surface that is no longer the window's: lost, or on some phones, whose window gets another
+// one each time the app comes back in front, one of the other two.
+bool surface_gone(VkResult said) {
+#if defined(__ANDROID__)
+    if (said == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR || said == VK_ERROR_INITIALIZATION_FAILED) return true;
+#endif
+    return said == VK_ERROR_SURFACE_LOST_KHR;
+}
+
 // Ends the run with `text` said. At once, without exit's destructors: they
 // wait on the render thread and the GPU, which after a lost device never
 // answer (the window hung), and std::exit on the render thread itself
@@ -163,12 +172,15 @@ void stop_run(const std::string& text) {
 namespace {
 void note_lost();       // the renderer last made is on a lost device (below the class)
 bool on_lost_device();  // whether it is one, asked of the device (below the class)
+std::string fault_text();  // what the driver says of a lost device (below the class)
+constexpr char kPretended[] = "QILIN_LOSE_DEVICE";  // (a loss for the tests: the device is well, and has nothing to say)
 // (Most calls have no way to say that the device is lost: vkAllocateMemory,
 // vkMapMemory, vkCreate... fail on one with another word. So it is asked.)
 [[noreturn]] void fatal(const char* what, VkResult r) {
     const bool lost = r == VK_ERROR_DEVICE_LOST || on_lost_device();
     const std::string text = std::string("Vulkan: ") + what + " failed: " + vk_result_text(r) +
-                             (lost && r != VK_ERROR_DEVICE_LOST ? ", as the device is lost" : "");
+                             (lost && r != VK_ERROR_DEVICE_LOST ? ", as the device is lost" : "") +
+                             (lost && std::strcmp(what, kPretended) != 0 ? fault_text() : std::string());
     if (lost && t_catches != Catches::None) {
         note_lost();
         throw DeviceLost{text};
@@ -322,6 +334,7 @@ public:
     const std::string& card_refused() const override { return card_refused_; }
     const Config& config() const override { return config_; }
     bool device_lost() const { return ask_fence_ && vkGetFenceStatus(device_, ask_fence_) == VK_ERROR_DEVICE_LOST; }  // (from any thread)
+    std::string fault_text() const;  // of a lost device only
     void clear(const Rect* rects, uint32_t count, uint32_t flags, const float rgba[4], float depth, uint32_t stencil) override;
     void present() override;
     uint64_t frames_presented() const override { return frames_; }
@@ -601,6 +614,7 @@ private:
     bool last_shown(uint64_t timeout_ns);
     uint64_t present_id_ = 0;        // the last one given to a present of this swapchain
     uint32_t present_misses_ = 0;    // waits in a row that ran out
+    bool device_fault_ = false;      // VK_EXT_device_fault (fault_text)
     bool present_wait_ext_ = false;  // the device has present ids and waits for them
     bool present_paced_ = false;     // this swapchain is waited on so
     bool present_ids_ = false;       // its presents carry ids: it can be (a window not shown stops the waiting for a while)
@@ -669,6 +683,7 @@ private:
     // waits for the device to idle, a stall every frame on a compositor
     // that always says so.
     bool surface_lost_ = false;
+    bool renewed_ = false;               // not lost: the window has another (show)
     uint32_t surface_losses_ = 0;        // in a row
     bool acquire_starved_ = false;       // the last acquire timed out
     // How long the driver has refused to make a swapchain (a screen changing
@@ -1318,6 +1333,37 @@ bool on_lost_device() {
     const VulkanRenderer* now = g_running.load();
     return now && now->device_lost();
 }
+std::string fault_text() {
+    const VulkanRenderer* now = g_running.load();
+    return now ? now->fault_text() : std::string();
+}
+
+// What the driver says of a lost device (VK_EXT_device_fault: an address the GPU couldn't read, say),
+// where it can.
+std::string VulkanRenderer::fault_text() const {
+    if (!device_fault_ || !device_) return {};
+    VkDeviceFaultCountsEXT counts{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    if (!vkGetDeviceFaultInfoEXT || vkGetDeviceFaultInfoEXT(device_, &counts, nullptr) != VK_SUCCESS) return {};
+    counts.addressInfoCount = std::min(counts.addressInfoCount, 4u), counts.vendorInfoCount = std::min(counts.vendorInfoCount, 4u);
+    counts.vendorBinarySize = 0;
+    std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+    std::vector<VkDeviceFaultVendorInfoEXT> vendor(counts.vendorInfoCount);
+    VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+    info.pAddressInfos = addresses.empty() ? nullptr : addresses.data();
+    info.pVendorInfos = vendor.empty() ? nullptr : vendor.data();
+    if (const VkResult got = vkGetDeviceFaultInfoEXT(device_, &counts, &info); got != VK_SUCCESS && got != VK_INCOMPLETE) return {};
+    std::string text = std::string("; the driver's fault report: ") + (info.description[0] ? info.description : "(nothing)");
+    char line[96];
+    for (uint32_t i = 0; i < std::min(counts.addressInfoCount, uint32_t(addresses.size())); ++i) {
+        std::snprintf(line, sizeof line, ", address %016llx (type %d)", static_cast<unsigned long long>(addresses[i].reportedAddress), int(addresses[i].addressType));
+        text += line;
+    }
+    for (uint32_t i = 0; i < std::min(counts.vendorInfoCount, uint32_t(vendor.size())); ++i) {
+        std::snprintf(line, sizeof line, " (%llx, %llx)", static_cast<unsigned long long>(vendor[i].vendorFaultCode), static_cast<unsigned long long>(vendor[i].vendorFaultData));
+        text += std::string(", ") + vendor[i].description + line;
+    }
+    return text;
+}
 // QILIN_LOSE_DEVICE=N[,N...]: a lost device pretended at the game's Nth present
 // (its Swap), counted over the whole run. A movie's pictures and the open
 // menu's aren't counted (show_front, present_again): a run of --frames N,
@@ -1666,6 +1712,27 @@ VkResult VulkanRenderer::create_device() {
         f13.pNext = &subset;
         swizzles_views_ = subset.imageViewFormatSwizzle;
         if (!subset.samplerMipLodBias) lod_bias_max_ = 0;
+    }
+    // What a lost device was doing, where the driver can say (fault_text).
+    VkPhysicalDeviceFaultFeaturesEXT f_fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    device_fault_ = false;
+    {
+        uint32_t e = 0;
+        vkEnumerateDeviceExtensionProperties(gpu_, nullptr, &e, nullptr);
+        std::vector<VkExtensionProperties> there(e);
+        vkEnumerateDeviceExtensionProperties(gpu_, nullptr, &e, there.data());
+        there.resize(e);
+        if (has(there, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 asked{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            asked.pNext = &f_fault;
+            vkGetPhysicalDeviceFeatures2(gpu_, &asked);
+            device_fault_ = f_fault.deviceFault;
+        }
+        if (device_fault_) {
+            f_fault.deviceFaultVendorBinary = VK_FALSE;  // (not read)
+            f_fault.pNext = f13.pNext, f13.pNext = &f_fault;
+            extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        }
     }
     // When a frame was shown, where the device can say (last_shown).
     VkPhysicalDevicePresentIdFeaturesKHR f_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
@@ -2659,7 +2726,7 @@ void VulkanRenderer::presented(VkResult shown) {
         not_shown("a present was answered " + vk_result_text(shown));
     }
     if (shown != VK_SUCCESS) swap_why_ = vk_result_text(shown);
-    if (shown == VK_ERROR_SURFACE_LOST_KHR) {
+    if (surface_gone(shown)) {
         surface_lost_ = swap_stale_ = true;
     } else if (shown == VK_ERROR_OUT_OF_DATE_KHR) {
         swap_stale_ = true;
@@ -2693,7 +2760,7 @@ void VulkanRenderer::suboptimal() {
 // frames meanwhile aren't shown, and each asks again; ten seconds of asking
 // ends the run.
 bool VulkanRenderer::recreate_surface() {
-    if (surface_) {
+    if (const bool renewed = std::exchange(renewed_, false); surface_ && !renewed) {
         const auto at = std::chrono::steady_clock::now();
         // Seconds since the last try mean the window was minimized or the PC
         // slept in between: that time isn't of trying again (a PC put to sleep as
@@ -2724,9 +2791,13 @@ bool VulkanRenderer::recreate_surface() {
     const auto now = std::chrono::steady_clock::now();
     if (now - surface_asked_ > std::chrono::seconds(1)) surface_gone_since_ = now;
     surface_asked_ = now;
-    if (!surface_ && now - surface_gone_since_ < std::chrono::seconds(10)) return false;
     VkBool32 presents = VK_FALSE;
-    if (surface_) vkGetPhysicalDeviceSurfaceSupportKHR(gpu_, queue_family_, surface_, &presents);
+    // (Gone again already: an app left as it comes back. As none to be had.)
+    if (surface_ && surface_gone(vkGetPhysicalDeviceSurfaceSupportKHR(gpu_, queue_family_, surface_, &presents))) {
+        vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        surface_ = VK_NULL_HANDLE;
+    }
+    if (!surface_ && now - surface_gone_since_ < std::chrono::seconds(10)) return false;
     if (!surface_ || !presents) {
         stop_run("Vulkan: the window's surface was lost and can't be made again on " + device_name_ + (error.empty() ? "" : ": ") + error);
     }
@@ -2758,11 +2829,11 @@ bool VulkanRenderer::acquire_early() {
     if (!last_shown(kShownWaitNs)) return false;
     const VkSemaphore sem = take_acquire_semaphore();
     const VkResult got = vkAcquireNextImageKHR(device_, swapchain_, acquire_starved_ ? kStarvedWaitNs : kAcquireWaitNs, sem, VK_NULL_HANDLE, &index);
-    if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR || got == VK_TIMEOUT || got == VK_NOT_READY) {
+    if (got == VK_ERROR_OUT_OF_DATE_KHR || surface_gone(got) || got == VK_TIMEOUT || got == VK_NOT_READY) {
         acquire_free_.push_back(sem);  // nothing was acquired: it won't be signalled
         acquire_starved_ = got == VK_TIMEOUT || got == VK_NOT_READY;
-        if (got == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
-        if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR) swap_stale_ = true;
+        if (surface_gone(got)) surface_lost_ = true;
+        if (got == VK_ERROR_OUT_OF_DATE_KHR || surface_gone(got)) swap_stale_ = true;
         return false;  // (no image in time: the present asks again)
     }
     acquire_starved_ = false;
@@ -2799,7 +2870,7 @@ void VulkanRenderer::save_when_due(bool resting) {
 }
 
 void VulkanRenderer::present() {
-    if (pretend_loss()) fatal("QILIN_LOSE_DEVICE", VK_ERROR_DEVICE_LOST);
+    if (pretend_loss()) fatal(kPretended, VK_ERROR_DEVICE_LOST);
     save_when_due(false);
     if (scene_.active && !scene_.ended) finish_scene(nullptr);  // the game's side said nothing: no motion known
     end_pass(EndWhy::Present);
@@ -2857,7 +2928,7 @@ void VulkanRenderer::drop_unused_images() {
 bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
     if (surface_lost_ && !recreate_surface()) return false;
     VkSurfaceCapabilitiesKHR caps{};
-    if (const VkResult asked = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps); asked == VK_ERROR_SURFACE_LOST_KHR) {
+    if (const VkResult asked = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps); surface_gone(asked)) {
         surface_lost_ = true;  // made again at the next frame; this one isn't shown
         return false;
     } else {
@@ -2883,7 +2954,7 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
         VkResult asked = vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surface_, &count, nullptr);
         std::vector<VkSurfaceFormatKHR> formats(count);
         if (asked == VK_SUCCESS && count) asked = vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surface_, &count, formats.data());
-        if (asked == VK_ERROR_SURFACE_LOST_KHR) {  // lost since its capabilities were asked: not a window without formats
+        if (surface_gone(asked)) {  // lost since its capabilities were asked: not a window without formats
             surface_lost_ = true;
             return false;
         }
@@ -2956,7 +3027,7 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
     info.clipped = VK_TRUE;
     info.oldSwapchain = swapchain_;
     VkSwapchainKHR made = VK_NULL_HANDLE;
-    if (const VkResult created = vkCreateSwapchainKHR(device_, &info, nullptr, &made); created == VK_ERROR_SURFACE_LOST_KHR) {
+    if (const VkResult created = vkCreateSwapchainKHR(device_, &info, nullptr, &made); surface_gone(created)) {
         surface_lost_ = true;  // (the old swapchain is retired either way: recreate_surface destroys it)
         return false;
     } else if (created == VK_ERROR_INITIALIZATION_FAILED || created == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR || no_memory(created)) {
@@ -3048,6 +3119,9 @@ void VulkanRenderer::show(Target& frame) {
     uint32_t w = 0, h = 0;
     if (config_.surface.size) config_.surface.size(&w, &h);
     if (w == 0 || h == 0) return show_watch_.idle(), submit();  // minimised: nothing to show
+    // The app back in front: Android gave the window another surface, and what a maker's driver says of the old one is
+    // not always that it is lost.
+    if (config_.surface.renewed && config_.surface.renewed() && surface_) surface_lost_ = swap_stale_ = renewed_ = true;
     const bool resized = w != swap_requested_.width || h != swap_requested_.height;
     if (resized) suboptimal_remakes_ = 0;  // a new size: a new count
     if (!swapchain_ || swap_stale_ || surface_lost_ || resized)
@@ -3084,11 +3158,11 @@ void VulkanRenderer::show(Target& frame) {
             const CardWait waited(costs_);
             got = vkAcquireNextImageKHR(device_, swapchain_, acquire_starved_ ? kStarvedWaitNs : kAcquireWaitNs, sem, VK_NULL_HANDLE, &index);
         }
-        if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR || got == VK_TIMEOUT || got == VK_NOT_READY) {
+        if (got == VK_ERROR_OUT_OF_DATE_KHR || surface_gone(got) || got == VK_TIMEOUT || got == VK_NOT_READY) {
             acquire_free_.push_back(sem);
             acquire_starved_ = got == VK_TIMEOUT || got == VK_NOT_READY;
-            if (got == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
-            if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR) swap_stale_ = true;
+            if (surface_gone(got)) surface_lost_ = true;
+            if (got == VK_ERROR_OUT_OF_DATE_KHR || surface_gone(got)) swap_stale_ = true;
             swap_why_ = vk_result_text(got);
             not_shown("asked for an image, the display answered " + swap_why_);
 #if defined(_WIN32)
