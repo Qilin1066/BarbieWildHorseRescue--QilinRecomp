@@ -434,6 +434,9 @@ target_link_libraries(qilin_menu_preview PRIVATE qilin_ui qilin_warnings)
 # in a hidden window, drawn and presented as a shown one, so a test run never
 # puts a window on the desktop or takes the focus.
 add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 30 --open-menu --hidden)
+# The window's surface replaced, and the new one lost again at once, twice; no answer to the window's size, twice: asked again, and the run goes on.
+add_test(NAME qilin_menu_preview_surfaces COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-surfaces --frames 30 --open-menu --hidden)
+set_tests_properties(qilin_menu_preview_surfaces PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "QILIN_LOSE_SURFACES=2;QILIN_REFUSE_SIZES=2")
 # Fingers, as SDL's own events, on a phone's screen (2.625 pixels to a 160th of
 # an inch): the first touch brings the controls up, then one steers and one
 # holds A, a third the right trigger; the app left lets go of them all.

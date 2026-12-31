@@ -1392,6 +1392,7 @@ void track_resource(rt::Context& c, Device& d, uint32_t resource, bool destroy, 
 void cpu_frame_to_guest(rt::Context& c, Device& d, uint32_t index);
 void sweep_vertex_runs(Device& d, uint32_t idle);
 void sweep_textures(Device& d);
+void give_memory_back(Device& d);
 void flush_cpu_frames(rt::Context& c, Device& d);
 void hand_back_target(rt::Context& c, Device& d, uint32_t data);
 Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, uint32_t w, uint32_t h, uint32_t fmt, uint32_t pitch);
@@ -2274,10 +2275,7 @@ void swap(rt::Context& c) {
     capture_step(d);
     if (d.menu && d.menu->take_reload_textures()) d.packs.reload();
     d.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
-    if (d.config.window && d.config.window->take_low_memory()) {
-        const size_t given = d.packs.low_memory();
-        std::printf("qilin_run: the system is short of memory: %zu MB of texture packs' pictures given back\n", given >> 20);
-    }
+    if (d.config.window && d.config.window->take_low_memory()) give_memory_back(d);
     mute_follows_focus(d);
     // The settings menu, once the window has shown a frame (it draws with the window's images).
     if (!d.menu && d.config.window && d.config.settings) {
@@ -2424,13 +2422,15 @@ uint32_t pixel_offset(const SurfacePixels& p, uint32_t x, uint32_t y) {
 void copy_rects(rt::Context& c) {
     static constexpr const char* fn = "D3DDevice_CopyRects";
     Device& d = device(fn);
-    const uint32_t src = arg(c, 0), rects = arg(c, 1), count = arg(c, 2), dst = arg(c, 3), points = arg(c, 4);
+    // (No rectangles said is one, list or none: the original, 0x16785C.)
+    const uint32_t src = arg(c, 0), rects = arg(c, 1), count = std::max(arg(c, 2), 1u), dst = arg(c, 3), points = arg(c, 4);
     const SurfacePixels from = surface_pixels(c, d, fn, src), to = surface_pixels(c, d, fn, dst);
     if (trace_draws(d))
         trace_line(strf("copy %u from=%08X %ux%u fb=%d to=%08X %ux%u count=%u\n", d.swaps, from.data, from.width, from.height, from.frame_buffer, to.data,
                         to.width, to.height, count));
     if (to.frame_buffer >= 0) unmodelled(fn, "a copy into a frame buffer");
-    if (count == 0 && rects) unmodelled(fn, "a rectangle list with no rectangles");
+    // (Before the list is sized by it: more than guest memory holds would be a bad_alloc, naming nothing.)
+    if (rects && uint64_t(count) * 16 > c.mem_size) unmodelled(fn, strf("%u rectangles", count));
     // The rectangles: source (left, top, right, bottom) and where each goes.
     struct Move {
         int32_t l, t, r, b, x, y;
@@ -3237,6 +3237,21 @@ Device::CachedTexture& cached_texture(Device& d, uint64_t key) {
 // (mostly gone for good) and those decoded through a palette; after two
 // minutes, any. One drawn again is decoded again, as at its first draw.
 constexpr uint32_t kStaleTextureSwaps = 600, kIdleTextureSwaps = 7200;
+// The system is short of memory: the pictures kept only to be at hand go, and
+// the textures nothing has drawn for a second (at 60 frames a second), decoded
+// again when something does. (The Simpsons: Road Rage's.)
+void give_memory_back(Device& d) {
+    const size_t given = d.packs.low_memory();
+    const size_t gone = std::erase_if(d.textures, [&](const auto& entry) {
+        const Device::CachedTexture& t = entry.second;
+        if (d.swaps - t.used <= 60) return false;
+        if (t.id) d.renderer->destroy_texture(t.id);
+        return true;
+    });
+    if (gone) ++d.textures_dropped;
+    std::printf("qilin_run: the system is short of memory: %zu MB of texture packs' pictures and %zu textures given back\n", given >> 20, gone);
+    std::fflush(stdout);
+}
 void sweep_textures(Device& d) {
     const size_t erased = std::erase_if(d.textures, [&](const auto& entry) {
         const Device::CachedTexture& t = entry.second;

@@ -29,9 +29,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: the phone's status and navigation bars no longer lie over the game.
 - Android: coming back to the game from another app shows the picture again on phones whose graphics driver reports the old window in an unusual way. The game could end there.
 - Android: changing the system's bold text setting, or a SIM card, while the game is open no longer starts the game anew.
-- Android and iPad: what texture packs keep in memory after drawing is given back when the system runs short of memory.
+- Android and iPad: when the system runs short of memory, the game gives back what texture packs keep after drawing and the textures it no longer draws.
 - When the graphics driver stops, the log says the reason the driver gives, where it gives one.
-- A sound effect channel closed while one of its finished sounds was still being put away no longer ends the game.
+- A graphics driver that has no answer for the window's size while the screen changes mode is asked again for up to ten seconds. It ended the game.
 - Windows: switching full screen or the screen in the settings menu no longer freezes the game, and a graphics driver that asks something of the window while the game draws is answered.
 - When one of the game's own checks fails, the message names the check and what the game said of it.
 

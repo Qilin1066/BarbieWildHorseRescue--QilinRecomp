@@ -573,11 +573,16 @@ void Window::hide() {
 void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hook) {
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)
     // What the menu asked of the window (request_...).
-    if (const Full wanted = fullscreen_wanted_.exchange(Full::None); wanted != Full::None && set_fullscreen(wanted == Full::On)) fullscreen_switched_ = wanted;
+    if (const Full wanted = fullscreen_wanted_.exchange(Full::None); wanted != Full::None) {
+        if (set_fullscreen(wanted == Full::On)) fullscreen_switched_ = wanted;
+        else refused_ = true;
+    }
     if (const bool even = even_wanted_; std::exchange(even_refresh_, even) != even && fullscreen() && !take_full_mode())
         std::printf("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
-    if (const int to = screen_wanted_.exchange(-1); to >= 0 && !move_to_screen(to))
+    if (const int to = screen_wanted_.exchange(-1); to >= 0 && !move_to_screen(to)) {
         std::printf("qilin_run: the system didn't move the window to the other screen (SDL: %s)\n", SDL_GetError());
+        refused_ = true;
+    }
 #endif
     const SDL_WindowID window_id = SDL_GetWindowID(window_);
     // (The app left: said before any event of its coming back.)

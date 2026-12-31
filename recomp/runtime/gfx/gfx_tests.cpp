@@ -2,19 +2,30 @@
 // checked by reading the frames back. Exits 77 (skipped) without Vulkan.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <process.h>
+#undef near
+#undef far
 #else
 #include <unistd.h>
 #endif
@@ -2328,6 +2339,27 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     }
 
     if (threaded) lost_device(*r, cfg), card_gone_checks(*r, cfg);
+#if defined(_WIN32)
+    // A graphics driver sends the window a message from the render thread and waits for the answer, while the window's
+    // thread waits for the render thread: for its work, and for its end. (Here an overlay's end, which comes on the
+    // render thread, sends it. The Simpsons: Road Rage's.)
+    if (threaded) {
+        const HWND window = CreateWindowExW(0, L"STATIC", L"window", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        CHECK(window != nullptr);
+        static std::atomic<int> answered{0};
+        for (const bool ending : {false, true}) {
+            r->set_overlay([asks = std::shared_ptr<void>(static_cast<void*>(window), [](void* w) {
+                                DWORD_PTR said = 0;
+                                if (SendMessageTimeoutW(static_cast<HWND>(w), WM_GETTEXTLENGTH, 0, 0, SMTO_NORMAL, 3000, &said) && said == 6) ++answered;
+                            })](void*) {});
+            r->set_overlay({});
+            if (ending) r.reset();
+            else (void)r->read_back_buffer();  // (waits for the render thread)
+            CHECK(answered == (ending ? 2 : 1));
+        }
+        DestroyWindow(window);
+    }
+#endif
     r.reset();
     kept_on_the_card(threaded);
     depth_left_out(threaded);

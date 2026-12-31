@@ -709,6 +709,10 @@ int main() {
             window->request_fullscreen(false);
             window->pump();
             CHECK(window->take_fullscreen_switch(&full) && !full && !window->fullscreen());
+            CHECK(!window->take_refused());
+            window->request_screen(99);  // (none such: the menu is told, as of any switch the system refuses)
+            window->pump();
+            CHECK(window->take_refused() && !window->take_refused());
         }
     }
 #endif

@@ -80,6 +80,8 @@ public:
     // the game stood still for good.
     void request_fullscreen(bool on);
     void request_screen(int index) { screen_wanted_ = index; }  // by screens' order; full screen stays full screen there
+    // The system refused one of these since the last call (for the menu's note).
+    bool take_refused() { return refused_.exchange(false); }
     // Full screen at a refresh that is a whole multiple of 60 Hz, where the
     // desktop's isn't and the screen has one at its size.
     void request_even_refresh(bool on) { even_wanted_ = on; }
@@ -131,6 +133,7 @@ private:
     enum class Full { None, Off, On };
     std::atomic<Full> fullscreen_wanted_{Full::None}, fullscreen_switched_{Full::None};  // (request_fullscreen, take_fullscreen_switch)
     std::atomic<int> screen_wanted_{-1};      // request_screen
+    std::atomic<bool> refused_{false};        // take_refused
     std::atomic<bool> even_wanted_{false};    // request_even_refresh
     bool set_fullscreen(bool on);     // on the window's thread, as those below; false if the system refused (logged)
     bool move_to_screen(int index);

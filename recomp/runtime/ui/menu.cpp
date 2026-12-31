@@ -643,6 +643,7 @@ void Menu::tick() {
         s_.fullscreen = full;
         if (!open_) save();
     }
+    if (window_.take_refused() && open_) note_ = "The system refused the switch.";
     if (!ok_ || gone_) return;
     for (std::string& said : platform::file_writes().take_notes()) banner(std::move(said));
     if (std::exchange(screenshot_wanted_, false)) save_screenshot();

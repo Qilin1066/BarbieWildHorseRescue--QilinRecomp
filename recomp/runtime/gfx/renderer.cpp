@@ -690,6 +690,7 @@ private:
     // mode, or held full screen by another program): ten seconds of that end
     // the run.
     FailingFor swapchain_refused_;
+    int refuse_sizes_ = 0;  // (the tests': QILIN_REFUSE_SIZES)
     ShowWatch show_watch_;               // for the log: why nothing comes to the window, if nothing does
     std::string swap_why_ = "none";      // the display's last answer other than success
     std::chrono::steady_clock::time_point surface_gone_since_, surface_asked_;  // recreate_surface, while the window has none
@@ -1332,6 +1333,16 @@ void note_lost() { g_lost = g_running.load(); }
 bool on_lost_device() {
     const VulkanRenderer* now = g_running.load();
     return now && now->device_lost();
+}
+// For the tests, once a picture was shown: QILIN_LOSE_SURFACES=N, the window has another surface, and N are lost at
+// once; QILIN_REFUSE_SIZES=N, the driver has no answer N times when asked for the window's size.
+int left_of(const char* name) {
+    const char* const e = std::getenv(name);
+    return e ? std::atoi(e) : 0;
+}
+int& surfaces_to_lose() {
+    static int left = left_of("QILIN_LOSE_SURFACES");
+    return left;
 }
 std::string fault_text() {
     const VulkanRenderer* now = g_running.load();
@@ -2793,7 +2804,9 @@ bool VulkanRenderer::recreate_surface() {
     surface_asked_ = now;
     VkBool32 presents = VK_FALSE;
     // (Gone again already: an app left as it comes back. As none to be had.)
-    if (surface_ && surface_gone(vkGetPhysicalDeviceSurfaceSupportKHR(gpu_, queue_family_, surface_, &presents))) {
+    if (surface_ && surface_gone(surfaces_to_lose() > 0 ? (--surfaces_to_lose(), VK_ERROR_SURFACE_LOST_KHR)
+                                                       : vkGetPhysicalDeviceSurfaceSupportKHR(gpu_, queue_family_, surface_, &presents))) {
+        std::fprintf(stderr, "qilin: Vulkan: the window's new surface was lost at once\n");
         vkDestroySurfaceKHR(instance_, surface_, nullptr);
         surface_ = VK_NULL_HANDLE;
     }
@@ -2928,11 +2941,21 @@ void VulkanRenderer::drop_unused_images() {
 bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
     if (surface_lost_ && !recreate_surface()) return false;
     VkSurfaceCapabilitiesKHR caps{};
-    if (const VkResult asked = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps); surface_gone(asked)) {
+    if (const VkResult asked = refuse_sizes_ > 0 ? (--refuse_sizes_, VK_ERROR_UNKNOWN) : vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps);
+        surface_gone(asked)) {
         surface_lost_ = true;  // made again at the next frame; this one isn't shown
         return false;
-    } else {
+    } else if (asked == VK_ERROR_DEVICE_LOST) {
         check(asked, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+    } else if (asked != VK_SUCCESS) {
+        // While the screen changes mode (full screen, HDR, a monitor unplugged)
+        // a driver may have no answer: asked again at the next frame, for ten
+        // seconds, as for a swapchain it refuses below. (The Simpsons: Road Rage's.)
+        if (swapchain_refused_.failed(std::chrono::steady_clock::now()) > std::chrono::seconds(10)) fatal("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", asked);
+        swap_why_ = vk_result_text(asked);
+        swap_stale_ = true;
+        not_shown("asked for its size, the driver answered " + swap_why_);
+        return false;
     }
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == UINT32_MAX) {  // the window takes its size from the swapchain (Wayland)
@@ -3122,6 +3145,10 @@ void VulkanRenderer::show(Target& frame) {
     // The app back in front: Android gave the window another surface, and what a maker's driver says of the old one is
     // not always that it is lost.
     if (config_.surface.renewed && config_.surface.renewed() && surface_) surface_lost_ = swap_stale_ = renewed_ = true;
+    if (static bool told = false; swapchain_ && !std::exchange(told, true)) {  // (the tests')
+        if (surfaces_to_lose() > 0) surface_lost_ = swap_stale_ = renewed_ = true;
+        if ((refuse_sizes_ = left_of("QILIN_REFUSE_SIZES")) > 0) swap_stale_ = true;
+    }
     const bool resized = w != swap_requested_.width || h != swap_requested_.height;
     if (resized) suboptimal_remakes_ = 0;  // a new size: a new count
     if (!swapchain_ || swap_stale_ || surface_lost_ || resized)
