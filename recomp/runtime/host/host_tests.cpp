@@ -1393,6 +1393,15 @@ int main() {
     {
         host::register_kernel();
         Guest g;
+        // The drive's queue of requests, as CancelIo walks it: empty, so its head points at itself.
+        const uint32_t channel = g.alloc(256), queue = channel + 0x28;
+        host::init_kernel_data(g.c, 357, channel);
+        CHECK(g.u32(queue) == queue && g.u32(queue + 4) == queue);
+        // The game's own failed checks: the stop names the caller and what the game printed last.
+        CHECK(host::failed_check_text(0x14FF9F) == "the game stopped itself at a failed check (DbgBreakPoint, called from 0014FF9F)");
+        host::note_guest_message("out of memory: 1234 bytes");
+        host::note_guest_message("");
+        CHECK(host::failed_check_text(0x14FF9F).ends_with("; its last message: out of memory: 1234 bytes"));
         const uint32_t time = g.alloc(8), fields = g.alloc(16), back = g.alloc(8);
         auto put64 = [&](uint32_t a, uint64_t value) { std::memcpy(g.ram.get() + a, &value, 8); };
         auto get64 = [&](uint32_t a) { uint64_t value; std::memcpy(&value, g.ram.get() + a, 8); return value; };
@@ -1560,6 +1569,31 @@ int main() {
                 CHECK(!host::notification_passed(500, 1900, 1100, 1000, 2000) && !host::notification_passed(3500, 1900, 1100, 1000, 2000));
                 CHECK(host::notification_passed(3900, 3800, 100, 0, 4000) && host::notification_passed(50, 3800, 100, 0, 4000));
             }
+            {
+                // A stream the game let go of at a raised IRQL is kept until its flushed packet can be reported. The
+                // submix it fed is released meanwhile: the stream lets go of it (that stopped the game).
+                const uint32_t kpcr = guest.alloc(0x100), stream_desc = guest.alloc(24), packet = guest.alloc(24), status = guest.alloc(4);
+                guest.c.fs_base = kpcr;
+                guest.put32(desc + 4, 0x2000); guest.put32(desc + 8, 0);  // DSBCAPS_MIXIN
+                CHECK(guest.call_xdk("IDirectSound_CreateSoundBuffer", {device, desc, result, 0}) == 0);
+                const uint32_t submix = guest.u32(result);
+                guest.put32(stream_desc + 4, 2); guest.put32(stream_desc + 8, format);
+                CHECK(guest.call_xdk("IDirectSound_CreateSoundStream", {device, stream_desc, result, 0}) == 0);
+                const uint32_t stream = guest.u32(result);
+                CHECK(guest.call_xdk("CDirectSoundStream_SetOutputBuffer", {stream, submix}) == 0);
+                guest.put32(packet, guest.alloc(22050)); guest.put32(packet + 4, 22050); guest.put32(packet + 12, status);
+                CHECK(guest.call_xdk("CDirectSoundStream_Process", {stream, packet, 0}) == 0);
+                const uint32_t pending = guest.u32(status);
+                guest.ram[kpcr + 0x24] = 2;  // DISPATCH_LEVEL: nothing is reported
+                CHECK(guest.call_xdk("CDirectSoundStream_Release", {stream}) == 0);
+                CHECK(guest.u32(status) == pending);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Release", {submix}) == 0);
+                guest.ram[kpcr + 0x24] = 0;
+                host::pump_audio(guest.c);
+                guest.call_xdk("DirectSoundDoWork", {});
+                CHECK(guest.u32(status) != pending);
+                guest.put32(desc + 4, 0);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
             host::pump_audio(guest.c);
         }
@@ -1612,6 +1646,28 @@ int main() {
         CHECK(motors != std::string::npos && then != std::string::npos && motors < then);
         CHECK(text.find("motors stopped", then) == std::string::npos);
         CHECK(text.find("stopped at 00001234: a test's stop") != std::string::npos);
+    }
+    // The game's own failed check (DbgBreakPoint) stops the run with its caller and its last message.
+    {
+        int out[2];
+        CHECK(pipe(out) == 0);
+        const pid_t child = fork();
+        if (child == 0) {
+            dup2(out[1], 2);
+            Guest g;
+            host::note_guest_message("a check failed");
+            g.call("DbgBreakPoint", {});
+            std::_Exit(0);
+        }
+        close(out[1]);
+        std::string text;
+        char buf[256];
+        for (ssize_t n; (n = read(out[0], buf, sizeof buf)) > 0;) text.append(buf, size_t(n));
+        close(out[0]);
+        int status = 0;
+        waitpid(child, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
+        CHECK(text.find("called from 00005555); its last message: a check failed") != std::string::npos);
     }
     // An access to guest memory that isn't mapped stops the runtime, naming
     // the guest address (guest_ram.cpp's fault handler), in a child process.
@@ -1752,6 +1808,11 @@ int main() {
             const host::PackImage* p = packs.replacement(name, true);
             CHECK(p && p->width == 4 && p->height == 2 && p->levels == 3 && p->pixels == px);
             CHECK(packs.replaced() == 1);
+            // The system short of memory: the picture drawn already is let go, and read again when asked for again.
+            CHECK(packs.low_memory() == px.size() * sizeof(uint32_t) && packs.low_memory() == 0);
+            CHECK(!packs.ready(name));  // (asks for it)
+            packs.wait_idle();
+            CHECK(!packs.update() && packs.low_memory() == 0 && packs.ready(name));  // (not drawn yet: it stays)
             // Reload: what was read is dropped, the folder read again.
             packs.reload();
             CHECK(packs.update() && !packs.has(name) && !packs.ready(name) && packs.generation() == 4);

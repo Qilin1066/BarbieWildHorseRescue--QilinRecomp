@@ -375,6 +375,10 @@ uintptr_t fault_pc(const void* ucontext);  // the instruction a signal's third a
 // Fills in the object behind a kernel data export (XeImageFileName,
 // HalDiskCachePartitionCount …) at `addr`, which its thunk slot points to.
 void init_kernel_data(rt::Context& c, uint32_t ordinal, uint32_t addr);
+// What the game last printed (OutputDebugStringA) is kept for the stop its own failed checks end in
+// (DbgBreakPoint), whose words these are.
+void note_guest_message(const std::string& text);
+std::string failed_check_text(uint32_t caller);
 // The XBE's sections, for XeLoadSection and XeUnloadSection, which take the
 // section header's guest address. Those not preloaded ($$XTIMAGE and the
 // like) keep their file data in `bytes` and are read in on the first load.

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1165,6 +1166,13 @@ void hal_return_to_firmware(rt::Context& c) {
     std::exit(routine == 4 ? 1 : 0);
 }
 
+// VOID DbgBreakPoint(VOID) (5): where the engine's own failed checks end (an allocation refused, say),
+// once it has printed what failed (OutputDebugStringA). The console would wait for a debugger there, so
+// the run stops, naming the check and what was printed last.
+void dbg_break_point(rt::Context& c) {
+    rt::trap(kernel_addr(5), failed_check_text(rt::ld32(mem(c), c.esp, 0)).c_str());
+}
+
 // AvGetSavedDataAddress (2), AvSetSavedDataAddress (4): the display data a
 // title keeps across a reboot; AvSendTVEncoderOption (3): the analog
 // encoder's settings, which Vulkan's host display has no use for.
@@ -1181,6 +1189,7 @@ void av_send_tv_encoder_option(rt::Context& c) {
 }
 
 constexpr KernelFn kKernel[] = {
+    {"DbgBreakPoint", 0, dbg_break_point},
     {"AvGetSavedDataAddress", 0, av_get_saved_data_address},
     {"AvSetSavedDataAddress", 4, av_set_saved_data_address},
     {"AvSendTVEncoderOption", 16, av_send_tv_encoder_option},
@@ -1270,9 +1279,29 @@ void init_kernel_data(rt::Context& c, uint32_t ordinal, uint32_t addr) {
         case 40:  // HalDiskCachePartitionCount: the retail drive's three cache partitions
             st(c, addr, 3);
             break;
+        case 357:  // IdexChannelObject: its queue of waiting requests (DeviceQueue.DeviceListHead) empty, a head that points
+                   // at itself. XAPI's CancelIo walks it until it is back at the head: from zeros it never was.
+            st(c, addr + 0x28, addr + 0x28);
+            st(c, addr + 0x2C, addr + 0x28);
+            break;
         default:  // the rest start as zero: no launch data (LaunchDataPage), retail hardware flags …
             break;
     }
+}
+
+namespace {
+std::mutex g_message_lock;
+std::string g_message;
+}  // namespace
+void note_guest_message(const std::string& text) {
+    if (text.empty()) return;
+    const std::lock_guard l(g_message_lock);
+    g_message = text.substr(0, 400);
+}
+std::string failed_check_text(uint32_t caller) {
+    const std::lock_guard l(g_message_lock);
+    return strf("the game stopped itself at a failed check (DbgBreakPoint, called from %08X)", caller) +
+           (g_message.empty() ? std::string() : "; its last message: " + g_message);
 }
 
 void set_demand_sections(std::vector<DemandSection> sections) { demand_sections() = std::move(sections); }

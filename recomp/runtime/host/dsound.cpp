@@ -717,8 +717,13 @@ void buffer_release(rt::Context& c) {
     const uint32_t refs = --b.refs;
     if (refs == 0) {
         catch_up(c);
-        for (auto& [addr, other] : ds().buffers)
-            if (other->output == a) unmodelled("IDirectSoundBuffer_Release", "releasing a submix buffer other buffers still feed");
+        for (auto& [addr, other] : ds().buffers) {
+            if (other->output != a) continue;
+            // A stream the game has released already, kept only until its flushed packets are reported
+            // (stream_release, at a raised IRQL), plays nothing more: it lets go of the submix.
+            if (other->refs == 0 && other->stream && !other->voice.playing()) other->output = 0;
+            else unmodelled("IDirectSoundBuffer_Release", "releasing a submix buffer other buffers still feed");
+        }
         if (b.block3d) ds().spare_3d.push_back(b.block3d);
         if (b.own) ds().spare_memory.emplace(b.own_bytes, b.own);
         drop_notifies(b);
