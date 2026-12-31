@@ -429,12 +429,13 @@ static const SDL_DisplayMode* full_mode(SDL_Window* window, bool even) {
 // Whether the system took it.
 bool Window::take_full_mode() {
     mode_screen_ = SDL_GetDisplayForWindow(window_);
-    return SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_));
+    return SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_ && !in_game_mode()));
 }
 bool Window::set_fullscreen(bool on) {
 #if defined(__ANDROID__)
     on = true;  // (the whole screen, always)
 #endif
+    on = on || in_game_mode();
     if (on == fullscreen()) return true;
     if (on) take_full_mode();  // (refused: borderless, as without)
     if (SDL_SetWindowFullscreen(window_, on)) return true;
@@ -627,7 +628,7 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         case SDL_EVENT_KEY_DOWN:
             if (fullscreen_keys(e)) {
                 const bool requested = !fullscreen();
-                if (set_fullscreen(requested)) fullscreen_switched_ = requested ? Full::On : Full::Off;  // (refused: said in the log)
+                if (!in_game_mode() && set_fullscreen(requested)) fullscreen_switched_ = requested ? Full::On : Full::Off;  // (refused: said in the log)
             }
             break;
 #endif

@@ -375,6 +375,8 @@ uintptr_t fault_pc(const void* ucontext);  // the instruction a signal's third a
 // Fills in the object behind a kernel data export (XeImageFileName,
 // HalDiskCachePartitionCount …) at `addr`, which its thunk slot points to.
 void init_kernel_data(rt::Context& c, uint32_t ordinal, uint32_t addr);
+// DbgPrint's message, from its arguments on the guest's stack.
+std::string debug_print_text(const rt::Context& c);
 // What the game last printed (OutputDebugStringA) is kept for the stop its own failed checks end in
 // (DbgBreakPoint), whose words these are.
 void note_guest_message(const std::string& text);

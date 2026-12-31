@@ -535,7 +535,7 @@ void Menu::toggle() {
 void Menu::close() {
     // (Saved from the window as it was, a one-off --fullscreen became
     // fullscreen = on for every start after.)
-    if (const bool full = window_.fullscreen(); full != window_full_) window_full_ = full, s_.fullscreen = full;
+    if (const bool full = window_.fullscreen(); full != window_full_ && !platform::Window::in_game_mode()) window_full_ = full, s_.fullscreen = full;
     save();
     if (input_) input_->drop_quick();
     pause_why_ = nullptr;
@@ -1121,10 +1121,14 @@ void Menu::display_page() {
     }
 #if !defined(QILIN_MENU_HANDHELD)  // a phone or tablet: the whole screen, always
     ImGui::SeparatorText("Window");
-    bool full = window_.fullscreen();
+    const bool game_mode = platform::Window::in_game_mode();  // (the box is the desktop's there)
+    bool full = game_mode ? s_.fullscreen : window_.fullscreen();
     // (Saved only as the window is, by tick: a switch the system refused isn't
     // kept as full screen for the next start.)
-    if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) window_.request_fullscreen(full);
+    if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
+        if (game_mode) s_.fullscreen = full;
+        else window_.request_fullscreen(full);
+    }
     {
         int on = -1;
         const std::vector<std::string> screens = window_.screens(&on);

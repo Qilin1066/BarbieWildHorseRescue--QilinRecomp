@@ -9,10 +9,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "window_place.hpp"
@@ -73,6 +75,17 @@ public:
     // The screens by name, the one the window is on in *current (-1: not
     // known), for the settings menu; none where there's no choice (phones).
     std::vector<std::string> screens(int* current) const;
+    // Steam's game mode (gamescope) shows every window over the whole screen, a smaller one enlarged and blurred, and only
+    // pretends to change the screen's mode: there the settings' full screen is the desktop's alone, and left as it is.
+    static bool in_game_mode() {
+#if defined(__linux__) && !defined(__ANDROID__)
+        const char* const desktop = std::getenv("XDG_CURRENT_DESKTOP");
+        const char* const gamescope = std::getenv("GAMESCOPE_WAYLAND_DISPLAY");
+        return (desktop && std::string_view(desktop) == "gamescope") || (gamescope && *gamescope);
+#else
+        return false;
+#endif
+    }
     bool fullscreen() const;
     // Asked for from any thread, done by the next pump (a refusal is logged).
     // Never done from the game's: a window's change from another thread waits

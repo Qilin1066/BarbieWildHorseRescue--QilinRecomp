@@ -62,7 +62,7 @@ The XBE's preloaded sections that are neither writable nor code (`.rdata`, after
 | `hello` | calls the kernel through its thunk table, loops, writes its BSS | the entry point returns 42 |
 | `x87` | keeps values on the x87 stack across calls (1 + 2.25 and 2.25, stored as integers) | the entry point returns 87 |
 | `files` | opens `\Device\CdRom0\HELLO.TXT`, reads it, closes it | it returns the sum of the file's bytes |
-| `missing` | calls a kernel function the runtime lacks | the runtime stops naming `DbgPrint`, its ordinal and the caller |
+| `missing` | calls a kernel function the runtime lacks | the runtime stops naming `DbgPrompt`, its ordinal and the caller |
 
 So the whole path, from an executable through the lifter and each CI compiler to a running native program over the native kernel, is exercised on every push. New kernel work gets a program here.
 

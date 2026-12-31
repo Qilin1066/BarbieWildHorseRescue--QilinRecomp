@@ -47,6 +47,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A graphics driver that has no answer for the window's size while the screen changes mode is asked again for up to ten seconds. It ended the game.
 - Windows: switching full screen or the screen in the settings menu no longer freezes the game, and a graphics driver that asks something of the window while the game draws is answered.
 - When one of the game's own checks fails, the message names the check and what the game said of it.
+- Sound: when the system changes to another playback device (a Bluetooth headset connecting), the game no longer stands still until that one is open.
+- Steam Deck: in game mode the full screen box in the menu is the desktop's setting only, F11 leaves the game over the whole screen, and the screen's refresh rate is left to game mode.
+- A message the game writes for the console's debugger goes into the log. It ended the game.
 
 ## [0.22.0] - 2026-12-27
 
