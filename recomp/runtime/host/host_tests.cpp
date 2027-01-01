@@ -42,6 +42,7 @@
 #include "short_memory.hpp"
 #include "sched.hpp"
 #include "surface_memory.hpp"
+#include "test_crash.hpp"
 #include "start_up.hpp"
 #include "stop_notice.hpp"
 #include "strf.hpp"
@@ -61,6 +62,7 @@ namespace {
 int failures = 0;
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
+        host::test::at_check(__LINE__, #cond);                                           \
         if (!(cond)) {                                                                   \
             std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
             ++failures;                                                                  \
@@ -141,7 +143,14 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
 }
 }  // namespace
 
-int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+int main(int argc, char** argv) {
+    host::test::tell_crashes();
+    if (argc > 1 && std::string_view(argv[1]) == "--fall") {  // (this program again: see below)
+        const volatile uintptr_t nowhere = 16;
+        CHECK(nowhere == 16);
+        *reinterpret_cast<volatile int*>(nowhere) = 1;
+        std::_Exit(0);
+    }
 #if defined(_WIN32)
     // (This program again, for the game's own failed check: see below.)
     if (argc == 2 && std::string_view(argv[1]) == "--failed-check") {
@@ -151,6 +160,26 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         host::note_guest_message("a check failed");
         g.call("DbgBreakPoint", {});
         std::_Exit(0);
+    }
+#endif
+#if !defined(__SANITIZE_ADDRESS__)  // (which reports falls itself)
+    // A fall of this program names the check it had come to (test_crash.hpp).
+    {
+#if defined(_WIN32)
+        std::FILE* const f = _popen((std::string("\"\"") + argv[0] + "\" --fall 2>&1\"").c_str(), "r");
+#else
+        std::FILE* const f = popen((std::string("'") + argv[0] + "' --fall 2>&1").c_str(), "r");
+#endif
+        std::string said;
+        char part[256];
+        while (f && std::fgets(part, sizeof part, f)) said += part;
+#if defined(_WIN32)
+        CHECK(f && _pclose(f) != 0);
+        CHECK(said.find("exception C0000005 on the tests' own thread") != std::string::npos);
+#else
+        CHECK(f && pclose(f) != 0);
+#endif
+        CHECK(said.find("the test fell at or after its checks in lines ") != std::string::npos && said.find(": nowhere == 16") != std::string::npos);
     }
 #endif
     // No lifted build here: the replacements find made-up addresses for what they look up.

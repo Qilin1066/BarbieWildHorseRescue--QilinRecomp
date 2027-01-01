@@ -542,11 +542,17 @@ add_test(NAME qilin_png_read_test COMMAND qilin_png_read_test)
 add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)
 target_compile_definitions(qilin_host_tests PRIVATE QILIN_VERSION="${PROJECT_VERSION}")  # the build's line
+if(MSVC)
+    target_link_options(qilin_host_tests PRIVATE /DEBUG /OPT:REF /OPT:ICF)  # a fall's calls by name (host/test_crash.hpp); the code as without
+endif()
 add_test(NAME qilin_host_tests COMMAND qilin_host_tests)
 # A guest thread giving the processor up for a host call (a file read) on
 # the real-time scheduler, which host_tests' virtual time never does.
 add_executable(qilin_sched_blocking_test recomp/runtime/host/sched_blocking_test.cpp recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_sched_blocking_test PRIVATE qilin_host qilin_warnings)
+if(MSVC)
+    target_link_options(qilin_sched_blocking_test PRIVATE /DEBUG /OPT:REF /OPT:ICF)  # a fall's calls by name (host/test_crash.hpp); the code as without
+endif()
 add_test(NAME qilin_sched_blocking_test COMMAND qilin_sched_blocking_test)
 set_tests_properties(qilin_sched_blocking_test PROPERTIES TIMEOUT 60)
 

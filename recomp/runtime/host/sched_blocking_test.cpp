@@ -34,12 +34,14 @@
 
 #include "host.hpp"
 #include "sched.hpp"
+#include "test_crash.hpp"
 
 namespace {
 using namespace qilin;
 int failures = 0;
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
+        host::test::at_check(__LINE__, #cond);                                           \
         if (!(cond)) {                                                                   \
             std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
             ++failures;                                                                  \
@@ -133,6 +135,7 @@ struct Guest {
 }  // namespace
 
 int main() {
+    host::test::tell_crashes();
     namespace fs = std::filesystem;
     host::use_test_build_tables();
     host::register_kernel();
