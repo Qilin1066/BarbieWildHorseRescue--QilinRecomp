@@ -161,6 +161,7 @@ struct DirectSound {
     std::string dump_path;
     uint8_t* mem = nullptr;  // guest RAM, for the mixer thread
     size_t mem_size = 0;
+    bool over = false;       // stopped for good (stop): `mem` may be gone, and nothing is mixed any more
     audio::Bins bins;
     audio::I3dl2Reverb reverb;
     // SetI3DL2Listener with DS3D_DEFERRED: applied at the next commit.
@@ -187,9 +188,30 @@ struct DirectSound {
             wake.notify_all();
             mixer.join();
         }
+        const std::lock_guard lock(m);  // (a guest thread may be in a call)
+        over = true;
         if (wav && !wav->close()) std::fprintf(stderr, "qilin: %s: %s\n", dump_path.c_str(), wav->error().c_str());
         wav.reset();
         out = nullptr;
+    }
+    // After a stop, for another run in this process (register_dsound): the
+    // device, its buffers and the guest memory they play from were the last
+    // one's. Kept, they were mixed on from memory that had been freed.
+    void forget() {
+        if (!over) return;
+        object = refs = listener = 0;
+        buffers.clear();
+        spare_objects.clear();
+        spare_3d.clear();
+        spare_memory.clear();
+        completions.clear();
+        notify_events.clear();
+        mem = nullptr, mem_size = 0;
+        reverb = {};
+        pending_i3dl2.reset();
+        mixed = clock_floor = 0;
+        paused = false;
+        quit = over = false;
     }
     ~DirectSound() { stop(); }
 };
@@ -440,7 +462,7 @@ void notify_moved(Buffer& b) {
 // Brings the mix up to now (the lock held).
 void catch_up_locked() {
     DirectSound& d = ds();
-    if (!d.object) return;
+    if (!d.object || d.over) return;
     const uint64_t target = audio_now();
     if (d.out && target > d.mixed) d.out->prepare_catch_up(target - d.mixed);
     while (d.mixed < target) {
@@ -1931,8 +1953,12 @@ void pump_audio(rt::Context& c) {
 void shutdown_dsound() { ds().stop(); }
 
 void register_dsound(const std::string& dump_wav, platform::AudioOut* out) {
-    ds().dump_path = dump_wav;
-    ds().out = out;
+    {
+        Lock lock_(ds().m);
+        ds().forget();
+        ds().dump_path = dump_wav;
+        ds().out = out;
+    }
     add_idle_hook(pump_audio);
     register_mmio_read(0xFE80200C, "APU global sample counter", apu_global_sample_count);
     for (const DsFn& f : kDs) {
