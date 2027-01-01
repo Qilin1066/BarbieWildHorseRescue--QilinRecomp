@@ -196,7 +196,9 @@ struct DirectSound {
     }
     // After a stop, for another run in this process (register_dsound): the
     // device, its buffers and the guest memory they play from were the last
-    // one's. Kept, they were mixed on from memory that had been freed.
+    // one's. Kept, they were mixed on from memory that had been freed. So was
+    // what the limiter and the filters held of its sound, which began the new
+    // one's. The player's settings stay.
     void forget() {
         if (!over) return;
         object = refs = listener = 0;
@@ -209,6 +211,11 @@ struct DirectSound {
         mem = nullptr, mem_size = 0;
         reverb = {};
         pending_i3dl2.reset();
+        limiter = {};
+        night = {};
+        sides = {};
+        gain = {};
+        peak = 0;
         mixed = clock_floor = 0;
         paused = false;
         quit = over = false;
@@ -340,7 +347,8 @@ uint64_t audio_now() {
     if (!d.object) return 0;
     const auto at = d.paused ? d.paused_at : host::clock::now();
     uint64_t now = uint64_t(std::chrono::duration<double>(at - d.epoch).count() * audio::kOutputRate);
-    if (!d.paused && !host::clock::is_virtual() && now > d.mixed + kMaxCatchUp) {
+    // (After the end the mix stays where it is, and is no measure.)
+    if (!d.paused && !d.over && !host::clock::is_virtual() && now > d.mixed + kMaxCatchUp) {
         const uint64_t lost = now - d.mixed - kMaxCatchUp;
         d.epoch += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(double(lost) / audio::kOutputRate));

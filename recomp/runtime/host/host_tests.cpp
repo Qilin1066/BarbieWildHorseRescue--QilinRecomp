@@ -146,6 +146,9 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
 int main(int argc, char** argv) {
     host::test::tell_crashes();
     if (argc > 1 && std::string_view(argv[1]) == "--fall") {  // (this program again: see below)
+#if defined(_WIN32)
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);  // meant to fall: no box of Windows', and no wait for its report
+#endif
         const volatile uintptr_t nowhere = 16;
         CHECK(nowhere == 16);
         *reinterpret_cast<volatile int*>(nowhere) = 1;
@@ -162,7 +165,7 @@ int main(int argc, char** argv) {
         std::_Exit(0);
     }
 #endif
-#if !defined(__SANITIZE_ADDRESS__)  // (which reports falls itself)
+#if !defined(QILIN_TEST_ASAN)  // (which reports falls itself)
     // A fall of this program names the check it had come to (test_crash.hpp).
     {
 #if defined(_WIN32)
@@ -1705,6 +1708,13 @@ int main(int argc, char** argv) {
             CHECK(g.call_xdk("IDirectSound_Release", {device}) == 0);  // (its one reference)
             host::shutdown_dsound();
             host::pump_audio(g.c);  // nothing more is mixed
+            if (&g == &guest) {
+                // ... and the clock XACT reads goes on: the mix standing still
+                // was taken for a program that had, and the clock held back.
+                const uint32_t clock = rt::mmio_read32(0xFE80200C, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+                CHECK(rt::mmio_read32(0xFE80200C, 0) - clock >= 1299 * 48);
+            }
             std::ifstream in(wav, std::ios::binary);
             in.seekg(44);
             int loudest = 0;
@@ -1718,6 +1728,7 @@ int main(int argc, char** argv) {
         const std::string own = std::to_string(std::random_device{}());
         CHECK(run(last, 0x80, 0x80, folder / (own + "-last-run.wav")) == 0);
         CHECK(run(guest, 0xC0, 0x40, folder / (own + "-this-run.wav")) > 1000);
+        CHECK(run(last, 0x80, 0x80, folder / (own + "-next-run.wav")) == 0);  // (it began with the one before's last 1.5 ms, which the limiter held)
     }
 
     {
