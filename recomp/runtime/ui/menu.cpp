@@ -1,6 +1,7 @@
 #include "menu.hpp"
 
 #include <array>
+#include <bit>
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -18,8 +19,11 @@
 #include <vector>
 
 #include "audio_out.hpp"
+#include "face_letters.hpp"
+#include "found_files.hpp"
 #include "file_worker.hpp"
 #include "device_lost.hpp"
+#include "easy_controls.hpp"
 #include "gfx.hpp"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
@@ -35,9 +39,12 @@
 #include "pad_words.hpp"
 #include "path.hpp"
 #include "quick_choice.hpp"
+#include "report_details.hpp"
 #include "screenshot_name.hpp"
 #include "texture.hpp"
 #include "window.hpp"
+#include "window_place.hpp"
+#include "log.hpp"
 
 #ifndef QILIN_VERSION
 #define QILIN_VERSION "?"
@@ -116,10 +123,67 @@ constexpr const char* kTouchHint = "Touch the screen for the controls; the cog a
 
 // The control a controller's own button is, or -1.
 int pad_control(int button) {
-    platform::Control c{};
-    return platform::pad_control_for_button(button, &c) ? int(c) : -1;
+    using namespace platform;
+    switch (button) {
+        case SDL_GAMEPAD_BUTTON_SOUTH: return kCtlA;
+        case SDL_GAMEPAD_BUTTON_EAST: return kCtlB;
+        case SDL_GAMEPAD_BUTTON_WEST: return kCtlX;
+        case SDL_GAMEPAD_BUTTON_NORTH: return kCtlY;
+        case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return kCtlBlack;
+        case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return kCtlWhite;
+        case SDL_GAMEPAD_BUTTON_START: return kCtlStart;
+        case SDL_GAMEPAD_BUTTON_BACK: return kCtlBack;
+        case SDL_GAMEPAD_BUTTON_DPAD_UP: return kCtlUp;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return kCtlDown;
+        case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return kCtlLeft;
+        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return kCtlRight;
+        case SDL_GAMEPAD_BUTTON_LEFT_STICK: return kCtlLeftThumb;
+        case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return kCtlRightThumb;
+        case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1: return kExtraPaddle1;
+        case SDL_GAMEPAD_BUTTON_LEFT_PADDLE1: return kExtraPaddle2;
+        case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2: return kExtraPaddle3;
+        case SDL_GAMEPAD_BUTTON_LEFT_PADDLE2: return kExtraPaddle4;
+        case SDL_GAMEPAD_BUTTON_TOUCHPAD: return kExtraTouchpad;
+        case SDL_GAMEPAD_BUTTON_MISC1: return kExtraMisc;
+        default: return -1;
+    }
 }
-bool pad_held() { return platform::gamepad_held(); }
+
+// The same by letter, where SDL's gamepad `id` has Nintendo's and the player wants them so.
+int pad_control(SDL_JoystickID id, int button, bool letters) {
+    return pad_control(letters && platform::letters_swapped(SDL_GetGamepadFromID(id)) ? int(platform::by_letter(SDL_GamepadButton(button))) : button);
+}
+
+// The same for an axis pushed one way (SDL's sticks are positive right and down), or -1.
+int pad_control(int axis, bool positive) {
+    using namespace platform;
+    switch (axis) {
+        case SDL_GAMEPAD_AXIS_LEFTX: return positive ? kCtlLeftStickRight : kCtlLeftStickLeft;
+        case SDL_GAMEPAD_AXIS_LEFTY: return positive ? kCtlLeftStickDown : kCtlLeftStickUp;
+        case SDL_GAMEPAD_AXIS_RIGHTX: return positive ? kCtlRightStickRight : kCtlRightStickLeft;
+        case SDL_GAMEPAD_AXIS_RIGHTY: return positive ? kCtlRightStickDown : kCtlRightStickUp;
+        case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: return positive ? int(kCtlLeftTrigger) : -1;
+        case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: return positive ? int(kCtlRightTrigger) : -1;
+        default: return -1;
+    }
+}
+bool pad_held() {
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&count);
+    bool held = false;
+    for (int i = 0; ids && i < count && !held; ++i) {
+        SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i]);
+        if (!pad) continue;
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && !held; ++b) held = SDL_GetGamepadButton(pad, SDL_GamepadButton(b));
+        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT && !held; ++a) {
+            const int v = SDL_GetGamepadAxis(pad, SDL_GamepadAxis(a));
+            held = (a == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || a == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) ? v > 3000 : (v > 8000 || v < -8000);
+        }
+    }
+    SDL_free(ids);
+    return held;
+}
+
 
 // A controller's button, as the controller calls it.
 const char* pad_label(platform::Control c) {
@@ -165,9 +229,8 @@ struct Language {
 };
 // The console's languages the disc has string tables for. This US build always loads
 // the US English table; the runtime gives it the one asked for here instead
-// (host/game_hooks.cpp). The disc's Dutch and UK English tables have no console
-// language. The voices are English whatever the text.
-constexpr Language kLanguages[] = {{1, "English"}, {3, "Deutsch"}, {4, "Fran\xc3\xa7" "ais"}, {5, "Espa\xc3\xb1ol"}, {6, "Italiano"}};
+// (host/game_hooks.cpp). Dutch has no number on the console: 7 is ours. The voices are English whatever the text.
+constexpr Language kLanguages[] = {{1, "English"}, {3, "Deutsch"}, {4, "Fran\xc3\xa7" "ais"}, {5, "Espa\xc3\xb1ol"}, {6, "Italiano"}, {7, "Nederlands"}};
 
 // The display's own scale, less what the window's units already have of it (macOS, Wayland).
 float shown_scale(SDL_Window* window, float screen_scale) {
@@ -228,7 +291,10 @@ Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings
     ok_ = true;
     if (input_) input_->set_chord_filter([this](uint32_t id, unsigned physical) { return game_buttons(id, physical); });
     // (Only the first time: it lay over the picture at every start.)
-    if (std::exchange(s_.first_start, false)) hint_until_ = SDL_GetTicks() + 10000;
+    if (std::exchange(s_.first_start, false)) {
+        hint_until_ = SDL_GetTicks() + 10000;
+        keys_until_ = SDL_GetTicks() + 180000;  // (past the films, into the first choices)
+    }
 }
 
 bool Menu::start_drawing(const gfx::Overlay& o) {
@@ -315,7 +381,18 @@ void Menu::changed() {
 
 // Back and Start together open the menu; the game sees neither of them then
 // (menu_shortcut.hpp).
+bool Menu::shortcut(uint32_t id, bool start, bool down, bool allowed) {
+    const std::lock_guard lock(shortcut_mutex_);
+    return menu_shortcut_.button(id, start, down, open_, allowed, SDL_GetTicks());
+}
+
 unsigned Menu::game_buttons(uint32_t id, unsigned physical) {
+    // One read through Windows' XInput is looked at here once a frame
+    // (direct_pads): a press not seen there yet waits for that.
+    if (id >= platform::Input::kDirectId && id - platform::Input::kDirectId < direct_.size()) {
+        const uint16_t seen = direct_[id - platform::Input::kDirectId].buttons;
+        physical &= ((seen & platform::kPadBack) ? unsigned(MenuShortcut::kBack) : 0u) | ((seen & platform::kPadStart) ? unsigned(MenuShortcut::kStart) : 0u);
+    }
     const std::lock_guard lock(shortcut_mutex_);
     return menu_shortcut_.game_buttons(id, physical, SDL_GetTicks());
 }
@@ -386,6 +463,11 @@ bool Menu::handle(const SDL_Event& e) {
         io.ClearInputMouse();
     }
     if (preview_event.consume) return true;
+    if (e.type == SDL_EVENT_JOYSTICK_BATTERY_UPDATED && input_) {
+        const int port = input_->port_of(uint32_t(e.jbattery.which));
+        if (port >= 0 && low_battery_.now(uint32_t(e.jbattery.which), e.jbattery.percent, e.jbattery.state == SDL_POWERSTATE_ON_BATTERY))
+            banner("Controller " + std::to_string(port + 1) + "'s battery is low (" + std::to_string(e.jbattery.percent) + "%).");
+    }
     if (mute_pressed(e)) {
         mute(!s_.muted);
         return true;
@@ -394,27 +476,36 @@ bool Menu::handle(const SDL_Event& e) {
     // stick direction pressed, once what was held as it began (the button
     // that chose it) is let go (tick). Escape gives up.
     if (capture_ >= 0 && capture_pad_) {
-        platform::Control from{};
-        const bool pressed = pad_armed_ && ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && platform::pad_control_for_button(e.gbutton.button, &from)) ||
-                                            (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && platform::pad_control_for_axis(e.gaxis.axis, e.gaxis.value, &from)));
-        if (pressed) {
-            const auto c = platform::Control(capture_);
-            const platform::Control before = s_.pad[c];
-            note_.clear();
-            for (uint32_t other = 0; other < platform::kControlCount; ++other)
-                if (other != uint32_t(c) && s_.pad[other] == from && from != before)
-                    note_ = std::string(pad_label(from)) + " moved here from " + platform::control_label(platform::Control(other)) +
-                            ", which takes " + pad_label(before) + ".";
-            platform::bind_pad(s_, c, from);
-            capture_ = -1;
-            pad_quiet_ = true;  // (ImGui would take the button still held as a press)
-            changed();
-            return true;
+        int from = -1;
+        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) from = pad_control(e.gbutton.which, e.gbutton.button, s_.face_letters);
+        else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && (e.gaxis.value >= 16384 || e.gaxis.value <= -16384)) from = pad_control(e.gaxis.axis, e.gaxis.value > 0);
+        else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE) capture_ = -1, note_ = "Unchanged.";
+        if (capture_ >= 0 && SDL_GetTicks() >= capture_until_) capture_ = -1, from = -1, note_ = "Nothing was pressed: unchanged.";
+        if (from >= 0 && pad_armed_) take_button(platform::Control(from));
+        switch (e.type) {
+            // (The Space that began this let go: kept from ImGui, it held the
+            // key down for good, and the next press of it did nothing.)
+            case SDL_EVENT_KEY_UP: ImGui_ImplSDL3_ProcessEvent(&e); return true;
+            case SDL_EVENT_KEY_DOWN:
+            case SDL_EVENT_TEXT_INPUT:
+            case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            case SDL_EVENT_GAMEPAD_BUTTON_UP:
+            case SDL_EVENT_GAMEPAD_AXIS_MOTION: return true;
+            default: break;
         }
-        if (e.type == SDL_EVENT_KEY_DOWN) {
-            if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_ESCAPE) capture_ = -1, note_ = "Unchanged.";
-            return true;
-        }
+    }
+    // A mouse button does as a key for a control (not for the mute, which a click would press as well).
+    if (capture_ >= 0 && !capture_pad_ && capture_ != kMuteCapture && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && SDL_GetTicks() < capture_until_ &&
+        e.button.button >= 1 && e.button.button <= platform::kMouseKeys.size()) {
+        const std::string key = platform::kMouseKeys[e.button.button - 1];
+        note_.clear();
+        for (uint32_t c = 0; c < platform::kControlCount; ++c)
+            if (std::erase_if(s_.keys[c], [&](const std::string& k) { return SDL_strcasecmp(k.c_str(), key.c_str()) == 0; }) && int(c) != capture_)
+                note_ = key_label(key) + " moved here from " + platform::control_label(platform::Control(c)) + ".";
+        s_.keys[capture_].push_back(key);
+        capture_ = -1;
+        changed();
+        return true;
     }
     // Setting a control's key: the next key pressed (Escape gives up).
     if (capture_ >= 0 && !capture_pad_ && e.type == SDL_EVENT_KEY_DOWN) {
@@ -486,6 +577,11 @@ bool Menu::handle(const SDL_Event& e) {
                 toggle();
                 return true;
             }
+            if (screenshot_button(e.gbutton.button, SDL_GetGamepadTypeForID(e.gbutton.which),
+                                  mute_button(s_.mute_button) == mute_button(SDL_GAMEPAD_BUTTON_MISC1) || std::ranges::find(s_.pad, platform::kExtraMisc) != s_.pad.end())) {
+                screenshot_wanted_ = true;
+                return true;
+            }
             break;
         }
         default: break;
@@ -542,11 +638,10 @@ void Menu::close() {
     // fullscreen = on for every start after.)
     if (const bool full = window_.fullscreen(); full != window_full_ && !platform::Window::in_game_mode()) window_full_ = full, s_.fullscreen = full;
     save();
-    if (input_) input_->drop_quick();
     pause_why_ = nullptr;
     about_note_.clear();
     if (open_) ImGui::SetWindowFocus(nullptr);
-    if (open_) platform::hold_until_released();  // the press that closed it isn't also the game's
+    if (open_ && input_) input_->hold_until_released();  // the press that closed it isn't also the game's
     open_ = peek_ = false;
     window_.keep_pointer(false);
     preview_input_.clear();
@@ -641,6 +736,113 @@ void Menu::menu_finger_scroll() {
         ImGui::SetScrollY(on, std::clamp(on->Scroll.y - menu_step_.scroll, 0.0f, on->ScrollMax.y));
 }
 
+// The controller's button given to the control being set; the one that had it takes the old one.
+void Menu::take_button(platform::Control from) {
+    const auto c = platform::Control(capture_);
+    const platform::Control before = s_.pad[c];
+    note_.clear();
+    for (uint32_t other = 0; other < platform::kControlCount; ++other)
+        if (other != uint32_t(c) && s_.pad[other] == from && from != before)
+            note_ = std::string(pad_label(from)) + " moved here from " + platform::control_label(platform::Control(other)) + ", which takes " + pad_label(before) + ".";
+    platform::bind_pad(s_, c, from);
+    capture_ = -1;
+    pad_quiet_ = true;  // (ImGui would take the button still held as a press)
+    changed();
+}
+
+// A controller SDL doesn't list, read through Windows' XInput (seen in the
+// field: Windows had it, SDL none for the whole run), plays the game through
+// Input; the menu, which saw only SDL's events, couldn't be opened with Back
+// and Start or worked with it. Here its state is looked at once a frame
+// (each few milliseconds while the menu is up) for what SDL's events give.
+void Menu::direct_pads() {
+    if (!input_) return;
+    using namespace platform;
+    const bool focused = (SDL_GetWindowFlags(window_.sdl()) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    bool toggle_wanted = false;
+    for (uint32_t port = 0; port < direct_.size(); ++port) {
+        PadState now{};
+        direct_there_[port] = input_->direct_pad(port, &now);
+        if (!direct_there_[port] || !focused) now = PadState{};  // (without the focus, as let go)
+        const PadState was = std::exchange(direct_[port], now);
+        const uint32_t id = Input::kDirectId + port;
+        if (!direct_there_[port]) {
+            const std::lock_guard lock(shortcut_mutex_);
+            menu_shortcut_.remove(id);
+            continue;
+        }
+        const bool allowed = !peek_ && !preview_input_.waiting() && capture_ < 0 && !trying_pads_;
+        for (const bool start : {false, true}) {  // Back first: both in one look are the pair
+            const uint16_t bit = start ? kPadStart : kPadBack;
+            const bool down = (now.buttons & bit) != 0;
+            if (down != ((was.buttons & bit) != 0) && shortcut(id, start, down, allowed)) toggle_wanted = true;
+        }
+        const uint32_t pressed = platform::pressed_controls(now) & ~platform::pressed_controls(was);
+        if (peek_ && pressed) {  // any button comes back from looking at the picture, and isn't also the menu's
+            peek_ = false;
+            pad_quiet_ = true;
+            auto& io = ImGui::GetIO();
+            io.ClearEventsQueue();
+            io.ClearInputKeys();
+            io.ClearInputMouse();
+        } else if (capture_ >= 0 && capture_pad_ && pressed) {
+            take_button(Control(std::countr_zero(pressed)));
+        }
+    }
+    if (toggle_wanted) toggle();
+}
+
+bool Menu::direct_held() const {
+    return std::ranges::any_of(direct_, [](const platform::PadState& s) {
+        return s.buttons || std::ranges::any_of(s.analog, [](uint8_t v) { return v > 24; }) ||
+               std::ranges::any_of(s.thumbs, [](int16_t v) { return v > 8000 || v < -8000; });
+    });
+}
+
+// The direct controllers' buttons and sticks to ImGui (the strongest of
+// them, as SDL's backend merges its controllers), after its own frame.
+void Menu::direct_nav() {
+    if (!input_ || std::ranges::none_of(direct_there_, [](bool b) { return b; })) return;
+    using namespace platform;
+    ImGuiIO& io = ImGui::GetIO();
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    const auto strongest = [&](auto value) {
+        float v = 0.0f;
+        for (uint32_t port = 0; port < direct_.size(); ++port)
+            if (direct_there_[port]) v = std::max(v, std::clamp(value(direct_[port]), 0.0f, 1.0f));
+        return v;
+    };
+    static constexpr std::pair<ImGuiKey, uint16_t> kButtons[] = {
+        {ImGuiKey_GamepadStart, kPadStart},       {ImGuiKey_GamepadBack, kPadBack},       {ImGuiKey_GamepadDpadLeft, kPadLeft},
+        {ImGuiKey_GamepadDpadRight, kPadRight},   {ImGuiKey_GamepadDpadUp, kPadUp},       {ImGuiKey_GamepadDpadDown, kPadDown},
+        {ImGuiKey_GamepadL3, kPadLeftThumb},      {ImGuiKey_GamepadR3, kPadRightThumb}};
+    for (const auto& [key, bit] : kButtons)
+        io.AddKeyEvent(key, strongest([bit](const PadState& s) { return (s.buttons & bit) ? 1.0f : 0.0f; }) >= 0.5f);
+    static constexpr std::pair<ImGuiKey, PadAnalog> kAnalogButtons[] = {
+        {ImGuiKey_GamepadFaceDown, kPadA}, {ImGuiKey_GamepadFaceRight, kPadB}, {ImGuiKey_GamepadFaceLeft, kPadX},
+        {ImGuiKey_GamepadFaceUp, kPadY},   {ImGuiKey_GamepadL1, kPadWhite},    {ImGuiKey_GamepadR1, kPadBlack}};
+    for (const auto& [key, a] : kAnalogButtons)
+        io.AddKeyEvent(key, strongest([a](const PadState& s) { return float(s.analog[a]) / 255.0f; }) >= 0.5f);
+    // Triggers from rest, the sticks past SDL's suggested dead zone (8000), as the backend reads SDL's.
+    for (const auto& [key, a] : {std::pair{ImGuiKey_GamepadL2, kPadLeftTrigger}, std::pair{ImGuiKey_GamepadR2, kPadRightTrigger}}) {
+        const float v = strongest([a](const PadState& s) { return float(s.analog[a]) / 255.0f; });
+        io.AddKeyAnalogEvent(key, v > 0.1f, v);
+    }
+    struct Stick {
+        ImGuiKey key;
+        int axis;
+        float sign;
+    };
+    static constexpr Stick kSticks[] = {
+        {ImGuiKey_GamepadLStickLeft, 0, -1.0f}, {ImGuiKey_GamepadLStickRight, 0, 1.0f}, {ImGuiKey_GamepadLStickUp, 1, 1.0f},
+        {ImGuiKey_GamepadLStickDown, 1, -1.0f}, {ImGuiKey_GamepadRStickLeft, 2, -1.0f}, {ImGuiKey_GamepadRStickRight, 2, 1.0f},
+        {ImGuiKey_GamepadRStickUp, 3, 1.0f},    {ImGuiKey_GamepadRStickDown, 3, -1.0f}};
+    for (const Stick& stick : kSticks) {
+        const float v = strongest([&stick](const PadState& s) { return (stick.sign * float(s.thumbs[stick.axis]) - 8000.0f) / (32767.0f - 8000.0f); });
+        io.AddKeyAnalogEvent(stick.key, v > 0.1f, v);
+    }
+}
+
 void Menu::tick() {
     // Full screen as last left with F11 or Alt+Enter, kept for the next
     // start (it was saved only when this menu was closed afterwards).
@@ -652,6 +854,7 @@ void Menu::tick() {
     if (!ok_ || gone_) return;
     for (std::string& said : platform::file_writes().take_notes()) banner(std::move(said));
     if (std::exchange(screenshot_wanted_, false)) save_screenshot();
+    direct_pads();
     // The game paused by itself, under this menu, as the player has asked:
     // it went on while they were at another window, or with a flat battery
     // (the game never sees controller 1 go: the keyboard is there).
@@ -670,9 +873,9 @@ void Menu::tick() {
     const uint64_t now = SDL_GetTicks();
     // A controller's button being chosen: waiting starts once nothing is held,
     // or after a second and a half (a stick or button that hangs is never let go).
-    if (capture_ >= 0 && capture_pad_ && !pad_armed_ && (!platform::gamepad_held() || now + 3500 >= capture_until_)) pad_armed_ = true, capture_until_ = now + 5000;
+    if (capture_ >= 0 && capture_pad_ && !pad_armed_ && ((!pad_held() && !direct_held()) || now + 3500 >= capture_until_)) pad_armed_ = true, capture_until_ = now + 5000;
     if (!pad_quiet_) pad_quiet_from_ = now;
-    if (pad_quiet_ && (capture_ >= 0 || !platform::gamepad_held() || now - pad_quiet_from_ >= 3000)) pad_quiet_ = false;
+    if (pad_quiet_ && (capture_ >= 0 || (!pad_held() && !direct_held()) || now - pad_quiet_from_ >= 3000)) pad_quiet_ = false;
     if (capture_ >= 0 && now >= capture_until_) capture_ = -1, note_ = "Nothing was pressed: unchanged.";
     // The controls on the screen: by themselves on a phone or tablet while no
     // controller is connected, elsewhere only where the settings ask for them.
@@ -689,15 +892,15 @@ void Menu::tick() {
     const bool touch = (!open_ || peek_) && touch_.show() != platform::TouchControls::Show::None;
     if (touch && touch_.show() == platform::TouchControls::Show::All) hint_until_ = 0;  // (it has done its work, and lay over the buttons)
     const bool hint = !open_ && (now < hint_until_ || now < banner_until_);
-    const bool counter = !open_ && s_.performance_overlay;
-    if (!open_ && !hint && !counter && !touch) {
+    const bool counter = !open_ && s_.performance_overlay, keys = !open_ && keys_wanted(now);
+    if (!open_ && !hint && !counter && !touch && !keys) {
         if (drawing_) renderer_.set_overlay({}), drawing_ = false;
         return;
     }
     // The controls alone, and nothing about them changed: what was drawn last
     // is drawn again, without a new frame of ImGui's.
     TouchPicture picture;
-    if (touch && !open_ && !hint && !counter)
+    if (touch && !open_ && !hint && !counter && !keys)
         picture = {touch_.layout(), touch_.show(), touch_.left(), touch_.right(), touch_.pressed(), s_.touch_opacity, touch_.pad()};
     if (drawing_ && !textures_waiting_ && picture.show != platform::TouchControls::Show::None && picture == touch_drawn_) return;
     touch_drawn_ = picture;
@@ -723,7 +926,15 @@ void Menu::tick() {
         if (fonts->Fonts.empty()) fonts->AddFontDefault();  // (the menu's stays the first)
         touch_font_ = fonts->AddFontDefaultVector();
     }
-    qilin::text::name_buttons();
+    qilin::text::name_buttons(s_.face_letters);
+    letters_ = false;
+    if (s_.face_letters) {
+        int pads = 0;
+        SDL_JoystickID* const ids = SDL_GetGamepads(&pads);
+        for (int i = 0; ids && i < pads && !letters_; ++i) letters_ = platform::letters_swapped(SDL_GetGamepadFromID(ids[i]));
+        SDL_free(ids);
+    }
+    ImGui::GetIO().ConfigNavSwapGamepadButtons = letters_;
     ImGui_ImplVulkan_NewFrame();
     apply_menu_size(window_.sdl(), s_.menu_size, screen_scale_, open_ && finger_menu_);
     // The pointer is ImGui's to show while the menu is up; otherwise the
@@ -732,6 +943,7 @@ void Menu::tick() {
     if (open_ && !peek_) ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
     else ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     ImGui_ImplSDL3_NewFrame();
+    direct_nav();
     menu_finger_input();
     if (!((SDL_GetWindowFlags(window_.sdl()) & SDL_WINDOW_INPUT_FOCUS)) || peek_ || preview_input_.waiting() ||
         (capture_ >= 0 && capture_pad_) || pad_quiet_)
@@ -755,6 +967,7 @@ void Menu::tick() {
     }
 #endif
     if (touch) draw_touch(ImGui::GetBackgroundDrawList(), touch_.layout(), touch_.show() == platform::TouchControls::Show::All);
+    if (keys) draw_keys();
     if (counter) draw_frame_times();
     if (hint) draw_hint();
     else if (open_ && !peek_ && arranging_) draw_arranging();
@@ -869,6 +1082,71 @@ void Menu::draw_frame_times() {
     }
     for (const std::string& line : frame_details_) ImGui::TextUnformatted(line.c_str());
     ImGui::End();
+}
+
+// The game's pages and hints show an Xbox controller's buttons. A child at the
+// keyboard has none: each button in its colour, and the key that is it, in a
+// row at the bottom, right of the settings' hint.
+bool Menu::keys_wanted(uint64_t now) const {
+#if defined(QILIN_MENU_HANDHELD)
+    (void)now;
+    return false;
+#else
+    if (touch_device_ || (!s_.show_keys && now >= keys_until_)) return false;
+    for (uint32_t port = 0; input_ && port < platform::Input::kPorts; ++port)
+        if (input_->has_controller(port)) return false;
+    return true;
+#endif
+}
+void Menu::draw_keys() {
+    ImDrawList* const to = ImGui::GetBackgroundDrawList();
+    struct Shown {
+        const char* button;
+        ImU32 colour;
+        std::string key;
+    };
+    const auto key = [&](platform::Control c) { return s_.keys[size_t(c)].empty() ? std::string() : s_.keys[size_t(c)].front(); };
+    std::string moves;
+    for (const platform::Control c : {platform::kCtlLeftStickUp, platform::kCtlLeftStickLeft, platform::kCtlLeftStickDown, platform::kCtlLeftStickRight})
+        if (const std::string k = key(c); !k.empty()) moves += (moves.empty() ? "" : " ") + k;
+    const std::array<Shown, 9> shown{{{"+", IM_COL32(120, 120, 120, 255), moves},
+                                      {"A", IM_COL32(60, 150, 50, 255), key(platform::kCtlA)},
+                                      {"B", IM_COL32(190, 40, 40, 255), key(platform::kCtlB)},
+                                      {"X", IM_COL32(40, 90, 190, 255), key(platform::kCtlX)},
+                                      {"Y", IM_COL32(190, 140, 0, 255), key(platform::kCtlY)},
+                                      {"L", IM_COL32(90, 90, 90, 255), key(platform::kCtlLeftTrigger)},
+                                      {"R", IM_COL32(90, 90, 90, 255), key(platform::kCtlRightTrigger)},
+                                      {"Start", IM_COL32(60, 60, 60, 255), key(platform::kCtlStart)},
+                                      {"Back", IM_COL32(60, 60, 60, 255), key(platform::kCtlBack)}}};
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float size = ImGui::GetFontSize(), high = size * 1.5f, gap = size * 0.5f;
+    const auto wide = [&](const Shown& s) { return std::max(high, ImGui::CalcTextSize(s.button).x + size * 0.8f) + gap * 0.5f + ImGui::CalcTextSize(s.key.c_str()).x + gap * 1.6f; };
+    // As many rows as the window needs, upwards from its lower right corner.
+    std::vector<std::vector<const Shown*>> rows(1);
+    float used = 0;
+    const float room = vp->WorkSize.x - 4 * gap;
+    for (const Shown& s : shown) {
+        if (s.key.empty()) continue;
+        if (used > 0 && used + wide(s) > room) rows.emplace_back(), used = 0;
+        rows.back().push_back(&s), used += wide(s);
+    }
+    float y = vp->WorkPos.y + vp->WorkSize.y - gap - float(rows.size()) * (high + gap * 0.5f);
+    for (const auto& row : rows) {
+        float width = 0;
+        for (const Shown* s : row) width += wide(*s);
+        float x = vp->WorkPos.x + vp->WorkSize.x - gap - width;
+        to->AddRectFilled(ImVec2(x - gap * 0.5f, y - gap * 0.2f), ImVec2(x + width, y + high + gap * 0.2f), IM_COL32(0, 0, 0, 150), high * 0.5f);
+        for (const Shown* s : row) {
+            const ImVec2 letter = ImGui::CalcTextSize(s->button);
+            const float w = std::max(high, letter.x + size * 0.8f);
+            to->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + high), s->colour, high * 0.5f);
+            to->AddRect(ImVec2(x, y), ImVec2(x + w, y + high), IM_COL32(255, 255, 255, 200), high * 0.5f);
+            to->AddText(ImVec2(x + (w - letter.x) / 2, y + (high - letter.y) / 2), IM_COL32_WHITE, s->button);
+            to->AddText(ImVec2(x + w + gap * 0.5f, y + (high - letter.y) / 2), IM_COL32_WHITE, s->key.c_str());
+            x += wide(*s);
+        }
+        y += high + gap * 0.5f;
+    }
 }
 
 void Menu::draw_hint() {
@@ -1022,7 +1300,7 @@ void Menu::draw_menu() {
         {"Controls", &Menu::controls_page}, {"Display", &Menu::display_page}, {"Game", &Menu::game_page}};
     constexpr int kPageCount = int(std::size(kPages));
     if (gamepad && !nav_busy_ && capture_ < 0) {
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) close_asked_ = true;
+        if (ImGui::IsKeyPressed(letters_ ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight, false)) close_asked_ = true;
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) want_page_ = (page_ + 1) % kPageCount;
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) want_page_ = (page_ + kPageCount - 1) % kPageCount;
     }
@@ -1063,19 +1341,11 @@ void Menu::draw_menu() {
 
 // The picture's shape: the game's cameras widen to it (see host/aspect.cpp).
 void Menu::aspect_combo() {
-    struct Shape {
-        uint32_t w, h;
-        const char* name;
-    };
-    static const Shape kShapes[] = {
-        {0, 0, "Auto (the screen's shape)"}, {4, 3, "4:3 (the original)"}, {16, 10, "16:10"},
-        {16, 9, "16:9 (the console's widescreen)"}, {64, 27, "21:9 ultrawide"}, {32, 9, "32:9 super ultrawide"},
-    };
     std::string current = std::to_string(s_.aspect_w) + ":" + std::to_string(s_.aspect_h);
-    for (const Shape& k : kShapes)
+    for (const platform::PictureShape& k : platform::kPictureShapes)
         if (k.w == s_.aspect_w && k.h == s_.aspect_h) current = k.name;
     if (begin_list("Aspect ratio", current.c_str())) {
-        for (const Shape& k : kShapes)
+        for (const platform::PictureShape& k : platform::kPictureShapes)
             if (ImGui::Selectable(k.name, k.w == s_.aspect_w && k.h == s_.aspect_h)) s_.aspect_w = k.w, s_.aspect_h = k.h, changed();
         end_list();
     }
@@ -1091,20 +1361,21 @@ void Menu::aspect_combo() {
         return std::to_string(640 * sx) + "x" + std::to_string(480 * sy);
     };
     const std::string now = std::to_string(640 * renderer_.resolution_scale_x()) + "x" + std::to_string(480 * renderer_.resolution_scale_y());
-    // (The size in use is auto's only while auto is chosen: with 2x chosen,
-    // auto's entry named 2x's size as the window's.)
-    const std::string names[5] = {s_.resolution ? std::string("Auto (the window's size)") : "Auto (the window's size: " + now + ")", "1x, " + size_of(1) + " (the original)", "2x, " + size_of(2),
-                                  "3x, " + size_of(3), "4x, " + size_of(4)};
+    // (The size in use is auto's only while auto is chosen.)
+    constexpr uint32_t kMost = platform::Settings::kMostResolution;
+    std::vector<std::string> names = {s_.resolution ? std::string("Auto (the window's size)") : "Auto (the window's size: " + now + ")", "1x, " + size_of(1) + " (the original)"};
+    for (uint32_t k = 2; k <= kMost; ++k) names.push_back(std::to_string(k) + "x, " + size_of(k));
     {
         static const char* const kHud[] = {"At the screen's edges", "In the middle 4:3 (as on a 4:3 TV)", "Stretched (as the game draws it)"};
         int hud = int(s_.hud);
         if (list("HUD (wider than 4:3)", &hud, kHud, 3)) s_.hud = platform::Settings::Hud(hud), changed();
     }
-    if (begin_list("Render resolution", names[std::min<uint32_t>(s_.resolution, 4)].c_str())) {
-        for (uint32_t k = 0; k <= 4; ++k)
+    if (begin_list("Render resolution", names[std::min(s_.resolution, kMost)].c_str())) {
+        for (uint32_t k = 0; k <= kMost; ++k)
             if (ImGui::Selectable(names[k].c_str(), s_.resolution == k)) s_.resolution = k, changed();
         end_list();
     }
+    if (!s_.resolution && ImGui::Checkbox("Lower it where the graphics card is too slow for 60 frames a second", &s_.ease_resolution)) changed();
     // (Auto names the size in use itself.)
     if (const gfx::Renderer::Refusals refused = renderer_.refusals(); s_.resolution && refused.scale_x) {
         uint32_t sx = 1, sy = 1;
@@ -1146,6 +1417,7 @@ void Menu::display_page() {
             end_list();
         }
     }
+    window_sizes();
 #endif
     {
         const auto percent = [](uint32_t size) { return size == 100 ? std::string("100% (what suits the window)") : std::to_string(size) + "%"; };
@@ -1160,7 +1432,12 @@ void Menu::display_page() {
 #else
     if (ImGui::Button("Save a screenshot (F12)")) screenshot_wanted_ = true;
 #endif
-    dim_beside("(the picture without this menu, in the data folder)");
+#if !defined(QILIN_MENU_HANDHELD)
+    beside(button_width("Open the screenshots folder"));
+    folder_button("Open the screenshots folder", "screenshots");
+    if (!folder_note_.empty()) warn(folder_note_);
+#endif
+    dim("(the picture without this menu, in the data folder; a controller's Share button saves one too)");
     quick_choices();
     ImGui::SeparatorText("Picture");
     aspect_combo();
@@ -1240,6 +1517,9 @@ void Menu::display_page() {
         static const char* const kRates[] = {"Original (the console's)", "60", "The display's refresh rate", "Unlimited"};
         int rate = int(s_.frame_rate);
         if (list("Frame rate", &rate, kRates, 4)) s_.frame_rate = platform::Settings::FrameRate(rate), changed();
+#if !defined(QILIN_MENU_HANDHELD)
+        if (rate >= 2 && ImGui::Checkbox("60 at most on the computer's battery", &s_.battery_sixty)) changed();
+#endif
         if (window_.saves_power()) dim("(60 at most while this device saves its battery)");
         else if (window_.hot()) dim("(60 at most until this device has cooled down)");
         using Rate = platform::Settings::FrameRate;
@@ -1273,7 +1553,7 @@ void Menu::display_page() {
     if (ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay)) changed();
 #endif
     if (ImGui::Button("Look at the picture")) peek_ = true;
-    dim_beside("(any key or button comes back)");
+    dim_beside(finger_menu_ ? "(touch the screen to come back)" : "(any key or button comes back)");
 
     ImGui::SeparatorText("HUD");
     {
@@ -1328,6 +1608,14 @@ void Menu::display_page() {
     beside(box_width("Save the textures drawn"));
     if (ImGui::Checkbox("Save the textures drawn", &s_.dump_textures)) changed();
     dim("(textures/load and textures/dump in the data folder: <width>x<height>_<hash>.png)");
+    if (const auto found = platform::found_files().textures(); s_.texture_packs && found.read) {
+        if (found.used) ImGui::TextWrapped("Pictures found for textures: %s", std::to_string(found.used).c_str());
+        if (!found.archives.empty()) warn(found.archives.front() + " is an archive, which isn't read: unpack it there, then press Reload.");
+        else if (!found.used && found.misnamed) warn("The pictures in textures/load aren't named as the game's textures, so none is used.");
+    }
+#if !defined(QILIN_MENU_HANDHELD)
+    folder_button("Open the textures folder", "textures/load");
+#endif
     ImGui::SeparatorText("Graphics device");
     dim(("In use: " + renderer_.device_name() + ".").c_str());
     if (const std::vector<std::string>& cards = renderer_.cards(); cards.size() > 1 || !s_.graphics_card.empty()) {
@@ -1350,14 +1638,53 @@ void Menu::controls_page() {
     ImGui::SeparatorText("Controllers");
     int n = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
-    if (n == 0) dim(touch_device_ ? "None connected: touch the screen in the game to play with the controls drawn on it."
-                                  : "None connected: the keyboard plays controller 1.");
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetGamepadNameForID(ids[i]);
-        ImGui::BulletText("%s", name ? name : "A controller");
+        const int port = input_ ? input_->port_of(ids[i]) : -1;
+        // Which of the game's controllers each is, for two players sharing.
+        if (port >= 0) ImGui::BulletText("Controller %d: %s", port + 1, name ? name : "a controller");
+        if (port > 0) {
+            ImGui::PushID(port);
+            beside(button_width("Make it controller 1"));
+            if (small_button("Make it controller 1")) input_->make_first(uint32_t(port));
+            ImGui::PopID();
+        }
+        if (port >= 0 && n > 1 && s_.rumble && s_.rumble_strength) {  // (which of them it is)
+            ImGui::PushID(port);
+            beside(button_width("Shake it"));
+            if (small_button("Shake it")) input_->try_rumble(uint32_t(port));
+            ImGui::PopID();
+        }
+        if (port < 0) {
+            ImGui::BulletText("%s%s", name ? name : "A controller", input_ ? " (not used: the game takes four)" : "");
+            if (input_) {
+                ImGui::PushID(int(ids[i]));
+                beside(button_width("Make it controller 1"));
+                if (small_button("Make it controller 1")) input_->make_first_id(ids[i]);
+                ImGui::PopID();
+            }
+        }
     }
     SDL_free(ids);
+    // (One read through Windows' XInput, which SDL didn't list, was left out:
+    // "None connected" with a controller in the hand.)
+    for (uint32_t port = 0; port < direct_there_.size(); ++port)
+        if (direct_there_[port]) ImGui::BulletText("Controller %u (read through Windows' XInput)", port + 1), ++n;
+    unknown_pads();
+    if (input_)
+        for (const std::string& name : input_->refused_pads())
+            warn(name + ": connected, but this account may not read it. Install the steam-devices package (or its udev rules), connect it again and start the game anew.");
+    if (n == 0) dim(touch_device_ ? "None connected: touch the screen in the game to play with the controls drawn on it."
+                                  : "None connected: the keyboard plays controller 1.");
     if (input_) touch_settings();
+    {
+        static const char* const kPlayers[] = {"Player 1, with controller 1", "Player 2", "Player 3", "Player 4"};
+        int player = int(s_.keyboard_player) - 1;
+        if (list("The keyboard is", &player, kPlayers, 4)) s_.keyboard_player = uint32_t(player) + 1, changed();
+        if (player > 0) dim("(while controller 1 is connected; without one, the keyboard is player 1)");
+        if (ImGui::Checkbox("Two players at the keyboard", &s_.second_keys)) changed();
+        if (s_.second_keys) dim("Player 2: the arrows; A is right Ctrl, B the slash, X right Shift, Y the full stop (or the number pad's 0, full stop, 1 and 2), Start the number pad's Enter.");
+    }
     if (ImGui::Checkbox("Rumble", &s_.rumble)) changed();
     if (s_.rumble) {
         int strength = int(s_.rumble_strength);
@@ -1368,10 +1695,29 @@ void Menu::controls_page() {
             if (ImGui::Button("Try it")) input_->try_rumble();
         }
     }
+    if (ImGui::Checkbox("Nintendo controllers: A, B, X and Y by their letters", &s_.face_letters)) changed();
+    dim_beside("(off: by where they are on an Xbox controller)");
     int zone = int(s_.stick_deadzone);
     if (ImGui::SliderInt("Stick dead zone", &zone, 0, 50, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.stick_deadzone = uint32_t(zone), changed();
     dim_beside("(0: the game's own only)");
+    int answer = int(s_.stick_sensitivity);
+    if (ImGui::SliderInt("Stick sensitivity", &answer, 50, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.stick_sensitivity = uint32_t(answer), changed();
+    dim_beside("(lower: finer near the centre)");
+    int still = int(s_.trigger_deadzone);
+    if (ImGui::SliderInt("Trigger dead zone", &still, 0, 50, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.trigger_deadzone = uint32_t(still), changed();
+    dim_beside("(for a trigger that no longer rests at nothing)");
+    int still_turn = int(s_.tilt_steering);
+    bool lean = s_.tilt_steering != 0;
+    if (ImGui::Checkbox("Steer by tilting", &lean)) s_.tilt_steering = lean ? 35 : 0, changed();
+    dim_beside(touch_device_ ? "(this device, or a controller that senses it; while riding)" : "(a controller that senses it, such as a DualSense or a Switch Pro Controller; while riding)");
+    if (lean && ImGui::SliderInt("Tilt for a full turn (degrees)", &still_turn, 15, 60, "%d", ImGuiSliderFlags_AlwaysClamp)) s_.tilt_steering = uint32_t(still_turn), changed();
+#if !defined(QILIN_MENU_HANDHELD)
+    int turn = int(s_.keyboard_steering);
+    if (ImGui::SliderInt("Gentle steering with keys", &turn, 0, 500, "%d ms", ImGuiSliderFlags_AlwaysClamp)) s_.keyboard_steering = uint32_t(turn), changed();
+    dim_beside("(how long a key takes to steer all the way)");
+#endif
     controller_view();
+    easy_controls();
     ImGui::SeparatorText("Keys and buttons");
     ImGui::TextWrapped("Controllers use the Xbox controller's layout (Black and White are the shoulder buttons). "
                        "The keyboard is controller 1; click a control's Add to give it a key, choose a key to remove it. "
@@ -1416,7 +1762,11 @@ void Menu::controls_page() {
             }
             if (!list.empty()) beside(button_width("Add"));
             if (capture_ == int(c) && !capture_pad_) {
-                ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), "Press a key (Esc: cancel)");
+#if defined(QILIN_MENU_HANDHELD)
+                warn("Press a key (Esc: cancel)");
+#else
+                warn("Press a key or a mouse button (Esc: cancel)");
+#endif
             } else if (small_button("Add")) {
                 capture_ = int(c);
                 capture_pad_ = false;
@@ -1511,6 +1861,13 @@ void Menu::touch_settings() {
 }
 
 void Menu::game_page() {
+    ImGui::SeparatorText("The game");
+    int view = int(s_.field_of_view);
+    if (ImGui::SliderInt("Field of view", &view, 80, 140, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.field_of_view = uint32_t(view), changed();
+    dim_beside("(100%: the game's own)");
+    if (ImGui::Checkbox("Hide the HUD while riding", &s_.hide_hud)) changed();
+    dim_beside("(for screenshots and videos)");
+    if (ImGui::Checkbox("Show the films before the title screen", &s_.opening_films)) changed();
     ImGui::SeparatorText("Pause");
 #if defined(QILIN_MENU_HANDHELD)
     if (ImGui::Checkbox("Pause when another app is in front", &s_.auto_pause)) changed();
@@ -1578,9 +1935,28 @@ void Menu::game_page() {
 
 // An earlier state of a save, put back at the next start (platform/earlier_saves.hpp).
 void Menu::saves_section() {
-    if (!earlier_listed_) earlier_ = platform::earlier_saves(folder_), restore_ = platform::restore_asked(folder_), earlier_listed_ = true;
-    if (earlier_.empty() && !restore_) return;
+    if (!earlier_listed_) earlier_ = platform::earlier_saves(folder_), restore_ = platform::restore_asked(folder_), mods_ = platform::mods_in(platform::mods_folder(folder_)), packed_mods_ = platform::archives_in(platform::mods_folder(folder_)), earlier_listed_ = true;
+    ImGui::SeparatorText("Mods");
+    for (platform::Mod& mod : mods_) {
+        if (bool on = mod.on; ::ImGui::Checkbox(mod.name.c_str(), &on) && platform::switch_mod(mod, on)) mod.on = on;
+        if (mod.on && platform::found_files().mod_does_nothing(mod.name)) warn("The disc has none of this mod's files: it changes nothing. Its folders must be named as the disc's.");
+    }
+    for (const std::string& name : packed_mods_) warn(name + " is an archive, which isn't read: unpack it into a folder of its own.");
+    dim("(the folders in the data folder's mods; from the next start)");
+#if !defined(QILIN_MENU_HANDHELD)
+    folder_button("Open the mods folder", "mods");
+    if (!folder_note_.empty()) warn(folder_note_);
+#endif
     ImGui::SeparatorText("Saves");
+    if (back_up_saves && ImGui::Button("Keep a copy of the saves now")) {
+        const std::string why = back_up_saves();
+        about_note_ = why.empty() ? "Every save is in the newest file of the backups folder." : "No copy was made: " + why;
+    }
+#if !defined(QILIN_MENU_HANDHELD)
+    if (back_up_saves) beside(button_width("Open the backups folder"));
+    folder_button("Open the backups folder", "save-backups");
+#endif
+    if (earlier_.empty() && !restore_) return;
     const auto label = [&](const platform::EarlierSave& at) { return (at.name.empty() ? at.folder : at.name) + ", as it was until " + at.when; };
     std::string shown = "The saves as they are";
     if (restore_) {
@@ -1619,15 +1995,7 @@ void Menu::about_section() {
     beside(button_width("Copy details for a report"));
 #endif
     if (ImGui::Button("Copy details for a report")) {
-        // The program, the computer and the settings that aren't the
-        // defaults. No names of folders or of the player's own devices.
-        std::string text = std::string("Barbie Horse Adventures: Wild Horse Rescue QilinRecomp ") + QILIN_VERSION + "\nSystem: " + SDL_GetPlatform() + "\nGraphics: " + renderer_.device_name() + "\n";
-        uint32_t w = 0, h = 0;
-        window_.pixel_size(&w, &h);
-        text += "Window: " + std::to_string(w) + "x" + std::to_string(h) + (window_.fullscreen() ? ", full screen, " : ", ") +
-                std::to_string(int(window_.refresh_rate() + 0.5f)) + " Hz\nSettings not at their defaults:\n";
-        for (const std::string& line : platform::changed_settings(s_)) text += "  " + line + "\n";
-        about_note_ = SDL_SetClipboardText(text.c_str()) ? "Copied: paste it into your report." : "The system refused the copy.";
+        about_note_ = SDL_SetClipboardText(report().c_str()) ? "Copied: paste it into your report." : "The system refused the copy.";
     }
     if (!about_note_.empty()) warn(about_note_);
 }
@@ -1651,9 +2019,98 @@ bool Menu::confirmed_button(const char* label, const char* what, const char* yes
     return confirmed;
 }
 
-void Menu::more_pad_views(std::vector<PadView>*) const {}  // (SDL lists all that the menu can work with)
-bool Menu::direct_pads_there() const { return false; }
-void Menu::as_the_game_reads(int16_t* x, int16_t* y) const { platform::stick_dead_zone(x, y, s_.stick_deadzone); }
+// The program, the computer and the settings that aren't the defaults. No
+// names of folders or of the player's own devices.
+std::string Menu::report() const {
+    std::string text = std::string("Barbie Horse Adventures: Wild Horse Rescue QilinRecomp ") + QILIN_VERSION + "\nSystem: " + system_name() + "\n" +
+                       computer_line(SDL_GetNumLogicalCPUCores(), SDL_GetSystemRAM()) + "\nGraphics: " + renderer_.device_name() + "\n";
+    uint32_t w = 0, h = 0;
+    window_.pixel_size(&w, &h);
+    text += "Window: " + std::to_string(w) + "x" + std::to_string(h) + (window_.fullscreen() ? ", full screen, " : ", ") +
+            std::to_string(int(window_.refresh_rate() + 0.5f)) + " Hz\nDrawn at: " + std::to_string(640 * renderer_.resolution_scale_x()) + "x" +
+            std::to_string(480 * renderer_.resolution_scale_y()) + "\n";
+    int count = 0;
+    SDL_JoystickID* const ids = input_ ? SDL_GetGamepads(&count) : nullptr;
+    for (int i = 0; ids && i < count; ++i)
+        if (const int port = input_->port_of(ids[i]); port >= 0)
+            text += controller_line(uint32_t(port), SDL_GetGamepadTypeForID(ids[i]), SDL_GetGamepadVendorForID(ids[i]), SDL_GetGamepadProductForID(ids[i])) + "\n";
+    SDL_free(ids);
+    for (uint32_t port = 0; port < direct_there_.size(); ++port)
+        if (direct_there_[port]) text += "Controller " + std::to_string(port + 1) + ": through Windows' XInput\n";
+    text += "Settings not at their defaults:\n";
+    for (const std::string& line : platform::changed_settings(s_)) text += "  " + line + "\n";
+    if (const auto on = std::ranges::count_if(mods_, [](const platform::Mod& m) { return m.on; })) text += "  mods = " + std::to_string(on) + "\n";
+    return text;
+}
+
+// Joysticks SDL has no layout for, each with a button that gives it the usual one.
+void Menu::unknown_pads() {
+    if (!input_) return;
+    for (const platform::Input::UnknownPad& pad : input_->unknown_pads()) {
+        ImGui::PushID(int(pad.id));
+        ImGui::BulletText("%s (its buttons aren't known)", pad.name.empty() ? "A controller" : pad.name.c_str());
+        beside(button_width("Use it"));
+        if (small_button("Use it"))
+            note_ = input_->use_unknown(pad.id, folder_ / "gamecontrollerdb.txt") ? "It plays now. Put its buttons right below where they aren't where they belong." : "This controller can't be used.";
+        ImGui::PopID();
+    }
+}
+
+#if !defined(QILIN_MENU_HANDHELD)
+void Menu::folder_button(const char* label, const char* folder) {
+    if (!ImGui::Button(label)) return;
+    std::error_code ec;
+    const std::filesystem::path path = folder_ / folder;
+    std::filesystem::create_directories(path, ec);
+    folder_note_ = SDL_OpenURL(folder_url(path).c_str()) ? "" : "The system couldn't open the folder.";
+}
+
+// The window with the picture at a whole multiple of the game's lines: every one of them as high as the next.
+void Menu::window_sizes() {
+    if (window_.fullscreen() || platform::Window::in_game_mode()) return;
+    int room_w = 0, room_h = 0, w = 0, h = 0;
+    if (!window_.room(&room_w, &room_h)) return;
+    uint32_t pixels_w = 0, pixels_h = 0;
+    window_.pixel_size(&pixels_w, &pixels_h);
+    if (SDL_Window* const window = window_.sdl(); window && !SDL_GetWindowSize(window, &w, &h)) return;
+    const float density = h > 0 && pixels_h ? float(pixels_h) / float(h) : 1.0f;
+    const float aspect = s_.aspect_w && s_.aspect_h ? float(s_.aspect_w) / float(s_.aspect_h) : window_.screen_aspect();
+    const auto sizes = platform::whole_sizes(aspect, density, room_w, room_h);
+    if (sizes.empty()) return;
+    const auto size_text = [&](int lines, int width) { return std::to_string(int(float(width) * density + 0.5f)) + "x" + std::to_string(lines); };
+    std::string shown = std::to_string(pixels_w) + "x" + std::to_string(pixels_h);
+    if (begin_list("Window size", shown.c_str())) {
+        for (size_t k = 0; k < sizes.size(); ++k) {
+            const std::string name = std::to_string(k + 1) + "x, " + size_text(480 * int(k + 1), sizes[k].first);
+            if (ImGui::Selectable(name.c_str(), name.ends_with(" " + shown))) window_.request_size(sizes[k].first, sizes[k].second);
+        }
+        end_list();
+    }
+}
+#endif
+
+void Menu::more_pad_views(std::vector<PadView>* to) const {
+    using namespace platform;
+    for (uint32_t port = 0; port < direct_.size(); ++port) {
+        if (!direct_there_[port]) continue;
+        const PadState& s = direct_[port];
+        PadView v;
+        v.name = "Controller " + std::to_string(port + 1);
+        std::ranges::copy(s.thumbs, v.sticks.begin());
+        v.triggers = {float(s.analog[kPadLeftTrigger]) / 255.0f, float(s.analog[kPadRightTrigger]) / 255.0f};
+        const uint32_t pressed = pressed_controls(s);
+        v.b = ((pressed >> kCtlB) & 1u) != 0;
+        for (uint32_t c = 0; c < kControlCount; ++c)
+            if (((pressed >> c) & 1u) && (c < kCtlLeftStickUp || c > kCtlRightStickRight)) v.pressed += (v.pressed.empty() ? "" : ", ") + qilin::text::say(pad_label(Control(c)));
+        to->push_back(std::move(v));
+    }
+}
+
+bool Menu::direct_pads_there() const { return std::ranges::any_of(direct_there_, [](bool there) { return there; }); }
+void Menu::as_the_game_reads(int16_t* x, int16_t* y) const {
+    platform::stick_dead_zone(x, y, s_.stick_deadzone);
+    platform::stick_response(x, y, s_.stick_sensitivity);
+}
 
 #include "menu_more.inc"
 

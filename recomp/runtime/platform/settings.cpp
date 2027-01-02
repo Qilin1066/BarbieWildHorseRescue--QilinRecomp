@@ -212,6 +212,8 @@ bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
     // 4:3 to 4:1, as the file's comment says: a narrower or wider shape was
     // read without a word, then drawn at 4:3 or 4:1 while the menu showed it.
     if (uint64_t(a) * 3 < uint64_t(b) * 4 || uint64_t(a) > uint64_t(b) * 4) return false;
+    // What the menu's "21:9 ultrawide" wrote until it was 21:9 itself.
+    if (a == 64 && b == 27) a = 21, b = 9;
     return *w = a, *h = b, true;
 }
 
@@ -221,6 +223,20 @@ std::string text_as_utf8(const std::string& text) { return text.starts_with("\xe
 
 const char* control_name(Control c) { return info(c).name; }
 const char* control_label(Control c) { return info(c).label; }
+
+static constexpr std::pair<const char*, const char*> kExtraInputs[] = {
+    {"paddle1", "Paddle 1"}, {"paddle2", "Paddle 2"}, {"paddle3", "Paddle 3"},
+    {"paddle4", "Paddle 4"}, {"touchpad", "Touchpad"}, {"misc", "Share button"},
+};
+static_assert(std::size(kExtraInputs) == kPadInputCount - kExtraPaddle1);
+const char* pad_input_label(Control input) {
+    if (input < kControlCount) return control_label(input);
+    return input > kControlCount && uint32_t(input) < kPadInputCount ? kExtraInputs[uint32_t(input) - kExtraPaddle1].second : "None";
+}
+const char* pad_input_name(Control input) {
+    if (input < kControlCount) return control_name(input);
+    return input > kControlCount && uint32_t(input) < kPadInputCount ? kExtraInputs[uint32_t(input) - kExtraPaddle1].first : "none";
+}
 bool key_reserved(const std::string& name) {
     return same_key(name, "Escape") || same_key(name, "F1") || same_key(name, "F3") || same_key(name, "F9") || same_key(name, "F11");
 }
@@ -266,6 +282,15 @@ void default_controls(Settings& s) {
     s.rumble = d.rumble;
     s.rumble_strength = d.rumble_strength;
     s.stick_deadzone = d.stick_deadzone;
+    s.stick_sensitivity = d.stick_sensitivity;
+    s.trigger_deadzone = d.trigger_deadzone;
+    s.keyboard_steering = d.keyboard_steering;
+    s.tilt_steering = d.tilt_steering;
+    s.second_keys = d.second_keys;
+    s.show_keys = d.show_keys;
+    s.face_letters = d.face_letters;
+    s.stays_down = d.stays_down;
+    s.keyboard_player = d.keyboard_player;
     s.touch = d.touch;
     s.touch_size = d.touch_size;
     s.touch_opacity = d.touch_opacity;
@@ -296,6 +321,7 @@ void default_display(Settings& s) {
     s.match_refresh = d.match_refresh;
     s.frame_rate = d.frame_rate;
     s.frame_limit = d.frame_limit;
+    s.battery_sixty = d.battery_sixty;
     s.menu_size = d.menu_size;
     s.low_latency = d.low_latency;
     s.performance_overlay = d.performance_overlay;
@@ -307,6 +333,7 @@ void default_display(Settings& s) {
     s.aspect_w = d.aspect_w;
     s.aspect_h = d.aspect_h;
     s.resolution = d.resolution;
+    s.ease_resolution = d.ease_resolution;
     s.hud = d.hud;
     s.hud_placement = d.hud_placement;
     s.hud_inset_x = d.hud_inset_x;
@@ -315,6 +342,10 @@ void default_display(Settings& s) {
 
 void default_game(Settings& s) {
     const Settings d;
+    s.draw_distance = d.draw_distance;
+    s.opening_films = d.opening_films;
+    s.field_of_view = d.field_of_view;
+    s.hide_hud = d.hide_hud;
     s.auto_pause = d.auto_pause;
     s.pause_asleep = d.pause_asleep;
     s.volume = d.volume;
@@ -331,10 +362,10 @@ void default_game(Settings& s) {
 }
 
 void bind_pad(Settings& s, Control c, Control from) {
-    if (c >= kControlCount || from >= kControlCount) return;
+    if (c >= kControlCount || uint32_t(from) >= kPadInputCount) return;  // (kControlCount: nothing presses it)
     const Control before = s.pad[c];
     for (uint32_t other = 0; other < kControlCount; ++other)
-        if (other != c && s.pad[other] == from) s.pad[other] = before;
+        if (other != c && from != kControlCount && s.pad[other] == from) s.pad[other] = before;
     s.pad[c] = from;
 }
 
@@ -343,7 +374,7 @@ float aspect_ratio(const Settings& s, float screen) {
 }
 
 void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uint32_t* x, uint32_t* y) {
-    const uint32_t down = s.resolution ? std::clamp(s.resolution, 1u, 4u)
+    const uint32_t down = s.resolution ? std::clamp(s.resolution, 1u, Settings::kMostResolution)
                                        : uint32_t(std::clamp<uint64_t>((uint64_t(shown_lines) + 240) / 480, 1, 4));
     // Across: as many as the picture is wider than 4:3, so its pixels stay
     // about square on screen (the game's 640 columns are stretched to it).
@@ -388,6 +419,8 @@ void set_original_display(Settings& s, bool original) {
         s.aspect_h = 3;
         s.resolution = 1;
         s.draw_distance = 1;  // the console's: the comparison showed the far scenery the console never drew
+        s.field_of_view = 100;
+        s.hide_hud = false;
         s.hud_placement = Settings::HudPlacement::Original;
         return;
     }
@@ -406,6 +439,8 @@ void set_original_display(Settings& s, bool original) {
     s.aspect_h = enhanced->aspect_h;
     s.resolution = enhanced->resolution;
     s.draw_distance = enhanced->draw_distance;
+    s.field_of_view = enhanced->field_of_view;
+    s.hide_hud = enhanced->hide_hud;
     s.hud_placement = enhanced->hud_placement;
 }
 
@@ -471,6 +506,9 @@ std::string settings_text(const Settings& s) {
          "# With display and unlimited, no more frames per second than this: off, or\n"
          "# 30 to 1000.\n"
          "frame_limit = " << (s.frame_limit ? std::to_string(s.frame_limit) : std::string("off")) << "\n"
+         "# A computer on its battery: on: 60 frames a second at most meanwhile, for a\n"
+         "# charge that lasts longer.\n"
+         "battery_sixty = " << on(s.battery_sixty) << "\n"
          "# on: with vsync, at most one frame waiting for the screen (the least lag).\n"
          "low_latency = " << on(s.low_latency) << "\n"
          "# on: the frame rate counter, top left (F3 switches it).\n"
@@ -493,18 +531,21 @@ std::string settings_text(const Settings& s) {
          "# the best one. From the next start.\n"
          "graphics_card = " << write_string(s.graphics_card) << "\n"
          "# The picture's shape, width:height: auto (the screen's own), 4:3 (the\n"
-         "# original), 16:10, 16:9, 64:27 (21:9), 32:9, or any other from 4:3 to 4:1.\n"
+         "# original), 16:10, 16:9, 21:9, 32:9, or any other from 4:3 to 4:1.\n"
          "# Wider than 4:3, the game's cameras see more at the sides.\n"
          "aspect = ";
     if (s.aspect_w && s.aspect_h) o << s.aspect_w << ":" << s.aspect_h;
     else o << "auto";
     o << "\n"
          "# The render resolution: auto (the window's size), or 1 (640x480, the\n"
-         "# original) to 4 (1920 lines), its width following the picture's shape.\n"
+         "# original) to 6 (2880 lines), its width following the picture's shape.\n"
          "resolution = ";
     if (s.resolution) o << s.resolution;
     else o << "auto";
     o << "\n"
+         "# With auto: a step lower where the graphics card can't keep up with 60\n"
+         "# frames a second (on or off).\n"
+         "ease_resolution = " << (s.ease_resolution ? "on" : "off") << "\n"
          "# The HUD on pictures wider than 4:3, at its own shape: edges (each part at\n"
          "# the screen's edge it's nearest), middle (the 4:3 area, as on a 4:3 TV), or\n"
          "# stretched (as the game draws it).\n"
@@ -514,16 +555,47 @@ std::string settings_text(const Settings& s) {
          "# its edges, 0 against them).\n"
          "hud_placement = " << (s.hud_placement == Settings::HudPlacement::Custom ? "custom" : "original") << "\n"
          "hud_inset_x = " << s.hud_inset_x << "\n"
-         "hud_inset_y = " << s.hud_inset_y << "\n\n";
+         "hud_inset_y = " << s.hud_inset_y << "\n"
+         "# How wide the game's cameras see outdoors, 80-140 percent of their own.\n"
+         "field_of_view = " << s.field_of_view << "\n"
+         "# The picture without the HUD, for screenshots and videos: on or off.\n"
+         "hide_hud = " << on(s.hide_hud) << "\n\n";
     o << "[controls]\n"
          "# Controllers use the Xbox controller's layout. These are the keyboard's\n"
-         "# keys (SDL's names, several separated by commas; empty for none).\n"
+         "# keys (SDL's names, several separated by commas; empty for none) and the\n"
+         "# mouse's buttons: Mouse left, Mouse middle, Mouse right, Mouse back, Mouse forward.\n"
          "rumble = " << on(s.rumble) << "\n"
          "# The rumble's strength: 0-100 percent of what the game asks for.\n"
          "rumble_strength = " << s.rumble_strength << "\n"
          "# How much of each stick's travel from the centre reads as the centre,\n"
          "# 0-50 percent (the rest stretched over the whole range); 0: the game's own only.\n"
          "stick_deadzone = " << s.stick_deadzone << "\n"
+         "# How fast the sticks answer: 100 as they are, up to 200 sooner, down to 50\n"
+         "# later (finer steering). Pushed fully they always read fully.\n"
+         "stick_sensitivity = " << s.stick_sensitivity << "\n"
+         "# How much of a trigger's travel reads as not pressed, 0-50 percent (the rest\n"
+         "# stretched over the whole range): for one that no longer rests at nothing.\n"
+         "trigger_deadzone = " << s.trigger_deadzone << "\n"
+         "# Steering with keys: how many milliseconds the left stick's keys take to\n"
+         "# push it all the way, 0 (at once) to 500.\n"
+         "keyboard_steering = " << s.keyboard_steering << "\n"
+         "# A controller with Nintendo's letters: its A, B, X and Y are the game's by what is\n"
+         "# printed on them (on), or by where they are on the Xbox controller (off).\n"
+         "face_letters = " << on(s.face_letters) << "\n"
+         "# Two players at one keyboard: the arrows, right Ctrl, right Shift, full stop,\n"
+         "# slash and the number pad are controller 2. on or off.\n"
+         "second_keys = " << on(s.second_keys) << "\n"
+         "# on: which key is A, B, X and Y stands on the screen while no controller is connected.\n"
+         "show_keys = " << on(s.show_keys) << "\n"
+         "# Riding by leaning the controller (one with motion sensors, or the tablet\n"
+         "# or phone) to a side: how many degrees turn all the way, 15 to 60; 0: off.\n"
+         "tilt_steering = " << s.tilt_steering << "\n"
+         "# A button that one press holds and the next lets go, while riding: none, a, b,\n"
+         "# x, y, black, white, left_trigger or right_trigger.\n"
+         "stays_down = " << (s.stays_down ? control_name(Control(s.stays_down - 1)) : "none") << "\n"
+         "# The player the keyboard is: 1 (with controller 1), or 2, 3 or 4 for as long\n"
+         "# as controller 1 is connected.\n"
+         "keyboard_player = " << s.keyboard_player << "\n"
          "# The controller drawn on the screen, for fingers: auto (on a phone or tablet,\n"
          "# once it is touched with no controller connected), always, or off. Its size,\n"
          "# 50-150 percent, how solid it is, 10-100, and on: its sides swapped.\n"
@@ -547,7 +619,7 @@ std::string settings_text(const Settings& s) {
          "# Which of the controller's buttons, triggers or stick directions (by the\n"
          "# names above, in the Xbox controller's layout) presses each control: each\n"
          "# its own by default. The settings menu exchanges two when one is moved.\n";
-    for (uint32_t c = 0; c < kControlCount; ++c) o << control_name(Control(c)) << " = " << control_name(s.pad[c]) << "\n";
+    for (uint32_t c = 0; c < kControlCount; ++c) o << control_name(Control(c)) << " = " << pad_input_name(s.pad[c]) << "\n";
     o << "\n[game]\n"
          "# on: the game pauses, with the settings menu up, when another window takes\n"
          "# the focus or controller 1 is unplugged.\n"
@@ -581,9 +653,11 @@ std::string settings_text(const Settings& s) {
          "# system's default, followed when that changes.\n"
          "device = " << write_string(s.sound_device) << "\n\n";
     o << "[console]\n"
-         "# The game's text: 1 English, 3 German, 4 French, 5 Spanish, 6 Italian\n"
-         "# (the disc's own tables; the voices stay English). From the next start.\n"
-         "language = " << s.language << "\n";
+         "# The game's text: 1 English, 3 German, 4 French, 5 Spanish, 6 Italian,\n"
+         "# 7 Dutch (the disc's own tables; the voices stay English). From the next start.\n"
+         "language = " << s.language << "\n"
+         "# on: the makers' films before the title screen; off: straight to it.\n"
+         "opening_films = " << on(s.opening_films) << "\n";
     return o.str();
 }
 
@@ -679,7 +753,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 else if (lv == "display") s.frame_rate = Settings::FrameRate::Display;
                 else if (lv == "unlimited") s.frame_rate = Settings::FrameRate::Unlimited;
                 else ok = false;
-            } else if (key == "low_latency") ok = read_bool(lv, &s.low_latency);
+            } else if (key == "battery_sixty") ok = read_bool(lv, &s.battery_sixty);
+            else if (key == "low_latency") ok = read_bool(lv, &s.low_latency);
             else if (key == "performance_overlay") ok = read_bool(lv, &s.performance_overlay);
             else if (key == "draw_distance") {
                 uint32_t asked = 0;
@@ -707,7 +782,10 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 else ok = false;
             } else if (key == "hud_inset_x") ok = read_uint(v, 0, 25, &s.hud_inset_x);
             else if (key == "hud_inset_y") ok = read_uint(v, 0, 25, &s.hud_inset_y);
-            else if (key == "resolution") ok = lv == "auto" ? (s.resolution = 0, true) : read_uint(v, 1, 4, &s.resolution);
+            else if (key == "hide_hud") ok = read_bool(lv, &s.hide_hud);
+            else if (key == "field_of_view") ok = read_uint(v, 80, 140, &s.field_of_view);
+            else if (key == "ease_resolution") ok = read_bool(lv, &s.ease_resolution);
+            else if (key == "resolution") ok = lv == "auto" ? (s.resolution = 0, true) : read_uint(v, 1, Settings::kMostResolution, &s.resolution);
             else ok = false;
         } else if (section == "controls") {
             if (key == "rumble") {
@@ -716,6 +794,27 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = read_uint(v, 0, 100, &s.rumble_strength);
             } else if (key == "stick_deadzone") {
                 ok = read_uint(v, 0, 50, &s.stick_deadzone);
+            } else if (key == "stick_sensitivity") {
+                ok = read_uint(v, 50, 200, &s.stick_sensitivity);
+            } else if (key == "stays_down") {
+                uint32_t c = 0;
+                while (c <= kCtlRightTrigger && lv != control_name(Control(c))) ++c;
+                ok = c <= kCtlRightTrigger || lv == "none";
+                if (ok) s.stays_down = lv == "none" ? 0 : c + 1;
+            } else if (key == "face_letters") {
+                ok = read_bool(lv, &s.face_letters);
+            } else if (key == "show_keys") {
+                ok = read_bool(lv, &s.show_keys);
+            } else if (key == "second_keys") {
+                ok = read_bool(lv, &s.second_keys);
+            } else if (key == "tilt_steering") {
+                ok = read_uint(v, 0, 60, &s.tilt_steering);
+            } else if (key == "keyboard_steering") {
+                ok = read_uint(v, 0, 500, &s.keyboard_steering);
+            } else if (key == "trigger_deadzone") {
+                ok = read_uint(v, 0, 50, &s.trigger_deadzone);
+            } else if (key == "keyboard_player") {
+                ok = read_uint(v, 1, 4, &s.keyboard_player);
             } else if (key == "touch_controls") {
                 const auto at = std::ranges::find(kTouch, std::string_view(lv));
                 ok = at != std::end(kTouch);
@@ -758,8 +857,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         } else if (section == "controller") {
             uint32_t c = 0, from = 0;
             while (c < kControlCount && key != control_name(Control(c))) ++c;
-            while (from < kControlCount && lv != control_name(Control(from))) ++from;
-            ok = c < kControlCount && from < kControlCount;
+            while (from < kPadInputCount && lv != pad_input_name(Control(from))) ++from;
+            ok = c < kControlCount && from < kPadInputCount;
             // As the menu binds: the control that had it takes this one's
             // old button, so every button stays bound once ("a = b" alone
             // left the A button pressing nothing and B pressing two).
@@ -789,9 +888,9 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         } else if (section == "console") {
             if (key == "language") {
                 uint32_t asked = 0;
-                ok = read_uint(v, 1, 6, &asked) && asked != 2;  // 2 Japanese: not on this disc
+                ok = read_uint(v, 1, 7, &asked) && asked != 2;  // 2 Japanese: not on this disc
                 if (ok) s.language = asked;
-            }
+            } else if (key == "opening_films") ok = read_bool(lv, &s.opening_films);
             else ok = false;
         } else {
             ok = false;
@@ -835,6 +934,11 @@ std::filesystem::path default_data_folder() {
 }
 
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "wildhorserescue.ini"; }
+uint32_t menu_language_in(const std::filesystem::path& folder) {
+    std::string text;
+    std::vector<std::string> warnings;
+    return read_file(settings_file(folder), text) ? parse_settings(text, warnings).menu_language : 0;
+}
 
 namespace {
 // The text of each settings file as last read or written here: what is

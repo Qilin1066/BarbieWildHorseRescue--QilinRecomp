@@ -76,6 +76,13 @@ void apply(gfx::Renderer& r, platform::Input& input, const platform::Settings& s
     input.set_pad(s.pad);
     input.set_rumble_strength(s.rumble_strength);
     input.set_stick_deadzone(s.stick_deadzone);
+    input.set_stick_sensitivity(s.stick_sensitivity);
+    input.set_trigger_deadzone(s.trigger_deadzone);
+    input.set_keyboard_steering(s.keyboard_steering);
+    input.set_tilt_steering(s.tilt_steering);
+    input.set_second_keys(s.second_keys);
+    input.set_latch(s.stays_down);
+    input.set_keyboard_port(s.keyboard_player - 1);
 }
 
 // A test card: colour bars, a grey ramp, a border at the frame's edge and a

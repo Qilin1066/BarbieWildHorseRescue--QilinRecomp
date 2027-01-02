@@ -220,8 +220,8 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
     // stays English).
     const std::set<std::string_view> unseen = {
         "file://", "file:///", "%d ms", "screenshots", "pages", "page", "keys", "key", "SMAA", "FSR 1", "FSR 3",
-        "Deutsch", "Franxc3xa7ais", "Espaxc3xb1ol", "Italiano", "\nSystem: ", "\nGraphics: ", "Window: ", ", full screen, ",
-        " Hz\nSettings not at their defaults:\n",
+        "Deutsch", "Franxc3xa7ais", "Espaxc3xb1ol", "Italiano", "Nederlands", "Back", "\nSystem: ", "\nGraphics: ", "Window: ", ", full screen, ",
+        " Hz\nDrawn at: ", "Settings not at their defaults:\n", ": through Windows' XInput\n", "textures/load", "gamecontrollerdb.txt", "mods", "save-backups", "pad", "  mods = ", " QilinRecomp ",
         "LT", "RT", "BACK", "START", "Barbie Horse Adventures: Wild Horse Rescue QilinRecomp ",
         };
     std::string all = texts_of(folder);
@@ -275,6 +275,11 @@ void test_messages() {
     check(qilin::widgets::named("#").starts_with("# ##"), "a key called # has its name on its button");
     is("Screenshot: screenshots/1.png in the data folder.", "Bildschirmfoto: screenshots/1.png im Datenordner.");
     is("A moved here from Left stick up, which takes B.", "A ist jetzt hier statt bei Linker Stick oben, dort ist nun B.");
+    is("This save is damaged, so the game can't load it.\nEarlier states of your saves are kept: settings menu, \"At the next start\".",
+       "Dieser Spielstand ist besch\xC3\xA4" "digt, das Spiel kann ihn nicht laden.\nFr\xC3\xBChere St\xC3\xA4nde sind aufgehoben: Einstellungsmen\xC3\xBC, \"Beim n\xC3\xA4" "chsten Start\".");
+    is("This save comes from an Xbox. The game takes it; save again to make it this computer's own.",
+       "Dieser Spielstand kommt von einer Xbox. Das Spiel nimmt ihn an; speichere noch einmal, dann geh\xC3\xB6rt er zu diesem Computer.");
+    is("save.dat was cut off as the game ended the last time. Its last whole state is back.", "save.dat wurde beim letzten Ende des Spiels abgeschnitten. Der letzte ganze Stand ist wieder da.");
     is("FSR 3 is off: this graphics card can't run it.", "FSR 3 ist aus: Diese Grafikkarte kann es nicht.");
     is("In use: 1280x960. The graphics card has too little free memory for 2560x1920.", "In Benutzung: 1280x960. Der Grafikkarte fehlt freier Speicher für 2560x1920.");
     is("Left: 20%%", "Links: 20%%");

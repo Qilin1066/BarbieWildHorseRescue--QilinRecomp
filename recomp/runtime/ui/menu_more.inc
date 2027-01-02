@@ -87,8 +87,8 @@ void Menu::controller_view() {
         v.triggers = {float(axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER)) / 32767.0f, float(axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) / 32767.0f};
         for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
             if (SDL_GetGamepadButton(g, SDL_GamepadButton(b)))
-                if (const int control = pad_control(b); control >= 0) v.pressed += (v.pressed.empty() ? "" : ", ") + qilin::text::say(pad_label(platform::Control(control)));
-        v.b = SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_EAST);
+                if (const int control = pad_control(ids[i], b, s_.face_letters); control >= 0) v.pressed += (v.pressed.empty() ? "" : ", ") + qilin::text::say(pad_label(platform::Control(control)));
+        v.b = SDL_GetGamepadButton(g, s_.face_letters && platform::letters_swapped(g) ? SDL_GAMEPAD_BUTTON_SOUTH : SDL_GAMEPAD_BUTTON_EAST);
         const SDL_PowerState power = SDL_GetGamepadPowerInfo(g, &v.battery);
         v.charging = power == SDL_POWERSTATE_CHARGING;
         if (power != SDL_POWERSTATE_ON_BATTERY && power != SDL_POWERSTATE_CHARGING && power != SDL_POWERSTATE_CHARGED) v.battery = -1;
@@ -218,6 +218,43 @@ void Menu::draw_arranging() {
     ImGui::TextUnformatted("Drag the buttons to where your thumbs are. The cog at the top, or any key, ends this.");
     ImGui::PopTextWrapPos();
     ImGui::End();
+}
+
+// ------------------------------------------------------- simpler controls
+// For small hands, one hand, or a hand on the mouse: whole layouts at a press (easy_controls.hpp).
+void Menu::easy_controls() {
+    using platform::EasyControls;
+    ImGui::SeparatorText("Simple controls");
+    const auto choice = [&](const char* name, EasyControls which, bool first = false) {
+        if (!first) beside(box_width(name));
+        if (ImGui::RadioButton(name, platform::has_easy(s_, which)) && !platform::has_easy(s_, which)) capture_ = -1, note_.clear(), platform::choose_easy(s_, which), changed();
+    };
+#if !defined(QILIN_MENU_HANDHELD)
+    platform::Settings usual = s_;
+    platform::default_keys(usual);
+    ImGui::TextUnformatted("The keyboard");
+    if (ImGui::RadioButton("The usual keys", std::ranges::equal(usual.keys, s_.keys)) && !std::ranges::equal(usual.keys, s_.keys)) capture_ = -1, note_.clear(), platform::default_keys(s_), changed();
+    choice("Left hand alone", EasyControls::KeysLeftHand);
+    choice("Right hand alone", EasyControls::KeysRightHand);
+    choice("Keyboard and mouse", EasyControls::KeysAndMouse);
+#endif
+    ImGui::TextUnformatted("A controller");
+    ImGui::PushID("pad");
+    if (ImGui::RadioButton("The usual buttons", s_.pad == platform::default_pad_map()) && s_.pad != platform::default_pad_map())
+        capture_ = -1, note_.clear(), s_.pad = platform::default_pad_map(), changed();
+    choice("Left hand alone", EasyControls::PadLeftHand);
+    choice("Right hand alone", EasyControls::PadRightHand);
+    ImGui::PopID();
+    dim("(these set the keys and buttons of the table below)");
+#if !defined(QILIN_MENU_HANDHELD)
+    if (ImGui::Checkbox("Show the keys on the screen", &s_.show_keys)) keys_until_ = 0, changed();
+    dim_beside("(which key is A, B, X and Y; while no controller is connected)");
+#endif
+    // In Settings::stays_down's order.
+    static const char* const kStays[] = {"None", "A", "B", "X", "Y", "Black", "White", "Left trigger", "Right trigger"};
+    int stays = int(s_.stays_down);
+    if (list("A button that stays down", &stays, kStays, IM_ARRAYSIZE(kStays))) s_.stays_down = decltype(s_.stays_down)(stays), changed();
+    dim_beside("(one press holds it, the next lets go; while riding)");
 }
 
 // Beside the sliders of touch_settings.

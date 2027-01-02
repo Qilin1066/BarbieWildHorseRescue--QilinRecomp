@@ -28,7 +28,17 @@ enum Control : uint32_t {
 };
 const char* control_name(Control c);   // as the file names it: "left_stick_up"
 const char* control_label(Control c);  // as the menu shows it: "Left stick up"
-// Each control pressed by its own on the controller: the controller's defaults.
+// A controller's own buttons that the Xbox's hasn't (paddles, a touchpad's
+// click, the share or microphone button): no control has them by default, and
+// each can be given to one.
+inline constexpr Control kExtraPaddle1 = Control(kControlCount + 1), kExtraPaddle2 = Control(kControlCount + 2), kExtraPaddle3 = Control(kControlCount + 3),
+                         kExtraPaddle4 = Control(kControlCount + 4), kExtraTouchpad = Control(kControlCount + 5), kExtraMisc = Control(kControlCount + 6);
+inline constexpr uint32_t kPadInputCount = kControlCount + 7;
+const char* pad_input_name(Control input);   // as the file names it: "black", "paddle1", "none"
+const char* pad_input_label(Control input);  // as the menu does
+// Which of a controller's own controls (in the Xbox layout, so the same
+// names) presses each control: kControlCount for none. The default is each
+// control's own.
 using PadMap = std::array<Control, kControlCount>;
 constexpr PadMap default_pad_map() {
     PadMap m{};
@@ -94,6 +104,7 @@ struct Settings {
     static constexpr int picture_rate(FrameRate rate, uint32_t limit, bool generated) {
         return (generated ? 2 : 1) * (rate == FrameRate::Original || rate == FrameRate::Sixty ? 60 : int(limit));
     }
+    bool battery_sixty = false;        // a computer on its battery: 60 pictures a second at most
     // With vsync, one frame at most waiting for the display (fewer swapchain
     // images): the least lag, a little less slack for a GPU near its limit.
     bool low_latency = true;
@@ -103,6 +114,8 @@ struct Settings {
     uint32_t menu_size = 100;          // the settings menu's and the counter's text, 75-200 percent of what suits the window
     uint32_t menu_language = 0;        // the settings menu's own words: 0 the system's language, else 1 + its place in kMenuLanguages
     uint32_t draw_distance = 1;        // world camera visibility multiplier
+    uint32_t field_of_view = 100;      // how wide the game's cameras see, 80-140 percent of their own
+    bool hide_hud = false;             // the picture without the HUD while riding
     uint32_t anisotropy = 1;           // texture filtering: 1 (the console's), 2, 4, 8 or 16
     // Texture packs (host/texture_packs.hpp): PNG files in textures/load in the
     // data folder drawn in their textures' place; every texture drawn saved to
@@ -114,9 +127,11 @@ struct Settings {
     // The picture's shape, width:height: 4:3 the original, wider ones show more
     // at the sides (up to 4:1); 0:0 is "auto", the screen's own shape.
     uint32_t aspect_w = 0, aspect_h = 0;
-    // The render resolution, in multiples of the game's 480 lines (1-4; its
-    // width follows the picture's shape); 0 is "auto", the window's size.
+    // The render resolution, in multiples of the game's 480 lines (1-6; its
+    // width follows the picture's shape); 0 is "auto", the window's size, up to 4.
+    static constexpr uint32_t kMostResolution = 6;
     uint32_t resolution = 0;
+    bool ease_resolution = true;  // auto: lower while the graphics card can't keep up (ui/held_back.hpp, ResolutionEase)
     // The HUD where the picture is wider than 4:3 (the game stretches it with
     // its frame): at the screen's edges, in the middle 4:3, or stretched.
     enum class Hud : uint8_t { Edges, Middle, Stretched } hud = Hud::Edges;
@@ -130,6 +145,22 @@ struct Settings {
     // How much of each stick's travel from the centre reads as the centre,
     // 0-50 percent, the rest stretched over the whole range; 0: the game's own only.
     uint32_t stick_deadzone = 0;
+    // How fast the sticks answer, 50-200 percent (100: as they are); a full
+    // push stays a full push (input.hpp, stick_response).
+    uint32_t stick_sensitivity = 100;
+    // How far a trigger moves before the game hears of it, 0-50 percent, the
+    // rest stretched over the whole range: for one that no longer rests at 0.
+    uint32_t trigger_deadzone = 0;
+    uint32_t stays_down = 0;         // one press of it holds it, the next lets go: 1 + its place in PadAnalog's order (a to right_trigger); 0: none
+    uint32_t tilt_steering = 0;      // degrees a controller leans to turn all the way; 0: off
+    bool face_letters = false;       // a Nintendo controller's A, B, X and Y by their letters (Input::set_face_letters)
+    bool show_keys = false;          // which key is which of the game's buttons, on the screen while the keyboard plays
+    bool second_keys = false;        // two players at one keyboard (Input::set_second_keys)
+    uint32_t keyboard_steering = 0;  // ms the left stick's keys take to push it fully
+    // The player the keyboard is, 1-4: 1 with the controller there, or
+    // another (while controller 1 is connected), so two can share one
+    // controller and the keyboard.
+    uint32_t keyboard_player = 1;
     // The controller drawn on the screen for fingers (touch_controls.hpp):
     // Auto, on a phone or tablet as it is touched with no controller
     // connected, and never elsewhere; Always, on any computer. Its size
@@ -166,6 +197,7 @@ struct Settings {
     std::string sound_device;          // the playback device by its name; empty: the system's default, followed when it changes
     // [console]: what the game reads as the Xbox's own settings
     uint32_t language = 1;             // XC_LANGUAGE: 1 English, 3 German, 4 French, 5 Spanish, 6 Italian
+    bool opening_films = true;         // the makers' films before the title screen, as on the console, or straight to it
     // The settings file wasn't there and was made now: the hint shows.
     bool first_start = false;
 };
@@ -174,6 +206,15 @@ struct Settings {
 inline float fsr3_ratio(Settings::Fsr3 f) {
     return f == Settings::Fsr3::Quality ? 1.5f : f == Settings::Fsr3::Balanced ? 1.7f : f == Settings::Fsr3::Performance ? 2.0f : 1.0f;
 }
+// The shapes the menu offers, each what its name says. (21:9 was 64:27, a hair wider.)
+struct PictureShape {
+    uint32_t w, h;  // 0, 0: the screen's
+    const char* name;
+};
+inline constexpr PictureShape kPictureShapes[] = {
+    {0, 0, "Auto (the screen's shape)"}, {4, 3, "4:3 (the original)"}, {16, 10, "16:10"},
+    {16, 9, "16:9 (the console's widescreen)"}, {21, 9, "21:9 ultrawide"}, {32, 9, "32:9 super ultrawide"},
+};
 // The shape asked for: width over height, or `screen` (the screen's own) for auto.
 float aspect_ratio(const Settings& s, float screen);
 // The render resolution's scale across and down, for a picture `aspect` wide
@@ -195,6 +236,14 @@ void bind_pad(Settings& s, Control c, Control from);
 
 // wildhorserescue.ini in `folder`: read it, or write the defaults there if it's missing.
 Settings load_settings(const std::filesystem::path& folder);
+// Its menu_language alone, for what is said before the settings are loaded (nothing is written).
+uint32_t menu_language_in(const std::filesystem::path& folder);
+// Its menu_language alone, for what is said before the settings are loaded (nothing is written).
+uint32_t menu_language_in(const std::filesystem::path& folder);
+// Whether a settings file is a frontend's (Recomp Launcher's), written before the game ever ran: a few lines, no more.
+bool frontend_settings(const std::string& text);
+// A settings file whole, with `over`'s lines in the place of its own; empty if it is damaged.
+std::string joined_settings(const std::string& text, const std::string& over);
 // Write it back (through a temporary file, so a failure leaves the old one);
 // false if it can't be written.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);

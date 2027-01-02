@@ -51,6 +51,7 @@ public:
     void set_waiting(bool waiting) { waiting_ = waiting; }
     // The phone or tablet saves its battery (power_saving.hpp; looked at every five seconds). Any thread.
     bool saves_power() const { return saves_power_; }
+    bool on_battery() const { return on_battery_; }  // a computer's (looked at as often; any thread)
     void hide();  // the end: gone from the screen at once, while saving goes on. The window's thread.
     // It is too hot to go on as it is (looked at as often). Any thread.
     bool hot() const { return hot_; }
@@ -95,6 +96,9 @@ public:
     void request_screen(int index) { screen_wanted_ = index; }  // by screens' order; full screen stays full screen there
     // The system refused one of these since the last call (for the menu's note).
     bool take_refused() { return refused_.exchange(false); }
+    // The largest picture the window can have on its screen with its borders, in the window's own units; false: not known.
+    bool room(int* width, int* height) const;
+    void request_size(int width, int height) { size_requested_ = uint64_t(uint32_t(height)) << 32 | uint32_t(width); }  // applied by pump()
     // Full screen at a refresh that is a whole multiple of 60 Hz, where the
     // desktop's isn't and the screen has one at its size.
     void request_even_refresh(bool on) { even_wanted_ = on; }
@@ -166,6 +170,9 @@ private:
     uint64_t moved_at_ = 0;
     bool even_refresh_ = false;   // as pump last applied it
     uint32_t place_display_ = 0;  // SDL's display id, maximised or full screen
+    std::atomic<uint64_t> size_requested_{0};  // width, and height in the upper half
+    void apply_size(int width, int height);    // the window's thread
+    std::atomic<bool> on_battery_{false};
 };
 
 }  // namespace qilin::platform

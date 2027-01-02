@@ -5,6 +5,7 @@
 // A hint names the keys for the first seconds of a run.
 #pragma once
 
+#include "low_battery.hpp"
 #include "menu_shortcut.hpp"
 #include "menu_touch.hpp"
 #include "menu_preview_input.hpp"
@@ -21,6 +22,9 @@
 #include <string>
 
 #include "earlier_saves.hpp"
+#include "input.hpp"
+#include "low_battery.hpp"
+#include "mods.hpp"
 #include "settings.hpp"
 #include "touch_controls.hpp"
 
@@ -97,6 +101,7 @@ public:
     bool take_reload_textures() { return std::exchange(reload_textures_, false); }
     // A line shown bottom left for a few seconds (where the hint goes).
     void banner(std::string text);
+    std::function<std::string()> back_up_saves;  // all of them kept (host/save_box.hpp): why not, empty when done
     // For the preview's pictures of the pages: the page to open at, and the
     // screen's scale to lay it out for in place of the window's own (0: that).
     void preview_view(int page, float screen_scale) { want_page_ = page, screen_scale_ = screen_scale; }
@@ -107,6 +112,7 @@ private:
     friend struct MenuLayoutTest;
     void save();  // the settings, on the files' thread (platform/file_worker.hpp)
     void save_screenshot();  // the last frame shown, as the window shows it but without the menu
+    LowBattery low_battery_;
     void saves_section();
     void about_section();
     unsigned game_buttons(uint32_t id, unsigned physical);  // platform::Input::ChordFilter
@@ -125,8 +131,29 @@ private:
     qilin::MenuPreviewInput preview_input_;
     void toggle();
     void close();
+    std::vector<platform::Mod> mods_;  // listed with them
+    std::vector<std::string> packed_mods_;
+    std::string folder_note_;  // why a folder_button did nothing
+    bool letters_ = false;     // the controller's A, B, X and Y count by their letters, as tick last saw it
+    std::string report() const;  // what "Copy details for a report" copies
+#if !defined(QILIN_MENU_HANDHELD)
+    void folder_button(const char* label, const char* folder);  // one in the data folder, made if it isn't there
+    void window_sizes();
+#endif
+    void unknown_pads();
+    void easy_controls();
+    void take_button(platform::Control from);
+    bool shortcut(uint32_t id, bool start, bool down, bool allowed);
+    // Controllers read through Windows' XInput directly (Input::direct_pad): what SDL's events give for the others.
+    void direct_pads();
+    void direct_nav();
+    bool direct_held() const;  // a direct controller has a button held, or a stick or trigger pushed
+    std::array<platform::PadState, 4> direct_{};  // each port's direct controller as last seen (all released: none)
+    std::array<bool, 4> direct_there_{};
     void draw_menu();
     void draw_hint();
+    void draw_keys();  // the keyboard's keys by the game's buttons
+    bool keys_wanted(uint64_t now) const;
     void draw_frame_times();
     void controls_page();
     void display_page();
@@ -229,7 +256,7 @@ private:
     int page_ = 0, want_page_ = -1;  // the page shown, and one a shoulder button asked for
     bool nav_busy_ = false;  // a list, a value, a popup or a binding has the controller: B and the shoulders are theirs
     bool textures_waiting_ = false;  // the last frame's overlay uploads ImGui's textures: the next waits for it
-    uint64_t hint_until_ = 0;
+    uint64_t hint_until_ = 0, keys_until_ = 0;
     FrameTimes frame_times_;
     std::vector<std::string> frame_details_;
     int capture_ = -1;            // the control waiting for a key, or -1

@@ -5,6 +5,7 @@
 #include "input.hpp"
 #include "power_saving.hpp"
 #include "screen_rest.hpp"
+#include "window_place.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -503,6 +504,36 @@ bool Window::move_to_screen(int index) {
     return ok;  // (Wayland places windows itself: refused there)
 }
 #endif
+bool Window::room(int* width, int* height) const {
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+    return (void)width, (void)height, false;
+#else
+    SDL_Rect r{};
+    if (!SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window_), &r)) return false;
+    int top = 0, left = 0, bottom = 0, right = 0;
+    (void)SDL_GetWindowBordersSize(window_, &top, &left, &bottom, &right);
+    *width = r.w - left - right, *height = r.h - top - bottom;
+    return *width > 0 && *height > 0;
+#endif
+}
+
+#if !defined(__ANDROID__) && !defined(QILIN_IOS)
+// Around the middle it has, kept on its screen.
+void Window::apply_size(int width, int height) {
+    if (fullscreen()) return;
+    if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(window_), SDL_SyncWindow(window_);
+    PlaceRect was;
+    SDL_Rect r{};
+    if (!SDL_GetWindowPosition(window_, &was.x, &was.y) || !SDL_GetWindowSize(window_, &was.w, &was.h) ||
+        !SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window_), &r)) return;
+    int top = 0;
+    (void)SDL_GetWindowBordersSize(window_, &top, nullptr, nullptr, nullptr);
+    const PlaceRect to = resized(was, width, height, {r.x, r.y + top, r.w, r.h - top});
+    SDL_SetWindowSize(window_, to.w, to.h);
+    SDL_SetWindowPosition(window_, to.x, to.y);
+}
+#endif
+
 
 void Window::request_fullscreen(bool on) { fullscreen_wanted_ = on ? Full::On : Full::Off; }
 bool Window::take_low_memory() { return g_low_memory.exchange(false); }
@@ -646,6 +677,11 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
 #endif
     rest_screen(waiting_);  // (the open menu: the game waits, and the screen may go off)
     if (input) input->keep_rumbling();
+#if !defined(__ANDROID__) && !defined(QILIN_IOS)
+    static uint64_t next_look = 0;
+    if (const uint64_t now = SDL_GetTicks(); now >= next_look) next_look = now + 5000, on_battery_ = platform::on_battery();
+    if (const uint64_t size = size_requested_.exchange(0)) apply_size(int(uint32_t(size)), int(size >> 32));
+#endif
 #if !defined(QILIN_IOS)
     // (SDL hides it only over this window.)
     const bool pointer = keep_pointer_ || SDL_GetTicks() < pointer_until_ || !(SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS);

@@ -18,6 +18,7 @@
 #include "file_store.hpp"
 #include "path.hpp"
 #include "quick_choice.hpp"
+#include "easy_controls.hpp"
 #include "settings.hpp"
 #include "ui/menu_scale.hpp"
 #include "ui/menu_shortcut.hpp"
@@ -217,6 +218,7 @@ int main() {
         s.channels = 6;
         s.sound_device = "USB interface";
         s.language = 4;
+        s.opening_films = false, s.field_of_view = 125, s.trigger_deadzone = 30, s.keyboard_steering = 180, s.hide_hud = true, s.tilt_steering = 35, s.ease_resolution = false, s.second_keys = true, s.show_keys = true, s.stays_down = 8;
         std::vector<std::string> warnings;
         const Settings b = parse_settings(std::string("\xEF\xBB\xBF") + settings_text(s), warnings);  // read past an editor's byte-order mark
         CHECK(warnings.empty());
@@ -224,6 +226,35 @@ int main() {
         CHECK(b.look == Settings::Look::Crt && b.scanlines == 10 && b.mask == 90 && !b.vsync);
         CHECK(b.brightness == 120 && b.contrast == 85 && b.gamma == 140 && b.saturation == 0 && b.colour_aid == Settings::ColourAid::Tritanopia);
         CHECK(b.match_refresh && b.frame_limit == 90 && b.menu_size == 150 && b.menu_language == 3 && b.mono && b.balance == 35 && b.sound_latency == 120);
+        CHECK(!b.opening_films && b.field_of_view == 125 && b.trigger_deadzone == 30 && b.keyboard_steering == 180 && b.hide_hud && b.tilt_steering == 35 && !b.ease_resolution && b.second_keys && b.show_keys && b.stays_down == 8);
+        {  // By hand, in any case; what there is none of leaves them off.
+            std::vector<std::string> notes;
+            CHECK(parse_settings("[controls]\nstays_down = b\n", notes).stays_down == 2 && notes.empty());
+            CHECK(!parse_settings("[controls]\nstays_down = start\n", notes).stays_down && notes.size() == 1);
+            CHECK(parse_settings("[display]\nfield_of_view = 79\n[controls]\ntrigger_deadzone = 51\n", notes).field_of_view == 100 && notes.size() == 3);
+        }
+        {  // The simple controls: each whole, known again, every key a control's alone, and the keyboard's leave the controller's.
+            Settings simple = default_settings();
+            for (const EasyControls which : {EasyControls::KeysLeftHand, EasyControls::KeysRightHand, EasyControls::KeysAndMouse}) {
+                choose_easy(simple, which);
+                CHECK(has_easy(simple, which) && simple.pad == default_pad_map());
+                std::vector<std::string> keys;
+                for (const Control control : {kCtlLeftStickUp, kCtlLeftStickDown, kCtlLeftStickLeft, kCtlLeftStickRight, kCtlA, kCtlB, kCtlX, kCtlY, kCtlStart, kCtlUp, kCtlDown})
+                    CHECK(!simple.keys[control].empty());
+                for (const auto& list : simple.keys) keys.insert(keys.end(), list.begin(), list.end());
+                std::ranges::sort(keys);
+                CHECK(std::ranges::adjacent_find(keys) == keys.end() && std::ranges::none_of(keys, key_reserved));
+                std::vector<std::string> notes;
+                CHECK(has_easy(parse_settings(settings_text(simple), notes), which) && notes.empty());
+            }
+            for (const EasyControls which : {EasyControls::PadLeftHand, EasyControls::PadRightHand}) {
+                choose_easy(simple, which);
+                CHECK(has_easy(simple, which) && has_easy(simple, EasyControls::KeysAndMouse));
+                PadMap each = simple.pad;
+                std::ranges::sort(each);
+                CHECK(each == default_pad_map());  // (nothing is lost: they change places)
+            }
+        }
         {  // The mute, the night mode and the buttons on the screen put elsewhere: off, and kept.
             const Settings usual = default_settings();
             CHECK(!usual.muted && usual.mute_key.empty() && usual.mute_button.empty() && !usual.night_mode && usual.touch_moved == TouchMoves{} && !usual.phone_rumble && !usual.touch_feel);
@@ -315,6 +346,7 @@ int main() {
         for (const char c : ascii) le += c, le += '\0', be += '\0', be += c;
         const Settings a = parse_settings(le, warnings), b = parse_settings(be, warnings);
         CHECK(a.volume == 41 && a.language == 4 && b.volume == 41 && b.language == 4 && warnings.empty());
+        CHECK(parse_settings("[console]\nlanguage = 7\n", warnings).language == 7 && warnings.empty());  // Dutch
         const Settings c = parse_settings("[sound]\rvolume = 42\r[console]\rlanguage = 5\r", warnings);
         CHECK(c.volume == 42 && c.language == 5 && warnings.empty());
     }
@@ -348,6 +380,37 @@ int main() {
         s.resolution = 0;  // auto: the nearest whole multiple of 480 lines to what is shown
         resolution_scale(s, 4.0f / 3.0f, 1440, &x, &y);
         CHECK(y == 3 && x >= 3);
+    }
+    {   // Each shape the menu offers is the one its name says, and what "21:9 ultrawide" wrote before is that one now.
+        std::vector<std::string> notes;
+        for (const PictureShape& k : kPictureShapes) CHECK(!k.w || std::string_view(k.name).starts_with(std::to_string(k.w) + ":" + std::to_string(k.h)));
+        const Settings ultrawide = parse_settings("[display]\naspect = 64:27\n", notes);
+        CHECK(ultrawide.aspect_w == 21 && ultrawide.aspect_h == 9 && notes.empty());
+    }
+    {
+        Settings s;
+        uint32_t x = 0, y = 0;
+        // A 4K screen's lines at most by itself; 5x and 6x for who asks.
+        resolution_scale(s, 16.0f / 9.0f, 2160, &x, &y);
+        CHECK(y == 4 && x == 5);
+        std::vector<std::string> notes;
+        resolution_scale(parse_settings("[display]\nresolution = 6\n", notes), 16.0f / 9.0f, 1080, &x, &y);
+        CHECK(notes.empty() && y == 6 && x == 8);
+        CHECK(parse_settings("[display]\nresolution = 7\n", notes).resolution == 0 && notes.size() == 1);
+        notes.clear();
+        CHECK(!parse_settings("[display]\nease_resolution = 3\n", notes).resolution && notes.size() == 1);
+        // (As written and read again, and back to the defaults.)
+        Settings kept = default_settings();
+        CHECK(!kept.battery_sixty && !kept.face_letters);
+        kept.battery_sixty = kept.face_letters = true, kept.resolution = 5;
+        notes.clear();
+        Settings again = parse_settings(settings_text(kept), notes);
+        CHECK(notes.empty() && again.battery_sixty && again.face_letters && again.resolution == 5);
+        default_display(again);
+        CHECK(!again.battery_sixty && !again.resolution && again.face_letters);
+        default_controls(again);
+        CHECK(!again.face_letters);
+        CHECK(menu_language_in(std::filesystem::temp_directory_path() / "qilin-none-there") == 0);
     }
     // The keys the program keeps for itself can't be given to the game.
     CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F3") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
