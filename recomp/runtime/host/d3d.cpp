@@ -5363,7 +5363,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     const bool custom_hud = hs && !page_drawn && hs->hud_placement == platform::Settings::HudPlacement::Custom;
     // Riding without the HUD (Settings::hide_hud): its flat pieces, not a
     // fade across the picture. The pause and every other page have theirs.
-    if (flat && hs && hs->hide_hud && d.no_hud && !lens_flares_drawn() && hud::riding_piece(flat_x0, flat_x1, flat_y0, flat_y1, float(target_w), float(target_h)) &&
+    if (flat && hs && hs->hide_hud && d.no_hud && hud::riding_piece(flat_x0, flat_x1, flat_y0, flat_y1, float(target_w), float(target_h)) &&
         std::ranges::find(d.frame_buffers, ld(c, dev + kDevRenderTarget)) != d.frame_buffers.end())
         return;
     hud::Offset hud_offset;
@@ -5376,15 +5376,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
             hud_offset.x = hud::portrait_shift(view, (4.0f / 3.0f) / d.aspect, hs->hud == platform::Settings::Hud::Middle ? float(target_w) * 0.5f : side < 0 ? 0.0f : float(target_w));
         }
     }
-    if (flat && lens_flares_drawn()) {
-        // A lens flare's rings lie on the line from the sun through the picture's middle, as the 3D camera sees it: they
-        // stay there, each in its own shape. (Taken for the HUD's, each went towards the edge or the middle it was
-        // nearest to, away from the sun.)
-        if (d.aspect > 4.0f / 3.0f + 1e-3f) {
-            vsu[gfx::nv2a::kVsPixels * 4 + 1] = (4.0f / 3.0f) / d.aspect;
-            vsu[gfx::nv2a::kVsPixels * 4 + 2] = (flat_x0 + flat_x1) * 0.5f;
-        }
-    } else if (flat && (squeeze_hud || custom_hud)) {
+    if (flat && (squeeze_hud || custom_hud)) {
         const uint32_t target = ld(c, dev + kDevRenderTarget);
         const bool frame_buffer = std::find(d.frame_buffers.begin(), d.frame_buffers.end(), target) != d.frame_buffers.end();
         const float w = float(target_w);
@@ -6757,9 +6749,6 @@ float game_frame_limit() { return g_loading_fast.load(std::memory_order_relaxed)
 void game_loading() { g_loading_drawn.store(true, std::memory_order_relaxed); }
 void game_riding() { g_riding_seen.store(true, std::memory_order_relaxed); }
 bool opening_films_wanted() { return !config_storage().settings || config_storage().settings->opening_films; }
-bool g_flares = false;  // (the guest's one processor)
-void lens_flares(bool drawn) { g_flares = drawn; }
-bool lens_flares_drawn() { return g_flares; }
 bool game_loading_drawn() { return g_loading_drawn.load(std::memory_order_relaxed); }
 bool take_game_loading() { return g_loading_drawn.exchange(false, std::memory_order_relaxed); }
 bool take_game_riding() { return g_riding_seen.exchange(false, std::memory_order_relaxed); }

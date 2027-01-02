@@ -181,8 +181,7 @@ inline Conventions conventions() {
     // US build always sets to US English: the settings' language goes in.
     // And around XCalculateSignatureEnd (0xEF856, two arguments): a save from
     // an Xbox, signed with the console's own key, is taken as it is loaded.
-    // And around the lens flares (0x12470): their places come from the 3D view.
-    c.after_return = {0xF2E60, 0xEF856, 0x31390, 0x12470};
+    c.after_return = {0xF2E60, 0xEF856, 0x31390};
     // And before each of the game's frames (0x33720, from its main loop):
     // its own limit of 60 frames a second set by the frame rate setting; and
     // before the engine's controller update (0xF7150), passed 1/60 a frame
@@ -191,7 +190,7 @@ inline Conventions conventions() {
     // is there where the settings leave the makers' films out. And before the
     // loading pages are drawn (0x14080 and, for a trail, 0x283D0), and before
     // the player's state "riding" goes on a frame (0xB57F0).
-    c.before_entry = {0x321C0, 0x33720, 0xF7150, 0xEF856, 0x31390, 0x14080, 0x283D0, 0xB57F0, 0x12470};
+    c.before_entry = {0x321C0, 0x33720, 0xF7150, 0xEF856, 0x31390, 0x14080, 0x283D0, 0xB57F0};
     return c;
 }
 
@@ -260,7 +259,6 @@ inline const std::vector<RuntimeAddress> kRuntimeAddresses = {
     {"page loading", 0x14080},          // game_hooks.cpp: before_entry
     {"trail loading", 0x283D0},         // game_hooks.cpp: before_entry
     {"riding goes on", 0xB57F0},        // game_hooks.cpp: before_entry
-    {"lens flares drawn", 0x12470},     // game_hooks.cpp: before_entry and after_return
 };
 
 // XDK functions the symbol database doesn't name, identified by reading

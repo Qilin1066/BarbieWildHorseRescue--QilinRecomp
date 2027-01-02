@@ -173,9 +173,8 @@ void after_return(Context& c, uint32_t fn) {
     static const uint32_t signature = host::build_address("signature ends");
     if (fn == projection) return host::projection_built(c);
     if (fn == signature) return host::signature_ended(c);
-    static const uint32_t word = host::build_address("word looked for"), flares = host::build_address("lens flares drawn");
+    static const uint32_t word = host::build_address("word looked for");
     if (fn == word) return host::word_ended(c);
-    if (fn == flares) return host::lens_flares(false);
     trap(fn, "a function marked after_return that has no hook (host/game_hooks.cpp)");
 }
 
@@ -189,9 +188,7 @@ void before_entry(Context& c, uint32_t fn) {
     if (fn == input) return host::input_update(c);
     static const uint32_t riding = host::build_address("riding goes on"), word = host::build_address("word looked for");
     static const uint32_t page = host::build_address("page loading"), trail = host::build_address("trail loading");
-    static const uint32_t flares = host::build_address("lens flares drawn");
     if (fn == riding) return host::game_riding();
-    if (fn == flares) return host::lens_flares(true);
     if (fn == word) return host::word_begins(c);
     if (fn == page || fn == trail) return host::game_loading();
     if (fn == package) return host::package_begins(c);

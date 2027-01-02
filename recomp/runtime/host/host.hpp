@@ -207,8 +207,6 @@ float game_step();
 void game_loading();
 void game_riding();
 bool take_game_loading();
-bool lens_flares_drawn();
-void lens_flares(bool drawn);  // from now on / no longer: flat pieces placed by the 3D view
 bool game_loading_drawn();  // so far in this frame, nothing taken
 bool take_game_riding();
 void loading_fast(bool on);   // the game's own limit of frames a second left out (game_frame_limit)
