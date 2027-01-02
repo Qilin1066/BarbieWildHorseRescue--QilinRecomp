@@ -19,6 +19,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "gfx.hpp"
 #include "path.hpp"
@@ -517,7 +518,8 @@ bool write_png(const std::string& path, const Image& image) try {
 
 namespace {
 
-// One thread that writes queued images in order. Whoever queues waits only
+// A few threads write the queued images, one each (one alone kept the end of a
+// run waiting 4 s for 64 pictures). Whoever queues waits only
 // when the next image would exceed the byte or image queue budget. A
 // single oversized frame can be written while the queue is otherwise idle.
 class Writer {
@@ -526,20 +528,26 @@ public:
 
     void add(std::string path, Image image) {
         std::unique_lock lock(mutex_);
-        if (!thread_.joinable()) {
+        static const size_t most = [] {
+            const char* set = std::getenv("QILIN_PNG_THREADS");  // (to compare)
+            return set ? size_t(std::max(1, std::atoi(set))) : size_t(std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u));
+        }();
+        if (threads_.size() < most && (threads_.empty() || !queue_.empty())) {
             try {
-                thread_ = std::thread([this] { run(); });
+                threads_.emplace_back([this] { run(); });
             } catch (const std::system_error&) {  // no thread to be had: written here, not the game's end
-                lock.unlock();
-                if (!write_png(path, image)) std::fprintf(stderr, "qilin: can't write %s\n", path.c_str());
-                return;
+                if (threads_.empty()) {
+                    lock.unlock();
+                    if (!write_png(path, image)) std::fprintf(stderr, "qilin: can't write %s\n", path.c_str());
+                    return;
+                }  // (else those there are take it)
             }
         }
         constexpr size_t kMaxImages = 64;
         const size_t bytes = image.rgba.size();
         done_.wait(lock, [&] {
             if (queue_.empty() && !busy_) return true;
-            return queue_.size() + size_t(busy_) < kMaxImages &&
+            return queue_.size() + busy_ < kMaxImages &&
                    queued_bytes_ <= kMaxQueued && bytes <= kMaxQueued - queued_bytes_;
         });
         queue_.emplace_back(std::move(path), std::move(image));
@@ -555,8 +563,8 @@ public:
             std::lock_guard lock(mutex_);
             stop_ = true;
         }
-        work_.notify_one();
-        if (thread_.joinable()) thread_.join();
+        work_.notify_all();
+        for (std::thread& t : threads_) t.join();
     }
 
 private:
@@ -567,12 +575,12 @@ private:
             if (queue_.empty()) return;
             auto [path, image] = std::move(queue_.front());
             queue_.pop_front();
-            busy_ = true;
+            ++busy_;
             lock.unlock();
             if (!write_png(path, image)) std::fprintf(stderr, "qilin: can't write %s\n", path.c_str());
             lock.lock();
             queued_bytes_ -= image.rgba.size();
-            busy_ = false;
+            --busy_;
             done_.notify_all();
         }
     }
@@ -581,8 +589,9 @@ private:
     std::condition_variable work_, done_;
     std::deque<std::pair<std::string, Image>> queue_;
     size_t queued_bytes_ = 0;
-    bool busy_ = false, stop_ = false;
-    std::thread thread_;
+    size_t busy_ = 0;
+    bool stop_ = false;
+    std::vector<std::thread> threads_;
 };
 
 Writer& writer() {

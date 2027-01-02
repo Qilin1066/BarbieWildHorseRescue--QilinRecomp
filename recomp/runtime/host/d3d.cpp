@@ -5443,7 +5443,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                  rs(kRsAlphaBlendEnable), rs(kRsSrcBlend), rs(kRsDestBlend), rs(kRsBlendOp), zenable, rs(kRsZWriteEnable), rs(kRsZFunc),
                  rs(kRsStencilEnable), ld(c, g_render_state + 4 * kRsZBias), cw, rs(kRsAlphaTestEnable), rs(kRsAlphaRef), cull, cs.texture_modes,
                  rs(kRsPsRgbInputs), rs(kRsPsRgbOutputs), ld(c, dev + kDevVertexShader),
-                 flat ? strf(" flat=%.0f..%.0f", double(flat_x0), double(flat_x1)).c_str() : "");
+                 flat ? strf(" flat=%.0f..%.0f,%.0f..%.0f", double(flat_x0), double(flat_x1), double(flat_y0), double(flat_y1)).c_str() : "");
         // A capture (F9) has every draw of its first frame, and of the others
         // those that draw into a texture, sample one the game draws into, or
         // have a depth bias (the shadows, the effects), with their details: a

@@ -2082,6 +2082,9 @@ int main(int argc, char** argv) {
             packs.configure(dir, {});
             CHECK(packs.update() && !packs.replacement(odd, true));
             packs.wait_idle();
+            (void)packs.update();  // (the folder's index)
+            CHECK(!packs.replacement(odd, true));  // asked for
+            packs.wait_idle();
             (void)packs.update();
             const host::PackImage* p = packs.replacement(odd, true);
             CHECK(p && p->width == 6 && p->levels == 3 && p->pixels == std::vector<uint32_t>(18 + 3 + 1, 0xFF336699u));
@@ -2123,6 +2126,7 @@ int main(int argc, char** argv) {
             std::ofstream(dir / "load" / "grass.png") << "no name of a texture's";
             packs.reload();
             CHECK(packs.update() && !packs.has(name) && !packs.ready(name) && packs.generation() == 4);
+            packs.wait_idle();
             {
                 const auto found = platform::found_files().textures();
                 CHECK(found.read && found.used == 1 && found.misnamed == 1 && found.archives == std::vector<std::string>{"pack.7z"});
