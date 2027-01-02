@@ -1,5 +1,5 @@
 // The words of the settings menu and its notices in the player's language, as the launcher's window
-// has them: English, German, French, Spanish or Italian, by the system or as chosen on the Game page.
+// has them: English, German, French, Spanish or Italian (and Dutch: menu_phrases_dutch.inc), by the system or as chosen on the Game page.
 // The code writes whole messages in English; where one is shown, the finished text is matched with
 // menu_phrases_shared.inc (what the menus of the projects that have this menu have in common) and
 // menu_phrases.inc (this one's own). What the tables don't have stays English, and so do the log, file
@@ -25,14 +25,14 @@
 
 namespace qilin::text {
 
-enum class Language { English, German, French, Spanish, Italian };
+enum class Language { English, German, French, Spanish, Italian, Dutch };
 struct LanguageName {
     std::string_view code;  // how the system's name for it starts
     const char* name;       // in itself
 };
 // In the order of settings.hpp's kMenuLanguages.
-inline constexpr std::array<LanguageName, 5> kLanguages{{
-    {"en", "English"}, {"de", "Deutsch"}, {"fr", "Fran\xC3\xA7" "ais"}, {"es", "Espa\xC3\xB1ol"}, {"it", "Italiano"}}};
+inline constexpr std::array<LanguageName, 6> kLanguages{{
+    {"en", "English"}, {"de", "Deutsch"}, {"fr", "Fran\xC3\xA7" "ais"}, {"es", "Espa\xC3\xB1ol"}, {"it", "Italiano"}, {"nl", "Nederlands"}}};
 
 inline std::optional<Language> language_of(std::string_view code) {  // "de", "de_AT", "de-AT"
     for (std::size_t i = 0; i < kLanguages.size(); ++i)
@@ -48,6 +48,25 @@ inline constexpr Phrase kPhrases[] = {
 #include "menu_phrases_shared.inc"
 #include "menu_phrases.inc"
 };
+// Dutch, for a game whose disc has it: in a table of its own, as the sisters' phrases have the four others.
+struct DutchPhrase {
+    const char *english, *dutch;
+};
+inline constexpr DutchPhrase kDutch[] = {
+#include "menu_phrases_dutch.inc"
+};
+
+// A phrase of kPhrases in `language`, not English; nullptr where the table lacks it.
+inline const char* in_language(const Phrase& phrase, Language language) {
+    if (language != Language::Dutch) return phrase.other[static_cast<std::size_t>(language) - 1];
+    static const std::map<std::string_view, const char*> dutch = [] {
+        std::map<std::string_view, const char*> all;
+        for (const DutchPhrase& each : kDutch) all.emplace(each.english, each.dutch);
+        return all;
+    }();
+    const auto it = dutch.find(phrase.english);
+    return it == dutch.end() ? nullptr : it->second;
+}
 
 // The next {0} to {9} in `text` from `from`, or npos.
 inline std::size_t next_place(std::string_view text, std::size_t from) {
@@ -111,7 +130,9 @@ inline std::optional<std::string> translate_one(Language language, std::string_v
         most = english.size(), best = &phrase, values = found;
     }
     if (!best) return std::nullopt;
-    const std::string_view pattern = best->other[static_cast<std::size_t>(language) - 1];
+    const char* const words = in_language(*best, language);
+    if (!words) return std::nullopt;
+    const std::string_view pattern = words;
     std::string out;
     std::size_t from = 0;
     for (std::size_t at = next_place(pattern, 0); at != std::string_view::npos; at = next_place(pattern, from)) {

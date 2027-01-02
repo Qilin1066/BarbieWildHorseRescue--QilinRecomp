@@ -1,4 +1,4 @@
-// The settings menu's pages drawn (nowhere: no window, no graphics card) in its five languages at a
+// The settings menu's pages drawn (nowhere: no window, no graphics card) in its six languages at a
 // phone's, a tablet's and a computer's size: no row wider than the window, no window past the screen's
 // edge or under a phone's cutout. A failure names the size, the language and the page. Built twice:
 // qilin_menu_layout_phone_test has QILIN_MENU_HANDHELD, a phone's or tablet's pages.

@@ -1,4 +1,4 @@
-// The settings menu's words in five languages (menu_text.hpp): every phrase the code shows has a line in
+// The settings menu's words in six languages (menu_text.hpp): every phrase the code shows has a line in
 // menu_phrases_shared.inc or menu_phrases.inc, its places match and the menu's font has its letters; what
 // menu_phrases.inc has, the code says. A failure names the phrase. Run with the folder of the menu's
 // sources, then the folders of the others whose messages it shows. (The menu layout test draws the pages.)
@@ -176,9 +176,10 @@ void test_table() {
     ImFont* font = ImGui::GetFont();
     for (const text::Phrase& phrase : kPhrases) {
         if (!seen.insert(phrase.english).second) fail(std::string("twice in menu_phrases.inc: ") + phrase.english);
-        for (std::size_t i = 0; i < phrase.other.size(); ++i) {
+        for (std::size_t i = 0; i + 1 < kLanguages.size(); ++i) {
             const std::string where = std::string(kLanguages[i + 1].name) + ": " + phrase.english;
-            const std::string_view words = phrase.other[i] ? phrase.other[i] : "";
+            const char* const in_it = text::in_language(phrase, static_cast<Language>(i + 1));
+            const std::string_view words = in_it ? in_it : "";
             if (words.empty()) {
                 fail("no translation, " + where);
                 continue;
@@ -198,6 +199,8 @@ void test_table() {
             }
         }
     }
+    for (const auto& each : text::kDutch)
+        if (!seen.contains(each.english)) fail(std::string("in menu_phrases_dutch.inc alone: ") + each.english);
     for (const auto& language : kLanguages)
         for (const char* at = language.name; *at; ++at)
             if (static_cast<unsigned char>(*at) > 0xC3) fail(std::string("a language's name beyond Latin-1: ") + language.name);
@@ -271,6 +274,9 @@ void test_messages() {
     using text::language_of;
     check(language_of("de_AT") == Language::German && language_of("es-419") == Language::Spanish && !language_of("ja") && !language_of("den"), "language_of");
     check(text::translate(Language::English, "Close") == "Close", "English is left as it is");
+    check(language_of("nl_BE") == Language::Dutch && text::translate(Language::Dutch, "Paused: controller 1 is gone.") == "Gepauzeerd: controller 1 is weg." &&
+              text::translate(Language::Dutch, "A moved here from Left stick up, which takes B.") == "A staat nu hier in plaats van bij Linkerstick omhoog, die B krijgt.",
+          "Dutch");
     // (ImGui shows a label up to its first ##.)
     check(qilin::widgets::named("#").starts_with("# ##"), "a key called # has its name on its button");
     is("Screenshot: screenshots/1.png in the data folder.", "Bildschirmfoto: screenshots/1.png im Datenordner.");

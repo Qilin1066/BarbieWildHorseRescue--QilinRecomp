@@ -515,7 +515,7 @@ std::string settings_text(const Settings& s) {
          "performance_overlay = " << on(s.performance_overlay) << "\n"
          "# The size of the settings menu's text, 75-200 percent of what suits the window.\n"
          "menu_size = " << s.menu_size << "\n"
-         "# The settings menu's own language: system, english, german, french, spanish or italian.\n"
+         "# The settings menu's own language: system, english, german, french, spanish, italian or dutch.\n"
          "menu_language = " << (s.menu_language >= 1 && s.menu_language <= std::size(kMenuLanguages) ? kMenuLanguages[s.menu_language - 1] : "system") << "\n"
          "# Texture filtering: 1 (the console's), 2, 4, 8 or 16.\n"
          "anisotropy = " << s.anisotropy << "\n"

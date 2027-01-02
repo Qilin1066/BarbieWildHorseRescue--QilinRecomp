@@ -50,7 +50,7 @@ constexpr PadMap default_pad_map() {
 bool key_reserved(const std::string& sdl_key_name);
 
 // menu_language's names in the settings file (ui/menu_text.hpp's languages).
-inline constexpr const char* kMenuLanguages[] = {"english", "german", "french", "spanish", "italian"};
+inline constexpr const char* kMenuLanguages[] = {"english", "german", "french", "spanish", "italian", "dutch"};
 
 // Where the player has put the parts of the controller drawn on the screen
 // (touch_controls.hpp), from their usual places: further in from their side of
