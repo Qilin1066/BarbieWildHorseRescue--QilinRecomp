@@ -179,12 +179,18 @@ inline Conventions conventions() {
     // matrix, into 0x28F5B0), widened for pictures wider than 4:3. And
     // before the game's language is set (0x321C0, from 0xE9BCE), which this
     // US build always sets to US English: the settings' language goes in.
-    c.after_return = {0xF2E60};
+    // And around XCalculateSignatureEnd (0xEF856, two arguments): a save from
+    // an Xbox, signed with the console's own key, is taken as it is loaded.
+    c.after_return = {0xF2E60, 0xEF856, 0x31390};
     // And before each of the game's frames (0x33720, from its main loop):
     // its own limit of 60 frames a second set by the frame rate setting; and
     // before the engine's controller update (0xF7150), passed 1/60 a frame
     // at any frame rate: the frame's own time.
-    c.before_entry = {0x321C0, 0x33720, 0xF7150};
+    // And around the look for a word of the command line (0x31390): "nointro"
+    // is there where the settings leave the makers' films out. And before the
+    // loading pages are drawn (0x14080 and, for a trail, 0x283D0), and before
+    // the player's state "riding" goes on a frame (0xB57F0).
+    c.before_entry = {0x321C0, 0x33720, 0xF7150, 0xEF856, 0x31390, 0x14080, 0x283D0, 0xB57F0};
     return c;
 }
 
@@ -248,6 +254,11 @@ inline const std::vector<RuntimeAddress> kRuntimeAddresses = {
     {"package begins", 0x321C0},        // game_hooks.cpp: before_entry
     {"frame begins", 0x33720},          // game_hooks.cpp: before_entry
     {"controllers read", 0xF7150},      // game_hooks.cpp: before_entry
+    {"signature ends", 0xEF856},        // game_hooks.cpp: before_entry and after_return
+    {"word looked for", 0x31390},       // game_hooks.cpp: before_entry and after_return
+    {"page loading", 0x14080},          // game_hooks.cpp: before_entry
+    {"trail loading", 0x283D0},         // game_hooks.cpp: before_entry
+    {"riding goes on", 0xB57F0},        // game_hooks.cpp: before_entry
 };
 
 // XDK functions the symbol database doesn't name, identified by reading
@@ -299,6 +310,7 @@ inline const std::vector<PinnedOnly> kRuntimePinned = {
     {"dsound.cpp: DirectSound's tables, vtables and globals",
      {0x1C0F18, 0x1C0F4C, 0x1C0F88, 0x1C0FB4, 0x1C110C, 0x1C125C, 0x1C1260, 0x1C1914, 0x20B87C, 0x229EFC, 0x229F0C}},
     {"game_hooks.cpp: the language call's return address", {0x0E9BD3}},
+    {"game_hooks.cpp: the saves' loading: its return address, its state, the slots", {0x1298A2, 0x2AE4DC, 0x2B153C, 0x2BE9F4}},
     {"game_native.cpp: the processor's clock rate as the engine keeps it", {0x28F928}},
 };
 

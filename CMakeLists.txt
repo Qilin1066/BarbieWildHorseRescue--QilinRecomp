@@ -437,6 +437,9 @@ add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_B
 # The window's surface replaced, and the new one lost again at once, twice; no answer to the window's size, twice: asked again, and the run goes on.
 add_test(NAME qilin_menu_preview_surfaces COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-surfaces --frames 30 --open-menu --hidden)
 set_tests_properties(qilin_menu_preview_surfaces PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "QILIN_LOSE_SURFACES=2;QILIN_REFUSE_SIZES=2")
+# The surface lost before a graphics card was chosen: made again. (It ended the start.)
+add_test(NAME qilin_menu_preview_first_surfaces COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-first-surfaces --frames 30 --open-menu --hidden)
+set_tests_properties(qilin_menu_preview_first_surfaces PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT QILIN_LOSE_FIRST_SURFACES=3)
 # Fingers, as SDL's own events, on a phone's screen (2.625 pixels to a 160th of
 # an inch): the first touch brings the controls up, then one steers and one
 # holds A, a third the right trigger; the app left lets go of them all.
@@ -476,6 +479,10 @@ add_executable(qilin_settings_tests recomp/runtime/platform/settings_tests.cpp)
 target_include_directories(qilin_settings_tests PRIVATE recomp/runtime)
 target_link_libraries(qilin_settings_tests PRIVATE qilin_platform qilin_warnings)
 add_test(NAME qilin_settings_tests COMMAND qilin_settings_tests)
+add_executable(qilin_ui_logic_tests recomp/runtime/ui/ui_logic_tests.cpp)
+target_include_directories(qilin_ui_logic_tests PRIVATE recomp/runtime/ui recomp/runtime/platform)
+target_link_libraries(qilin_ui_logic_tests PRIVATE qilin_warnings)
+add_test(NAME qilin_ui_logic_tests COMMAND qilin_ui_logic_tests)
 # The scripts a player double-clicks through the .bat files, parsed on every
 # machine with PowerShell: a syntax error there is found here, not by a player.
 # Windows PowerShell 5.1 first, as players run them (pwsh 7 takes syntax 5.1 doesn't, ?? and &&).
@@ -528,7 +535,7 @@ add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/k
                               recomp/runtime/host/sched.cpp recomp/runtime/host/kernel_io.cpp recomp/runtime/host/call_guest.cpp
                               recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/short_memory.cpp recomp/runtime/host/start_up.cpp recomp/runtime/host/tsc.cpp recomp/runtime/host/clock.cpp recomp/runtime/host/game_native.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp recomp/runtime/host/dsound.cpp
                               recomp/runtime/host/d3d.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp recomp/runtime/host/png_read.cpp
-                              recomp/runtime/host/game_hooks.cpp recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp recomp/runtime/host/fine_condition.cpp)
+                              recomp/runtime/host/save_box.cpp recomp/runtime/host/game_hooks.cpp recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp recomp/runtime/host/fine_condition.cpp)
 target_include_directories(qilin_host PUBLIC recomp/runtime/host PRIVATE recomp/src)
 target_compile_definitions(qilin_host PRIVATE QILIN_VERSION="${PROJECT_VERSION}")  # the build's line (host/crash.cpp)
 target_link_libraries(qilin_host PUBLIC qilin_runtime qilin_gfx qilin_audio qilin_platform qilin_ui PRIVATE qilin_warnings)
@@ -539,6 +546,10 @@ endif()
 add_executable(qilin_png_read_test recomp/runtime/host/png_read_test.cpp recomp/runtime/host/png_read.cpp)
 target_link_libraries(qilin_png_read_test PRIVATE SDL3::SDL3 qilin_warnings)
 add_test(NAME qilin_png_read_test COMMAND qilin_png_read_test)
+add_executable(qilin_save_box_test recomp/runtime/host/save_box_test.cpp recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_save_box_test PRIVATE qilin_host qilin_warnings)
+target_include_directories(qilin_save_box_test PRIVATE recomp/runtime recomp/runtime/platform recomp/src)
+add_test(NAME qilin_save_box_test COMMAND qilin_save_box_test)
 add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)
 target_compile_definitions(qilin_host_tests PRIVATE QILIN_VERSION="${PROJECT_VERSION}")  # the build's line

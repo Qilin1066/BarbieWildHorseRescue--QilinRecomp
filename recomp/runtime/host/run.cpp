@@ -50,6 +50,10 @@
 #include "sha256.hpp"
 #include "window.hpp"
 #include "xbe.hpp"
+#include "save_box.hpp"
+#include "log.hpp"
+#include "menu_language.hpp"
+#include "menu_text.hpp"
 
 #if defined(__ANDROID__)
 #include <SDL3/SDL_main.h>
@@ -95,6 +99,13 @@ constexpr uint64_t kPrepareFrames = 2300;
 constexpr const char* kPrepareInput =
     "60:start/6,120:start/6,180:start/6,240:start/6,300:start/6,360:start/6,420:start/6,640:a/8,790:a/8,940:a/8,"
     "1100:down/6,1140:down/6,1180:down/6,1220:down/6,1260:down/6,1330:a/8,1480:a/8,1630:a/8,1780:a/8,1930:b/8,2050:lu/200";
+// Said in the log, and in a box where there's a screen: the player started
+// the game from an icon and sees no log.
+// (The log has it in English, the box in the player's language: main has chosen it.)
+void tell_player(const std::string& text, bool headless) {
+    qilin::log_error("qilin_run: %s\n", text.c_str());
+    if (!headless) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, std::string(game::kTitle).c_str(), qilin::text::say(text).c_str(), nullptr);
+}
 
 // For a crash's report (host::g_lifted_function_at): the lifted function
 // starting nearest at or before a host code address. Past 256 KB it's some
@@ -154,6 +165,7 @@ int main(int argc, char** argv) {
     const char* game_dir = nullptr;
     const char* data_dir = nullptr;
     const char* prepare_disk = nullptr;  // --prepare-shaders
+    host::save_box::Command saves_command;
     bool any_build = false, mute = false, headless = false, fullscreen = false;
     host::D3dConfig d3d;
     std::string dump_audio;
@@ -186,8 +198,8 @@ int main(int argc, char** argv) {
         }
         constexpr std::array valued = {"--ram-mb", "--game-dir", "--data-dir", "--prepare-shaders", "--dump-audio", "--audio-channels",
                                        "--press", "--press-port", "--dump-frames", "--dump-every", "--frames", "--gpu", "--refresh", "--dump-ms",
-                                       "--until-ms"};
-        constexpr std::array switches = {"--mute", "--headless", "--virtual-time", "--fullscreen", "--any-build"};
+                                       "--until-ms", "--export-saves", "--import-saves", "--restore-saves"};
+        constexpr std::array switches = {"--mute", "--headless", "--virtual-time", "--fullscreen", "--any-build", "--list-saves"};
         if (a.starts_with('-') && !std::ranges::contains(valued, a) && !std::ranges::contains(switches, a)) {
             std::fprintf(stderr, "qilin_run: unknown option %s\n", argv[k]);
             return 2;
@@ -297,6 +309,11 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--any-build") {
             any_build = true;
+        } else if (a == "--list-saves" || a == "--export-saves" || a == "--import-saves" || a == "--restore-saves") {
+            using What = host::save_box::Command::What;
+            if (saves_command.what != What::None) { qilin::log_error("qilin_run: one of the saves' options at a time\n"); return 2; }
+            saves_command.what = a == "--list-saves" ? What::List : a == "--export-saves" ? What::Export : a == "--import-saves" ? What::Import : What::Restore;
+            if (saves_command.what != What::List) saves_command.value = argv[++k];
         } else if (!path) {
             path = argv[k];
         } else {
@@ -313,11 +330,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "qilin_run: --dump-ms goes with --dump-frames DIR, without --dump-every\n");
         return 2;
     }
+    host::save_box::set_title(0x5655002A, "wild-horse-rescue");
+    if (saves_command.what != host::save_box::Command::What::None)
+        return host::save_box::run(saves_command, qilin::long_folder(data_dir ? qilin::native_path(data_dir) : platform::default_data_folder()));
     if (!path) {
         std::fprintf(stderr,
                      "usage: qilin_run [--ram-mb N] [--game-dir DIR] [--data-dir DIR] [--dump-audio FILE.wav] [--mute] [--audio-channels 2|6]\n"
                      "                 [--headless] [--fullscreen] [--dump-frames DIR [--dump-every N]] [--frames N] [--press SCRIPT] [--press-port N SCRIPT] [--virtual-time] [--gpu N] [--any-build] <game>\n"
                      "                 [--refresh HZ] [--dump-ms MS] [--until-ms MS]\n"
+                     "       qilin_run --list-saves | --export-saves FILE | --import-saves FILE | --restore-saves N  [--data-dir DIR]\n"
                      "  <game>           an extracted disc's folder, or its default.xbe\n"
                      "  --ram-mb N       guest RAM in MB (%u by default, as the retail Xbox)\n"
                      "  --game-dir DIR   the extracted disc (default: default.xbe's directory)\n"
@@ -345,7 +366,11 @@ int main(int argc, char** argv) {
                      "                   picture for picture\n"
                      "  --until-ms MS    stop after MS of the run's clock (from the first frame)\n"
                      "  --gpu N          the Vulkan device to draw with, by index (default: the best)\n"
-                     "  --any-build      run an executable that is not the supported build\n",
+                     "  --any-build      run an executable that is not the supported build\n"
+                     "  --list-saves     the saves, and the backups made of them\n"
+                     "  --export-saves FILE.zip  all of them in one file, to keep or to take to another computer\n"
+                     "  --import-saves FILE.zip  put in place the saves of such a file, or of a folder; the ones there are backed up first\n"
+                     "  --restore-saves N  the same from backup N of --list-saves\n",
                      host::kRetailRamMb, qilin::utf8_path(platform::default_data_folder()).c_str());
         return 2;
     }
@@ -543,6 +568,8 @@ int main(int argc, char** argv) {
         const std::filesystem::path data_folder = data_dir ? qilin::native_path(data_dir) : platform::default_data_folder();
         // (Before the first start none are written: that start would not be known for one.)
         std::error_code first_ec;
+        // What may have to be said before the menu is there, or as the game stops, in the player's language.
+        if (!headless) qilin::text::choose_language(platform::menu_language_in(data_folder));
         static platform::Settings settings =
             prepare_disk && std::filesystem::symlink_status(platform::settings_file(data_folder), first_ec).type() == std::filesystem::file_type::not_found
                 ? platform::default_settings()
@@ -552,11 +579,9 @@ int main(int argc, char** argv) {
         // write over each other's saves and settings.
         if (std::string note; !platform::lock_folder(data_folder, "qilin_run.lock", 3000, &note)) {
             std::error_code note_ec;
-            const std::string text = "Barbie Horse Adventures: Wild Horse Rescue is already running with the data folder " +
-                                     qilin::utf8_path(std::filesystem::absolute(data_folder, note_ec)) +
-                                     ". Close it first: two copies would write over each other's saves and settings.";
-            std::fprintf(stderr, "qilin_run: %s\n", text.c_str());
-            if (!headless) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Barbie Horse Adventures: Wild Horse Rescue", text.c_str(), nullptr);
+            tell_player("Barbie Horse Adventures: Wild Horse Rescue is already running with the data folder " +
+                            qilin::utf8_path(std::filesystem::absolute(data_folder, note_ec)) +
+                            ". Close it first: two copies would write over each other's saves and settings.", headless);
             return 5;
         } else if (!note.empty()) {
             std::printf("qilin_run: %s\n", note.c_str());
@@ -567,12 +592,19 @@ int main(int argc, char** argv) {
             std::printf("qilin_run: removed %zu unfinished temporary file%s left in the data folder by an earlier run\n", stale,
                         stale == 1 ? "" : "s");
         // A run the player looks at (not a test's).
-        if (!headless && !d3d.max_frames && !d3d.until_ms) host::begin_start(data_folder);
+        if (!headless && !d3d.max_frames && !d3d.until_ms) {
+            host::begin_start(data_folder);
+            if (const std::string report = host::take_crash_report(data_folder); !report.empty()) {
+                qilin::log_out("qilin_run: the run before this one crashed or stopped: its report is %s in the data folder\n", report.c_str());
+                d3d.first_notice = "The game stopped by itself the last time. Its report, for the project's page: crash-report.txt in the data folder.";
+            }
+            host::keep_crash_report(data_folder);
+        }
         if (!headless || qilin::start_steps()) gfx::load_driver_ahead();  // (while the game is read and the window made)
         host::log_computer();
-        // No settings yet: the game's text in the computer's own language (the disc has these five).
+        // No settings yet: the game's text in the computer's own language (the disc has these six).
         if (settings.first_start && !headless && !d3d.max_frames && !d3d.until_ms) {
-            const int own = qilin::host::players_language({"", "en", "", "de", "fr", "es", "it"}, [](unsigned) { return true; });
+            const int own = qilin::host::players_language({"", "en", "", "de", "fr", "es", "it", "nl"}, [](unsigned) { return true; });
             if (own > 0 && uint32_t(own) != settings.language) {
                 settings.language = uint32_t(own);
                 platform::save_settings(data_folder, settings);
@@ -592,6 +624,7 @@ int main(int argc, char** argv) {
         const float aspect = host::game_aspect_ratio(platform::aspect_ratio(settings, headless ? 0.0f : platform::Window::main_screen_aspect()));
         host::set_game_aspect(m, aspect, false);
         host::set_game_draw_distance(m, settings.draw_distance, false);
+        host::set_field_of_view(m, settings.field_of_view, false);
         d3d.settings = &settings;
         d3d.settings_folder = qilin::utf8_path(data_folder);
         // The window: where there's no display, the game still runs and draws.
@@ -604,7 +637,7 @@ int main(int argc, char** argv) {
             // ran on unseen, with sound, until ended in the task manager. A
             // run that stops by itself (--frames) goes on as --headless does.
             if (!window && !d3d.max_frames) {
-                std::fprintf(stderr, "qilin_run: can't open the game's window (%s); check the graphics driver supports Vulkan 1.3\n", why.c_str());
+                tell_player("The game's window can't be opened (" + why + "). Check the graphics driver supports Vulkan 1.3.", false);
                 return 3;
             }
             if (!window) {
@@ -670,8 +703,12 @@ int main(int argc, char** argv) {
     // a headless run (a test, virtual time) reads only what the game does.
     // No more of them than a third of the computer's memory.
     const int memory_mb = SDL_GetSystemRAM();
-    host::register_kernel_io({disc, data, !headless || std::getenv("QILIN_WARM_DISC"), memory_mb > 0 ? uint64_t(memory_mb) * (1u << 20) / 3 : UINT64_MAX});
+    host::register_kernel_io({disc, data, !headless || std::getenv("QILIN_WARM_DISC"), memory_mb > 0 ? uint64_t(memory_mb) * (1u << 20) / 3 : UINT64_MAX,
+                              prepare_disk ? std::filesystem::path() : (data_dir ? qilin::native_path(data_dir) : platform::default_data_folder()) / "mods"});
     std::printf("qilin_run: disc %s, hard disk %s\n", qilin::utf8_path(disc).c_str(), qilin::utf8_path(data).c_str());
+    if (!prepare_disk)
+        if (const std::string why = host::save_box::back_up_at_start(data); !why.empty())
+            qilin::log_error("qilin_run: no backup of the saves was made at this start: %s\n", why.c_str());
 
     host::catch_quit_requests(!headless);
     if (!headless) host::watch_session_end();

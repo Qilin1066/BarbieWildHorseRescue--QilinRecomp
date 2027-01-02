@@ -4,6 +4,42 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Loading pages are paced by the work they have to do, no longer by the screen's frames (with the frame rate set to "the game's own" they stay as on the console).
+- Simple controls (Controls page): one press puts the whole game on the left hand alone, the right hand alone, on a keyboard or a controller, or on the keyboard and the mouse.
+- A button that stays down (Controls page): one press holds it, the next lets it go, for hands that tire.
+- At the keyboard, the screen shows which key is A, B, X and Y: for the first minutes of the first start, and for as long as you like from the Controls page.
+- Dutch: the disc has the game's whole text in Dutch, and it can be chosen now (Game page). At the first start the game takes the computer's language.
+- The makers' films before the title screen can be left out (Game page).
+- The game takes saves copied from an Xbox. It said they were damaged.
+- Where a save really is damaged, the game now says that earlier states are kept, and where to find them.
+- Your saves as one file: the launcher's More page (and `--export-saves`) packs all of them into a .zip, to keep or to take to another computer, and takes such a file in again. The saves it replaces are kept first.
+- Every start backs the saves up where something changed, the last 30 times. The launcher's More page, or `--restore-saves`, goes back to one of them.
+- Mods: a folder in the data folder's `mods`, laid out as the disc is, has its files read in place of the disc's. The Game page lists them, each with a switch.
+- The field of view can be set (Game page).
+- Riding without the HUD, for screenshots and videos (Game page).
+- "21:9 ultrawide" is 21:9 exactly. It was a hair wider.
+- On a graphics card that can't keep up with 60 frames a second, the automatic render resolution goes down a step by itself, and back up if that brought nothing (Display page; it can be switched off).
+- Render resolutions of 5x and 6x the original (up to 2880 lines), for large screens and the smoothest edges.
+- Window size (Display page): the picture at a whole multiple of the original's size.
+- On a laptop: 60 frames a second at most while it runs on its battery (Display page; off until you turn it on).
+- The menu says how many pictures of a texture pack were found, and when a pack or a mod is still in its archive, or a mod has no file the disc knows.
+- Buttons in the menu open the folders of the mods, the textures and the screenshots.
+- "Copy details for a report" also has the system's version, the processor's threads, the memory, the size drawn at and the kind of controllers.
+- Texture packs can have DDS pictures (DXT1, DXT3, DXT5, BC7 and 32-bit) beside PNGs, and the log says when pictures are there whose names no texture has.
+- The mouse's buttons can be set as controls.
+- A dead zone for the triggers (Controls page), for a controller whose trigger no longer rests at nothing.
+- Gentler steering with the keyboard (Controls page): a key can turn the reins over up to half a second instead of all at once.
+- Steering by tilting the controller, one with motion sensors, or the phone itself (Controls page).
+- Two players at one keyboard (Controls page): the arrows and the keys beside them, or the number pad, are controller 2.
+- A controller's Share or Capture button saves a screenshot, where no control and no mute is on it.
+- After a crash the next start says so, and the report is kept in the data folder (`crash-report.txt`), also where the game was started without the launcher.
+- A wireless controller whose battery is nearly empty says so on the screen, once.
+- With several controllers, any of them can be made controller 1 from the Controls page, a fifth one too, and each can be shaken to tell which is which.
+- A controller whose buttons aren't known is named on the Controls page, with a button that lets it play.
+- Nintendo controllers: A, B, X and Y can count by their letters instead of by their places (Controls page).
+- A window surface lost in the moment the graphics card is chosen no longer ends the start of the game.
+- The game says so when it puts back a save that was cut off by a crash or a power cut, and when an earlier save you chose is in place, or couldn't be.
+- The boxes that come before the game's window opens, or as it stops, are in German, French, Spanish and Italian too.
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
 - The launcher says where the unpacked disc and the compiled files go as you choose your disc, and lets you pick another folder there.
 - Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb, and leave to open the controller, which the `steam-devices` rules give).

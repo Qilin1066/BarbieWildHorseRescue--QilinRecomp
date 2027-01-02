@@ -41,7 +41,7 @@ In F1, tick **Original** to compare the original picture with your current displ
 
 - **Widescreen and ultrawide** — 4:3, 16:10, 16:9, 21:9 and 32:9, or the screen's own shape; the cameras see more at the sides rather than stretching.
 - **HUD placement** — on screens wider than 4:3 the HUD and menus sit at the screen's edges, in the middle 4:3 or stretched as the game draws them; or moved in from the screen's edges, each corner of it together, by insets you choose (Custom, 0–25%).
-- **Higher render resolution** — 1× to 4× the original 480 lines, or matched to the window's size.
+- **Higher render resolution** — 1× to 6× the original 480 lines, or matched to the window's size.
 - **SMAA, AMD FSR 1 and FSR 3** — SMAA anti-aliasing, FSR 1 upscaling with adjustable sharpness, and FSR 3's temporal anti-aliasing and upscaling of the 3D scene (the HUD drawn whole after it), with frame generation.
 - **Anisotropic filtering** — up to whatever the graphics card offers, for sharper textures at an angle.
 - **Colours** — brightness, contrast, gamma and saturation, and a colour blindness aid.
@@ -58,7 +58,10 @@ In F1, tick **Original** to compare the original picture with your current displ
 - **Controllers** — any controller SDL3 knows (Xbox, PlayStation, Switch and others), up to four, with rumble (its strength set in the menu) and a stick dead zone of your choice; Windows' XInput is read directly when SDL sees none; each control's button (or trigger or stick direction) can be changed in the menu's Controls page.
 - **Keyboard** — plays controller 1, with keys rebound in the menu.
 - **Touch** — on a phone or tablet with no controller connected, touch the screen for a controller drawn on it: the left stick is wherever your left thumb lands, the right stick under the other, and slide between buttons. Size, strength, a left-handed layout and turning them off are in the menu, which works by touch too. On a computer with a touch screen, set them to **Always**.
-- **Five languages** — the disc's English, German, French, Spanish and Italian text, which the US release never offers.
+- **Six languages** — the disc's English, German, French, Spanish, Italian and Dutch text, which the US release never offers.
+- **Simple controls** — one button in the settings menu puts the whole game on one hand (left or right), on a keyboard or a controller, or on the arrows and the mouse; a button can stay down after one press.
+- **Saves** — all of them as one .zip, out and in, kept at every start; saves copied from an Xbox load.
+- **Mods** — folders with files that stand in for the disc's.
 - **Sound** — 5.1 surround or stereo, on the sound device you choose; muted while another window is in front, if you like.
 - **Windows, Linux, Raspberry Pi and macOS** — downloads with a launcher that builds the game from your copy; the Mac app can also build it for an iPad or iPhone.
 
@@ -82,7 +85,7 @@ It runs without a stop from power-on through the intro movie and menus to the st
 | DirectSound | 🔨 native over the mixer, with 3D positioning |
 | Direct3D | 🔨 native over the renderer, with fixed-function lighting ([`docs/graphics.md`](docs/graphics.md)) |
 | XMV movie player | ✅ lifted whole, through the video overlay |
-| Enhancements | ✅ widescreen (Hor+, up to 4:1), HUD placement, 1× to 4× resolution, anisotropic filtering, frame rate, five text languages; texture packs and dumps (`textures/` in the data folder, [`docs/graphics.md`](docs/graphics.md)) |
+| Enhancements | ✅ widescreen (Hor+, up to 4:1), HUD placement, 1× to 6× resolution, anisotropic filtering, frame rate, six text languages; texture packs and dumps (`textures/` in the data folder, [`docs/graphics.md`](docs/graphics.md)) |
 | Downloads for Windows, Linux (x86-64, ARM64) and macOS, with the shared launcher | ✅ built and checked by CI on every push |
 | iPad and iPhone (iOS 16 or later), built and installed from a Mac by the macOS app's "Play on iPad" | 🔨 the runtime is ported and CI runs its self test in an iPad Simulator ([`docs/platforms.md`](docs/platforms.md)) |
 

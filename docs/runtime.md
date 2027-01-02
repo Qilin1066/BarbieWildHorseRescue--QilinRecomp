@@ -85,5 +85,33 @@ The download doesn't ask for it (no `prepare_shaders=1` in `games.sh`): all 35 p
 
 `qilin_run --prepare-shaders DIR` plays the start by itself, without a window or sound, in virtual time and on the empty folder DIR as the hard disk: past the logos and the film, a new adventure, the dressing room, the stables and out into the yard on Blossom (2,300 frames; 26 pipelines). They are then in the pipeline library and the driver's cache of the player's data folder, and nothing else there is changed. It ends after 14 seconds wherever it is; a slower computer gets less far. The launcher runs it once after each build (`prepare_shaders=1` in `game.txt`), so the first start has them ready.
 
+## Loading pages
+The game looks once a frame whether the next piece of a level has come from the disc and asks for the one after it, so a loading page lasted as many frames as there are pieces, whatever the computer. Both pages are told by their drawing (`0x14080`, and `0x283D0` on the way to a trail; `host/game_hooks.cpp`). While one is drawn, the game's own limit of frames a second is lifted, its steps come a millisecond apart at least, and the picture is shown sixty times a second. Not with the original frame rate, and not in virtual time. The log has how long each page took; `QILIN_LOADING_PACED=0` keeps the pages to the frame rate, to compare.
+
+## Saves
+**All the saves at once** (`host/save_box.hpp`): as the game starts, its `UDATA` and `TDATA` folders are packed into the data folder's `save-backups` (30 kept) where they differ from the newest backup. `--list-saves`, `--export-saves FILE.zip`, `--import-saves FILE.zip|FOLDER` and `--restore-saves N` list them, take them out and put them in place without the game or a window; the launcher calls them (`saves_commands=1`). Putting in place is all or nothing, and keeps what was there as a backup first.
+
+**A console's saves** (`host/console_save.hpp`): a save's header is the version (4), a CRC-32 of what follows it, its size and a signature made with the kernel's `XboxSignatureKey`, which is zeros here. So the game called a save from a real Xbox damaged. Where the game compares the signature (`0xEF856`), a save whose checksum and size are right but whose signature is another key's gets this runtime's in memory and loads; the next save writes it. One whose checksum is wrong stays damaged, and the notice says where the earlier states are.
+
+## Mods
+Each folder in the data folder's `mods`, laid out as the disc is, has its files read in place of the disc's (`platform/mods.hpp`). The settings menu lists them and switches one off with a file named `off.txt` in it.
+
+## The films before the title
+`opening_films = off` answers the game's own question for the word `nointro` on its command line (`0x31390`) with yes: it goes to the title without the makers' logos and films.
+
+## Loading pages
+The game looks once a frame whether the next piece of a level has come from the disc and asks for the one after it, so a loading page lasted as many frames as there are pieces, whatever the computer. Both pages are told by their drawing (`0x14080`, and `0x283D0` on the way to a trail; `host/game_hooks.cpp`). While one is drawn, the game's own limit of frames a second is lifted, its steps come a millisecond apart at least, and the picture is shown sixty times a second. Not with the original frame rate, and not in virtual time. The log has how long each page took; `QILIN_LOADING_PACED=0` keeps the pages to the frame rate, to compare.
+
+## Saves
+**All the saves at once** (`host/save_box.hpp`): as the game starts, its `UDATA` and `TDATA` folders are packed into the data folder's `save-backups` (30 kept) where they differ from the newest backup. `--list-saves`, `--export-saves FILE.zip`, `--import-saves FILE.zip|FOLDER` and `--restore-saves N` list them, take them out and put them in place without the game or a window; the launcher calls them (`saves_commands=1`). Putting in place is all or nothing, and keeps what was there as a backup first.
+
+**A console's saves** (`host/console_save.hpp`): a save's header is the version (4), a CRC-32 of what follows it, its size and a signature made with the kernel's `XboxSignatureKey`, which is zeros here. So the game called a save from a real Xbox damaged. Where the game compares the signature (`0xEF856`), a save whose checksum and size are right but whose signature is another key's gets this runtime's in memory and loads; the next save writes it. One whose checksum is wrong stays damaged, and the notice says where the earlier states are.
+
+## Mods
+Each folder in the data folder's `mods`, laid out as the disc is, has its files read in place of the disc's (`platform/mods.hpp`). The settings menu lists them and switches one off with a file named `off.txt` in it.
+
+## The films before the title
+`opening_films = off` answers the game's own question for the word `nointro` on its command line (`0x31390`) with yes: it goes to the title without the makers' logos and films.
+
 ## Next
 Whatever later scenes call that the opening, the stables and the trails haven't: a stop names it, and it is provided then: run, read the stop, provide it, run again (`QILIN_TRACE_HLE=1` shows the calls before a stop in the kernel, with their arguments and callers).

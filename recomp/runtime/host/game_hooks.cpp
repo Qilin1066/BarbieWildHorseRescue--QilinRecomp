@@ -2,7 +2,10 @@
 // functions (game.hpp's conventions, before_entry and after_return): where an
 // enhancement adjusts what the game's code passes or computed.
 #include <bit>
+#include <utility>
 
+#include "console_save.hpp"
+#include "held_save.hpp"
 #include "host.hpp"
 
 namespace qilin::host {
@@ -23,6 +26,7 @@ uint32_t string_table(uint32_t console_language) {
         case 4: return 1;   // French: stbl_f
         case 5: return 3;   // Spanish: stbl_e
         case 6: return 4;   // Italian: stbl_it
+        case 7: return 5;   // Dutch: stbl_nl (no language of the console's: the kernel says English)
         default: return 10;  // English: stbl_us, as the game asks
     }
 }
@@ -32,7 +36,7 @@ void package_begins(rt::Context& c) {
     const rt::Mem m{c.mem, c.mem_size};
     if (rt::ld32(m, c.esp, 0) != 0xE9BD3u) return;
     if (rt::ld32(m, c.esp + 4, 0) != 10u) rt::trap(build_address("package begins"), "the string table's language isn't the 10 this build passes");
-    rt::st32(m, c.esp + 4, string_table(console_language()), 0);
+    rt::st32(m, c.esp + 4, string_table(text_language()), 0);
 }
 
 // 0x33720, the game's frame (thiscall, from its main loop at 0x34622): it
@@ -45,8 +49,15 @@ void package_begins(rt::Context& c) {
 // game's own nor ours (another use of the object) is left alone.
 uint32_t g_game = 0;  // the game's object, 0x33720's this: its step at +0x70
 
+// The save library's state (0x2AE4DC), looked at each frame.
+constexpr uint32_t kSaveState = 0x2AE4DC;
+
 void frame_begins(rt::Context& c) {
     const rt::Mem m{c.mem, c.mem_size};
+    static console_save::CorruptSeen corrupt;
+    if (corrupt(rt::ld32(m, kSaveState, 0)))
+        saves::unread_saves().say_of_save("This save is damaged, so the game can't load it.\n"
+                                          "Earlier states of your saves are kept: settings menu, \"At the next start\".");
     const uint32_t game = g_game = c.ecx;
     const auto as_float = [](uint32_t bits) { return std::bit_cast<float>(bits); };
     const float limit = as_float(rt::ld32(m, game + 0x6C, 0));
@@ -73,6 +84,46 @@ void input_update(rt::Context& c) {
     rt::st32(m, c.esp + 4, std::bit_cast<uint32_t>(step * std::bit_cast<float>(kSixtieth)), 0);
 }
 
+// XCalculateSignatureEnd (0xEF856: the signature's handle, where to put it),
+// called for a save being loaded from 0x12989D: what it worked out is then
+// compared with the signature in the slot's copy of the header (0x2B153C, 0x50
+// bytes a slot, the slot's number at 0x2BE9F4). One of an Xbox's
+// (console_save.hpp) gets this computer's there, so the game takes the save.
+constexpr uint32_t kLoadReturn = 0x1298A2, kSlot = 0x2BE9F4, kHeaders = 0x2B153C, kSlotSize = 0x50;
+uint32_t g_signature_at = 0;
+
+void signature_begins(rt::Context& c) {
+    const rt::Mem m{c.mem, c.mem_size};
+    g_signature_at = rt::ld32(m, c.esp, 0) == kLoadReturn ? rt::ld32(m, c.esp + 8, 0) : 0;
+}
+
+void signature_ended(rt::Context& c) {
+    const uint32_t at = std::exchange(g_signature_at, 0u);
+    const rt::Mem m{c.mem, c.mem_size};
+    const uint32_t slot = rt::ld32(m, kSlot, 0);
+    if (!at || slot >= 64) return;
+    const uint32_t read_at = kHeaders + kSlotSize * slot + 0x10;
+    console_save::Signature read{}, own{};
+    for (uint32_t k = 0; k < console_save::kSignature; ++k) read[k] = rt::ld8(m, read_at + k, 0), own[k] = rt::ld8(m, at + k, 0);
+    if (console_save::judge(read, own) != console_save::Kind::Console) return;
+    for (uint32_t k = 0; k < console_save::kSignature; ++k) rt::st8(m, read_at + k, own[k], 0);
+    saves::unread_saves().say_of_save("This save comes from an Xbox. The game takes it; save again to make it this computer's own.");
+}
+
+// 0x31390 (thiscall, one argument): whether a word is on the command line.
+// With "nointro" (0x20E838) there the game goes to its title screen without
+// the makers' logos and films; that is what the setting says.
+constexpr uint32_t kNoIntro = 0x20E838;
+bool g_films_asked = false;
+
+void word_begins(rt::Context& c) {
+    const rt::Mem m{c.mem, c.mem_size};
+    g_films_asked = rt::ld32(m, c.esp + 4, 0) == kNoIntro;
+}
+void word_ended(rt::Context& c) {
+    if (std::exchange(g_films_asked, false) && !opening_films_wanted()) c.eax = 1;
+}
+
 }  // namespace
 }  // namespace qilin::host
 
@@ -82,7 +133,11 @@ namespace qilin::rt {
 // (game.hpp's kRuntimeAddresses; 0xF2E60 and 0x321C0 in the USA build).
 void after_return(Context& c, uint32_t fn) {
     static const uint32_t projection = host::build_address("projection built");
+    static const uint32_t signature = host::build_address("signature ends");
     if (fn == projection) return host::projection_built(c);
+    if (fn == signature) return host::signature_ended(c);
+    static const uint32_t word = host::build_address("word looked for");
+    if (fn == word) return host::word_ended(c);
     trap(fn, "a function marked after_return that has no hook (host/game_hooks.cpp)");
 }
 
@@ -90,8 +145,15 @@ void before_entry(Context& c, uint32_t fn) {
     static const uint32_t package = host::build_address("package begins");
     static const uint32_t frame = host::build_address("frame begins");
     static const uint32_t input = host::build_address("controllers read");
+    static const uint32_t signature = host::build_address("signature ends");
     if (fn == frame) return host::frame_begins(c);
+    if (fn == signature) return host::signature_begins(c);
     if (fn == input) return host::input_update(c);
+    static const uint32_t riding = host::build_address("riding goes on"), word = host::build_address("word looked for");
+    static const uint32_t page = host::build_address("page loading"), trail = host::build_address("trail loading");
+    if (fn == riding) return host::game_riding();
+    if (fn == word) return host::word_begins(c);
+    if (fn == page || fn == trail) return host::game_loading();
     if (fn == package) return host::package_begins(c);
     trap(fn, "a function marked before_entry that has no hook (host/game_hooks.cpp)");
 }

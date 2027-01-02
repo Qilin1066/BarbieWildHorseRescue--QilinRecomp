@@ -60,6 +60,7 @@
 #include "host.hpp"
 #include "build_line.hpp"
 #include "hud_placement.hpp"
+#include "save_box.hpp"
 #include "polygon_offset.hpp"
 #include "scene_motion.hpp"
 #include "stop_notice.hpp"
@@ -71,6 +72,8 @@
 #include "input.hpp"
 #include "file_worker.hpp"
 #include "held_back.hpp"
+#include "log.hpp"
+#include "../platform/power_saving.hpp"
 #include "menu.hpp"
 #include "path.hpp"
 #include "profiler.hpp"
@@ -154,6 +157,9 @@ struct Device {
     // whatever the rate (see frame_pacing).
     platform::Settings::FrameRate frame_rate = platform::Settings::FrameRate::Original;
     uint32_t frame_limit = 0;                            // the settings': frames a second at most, 0 for none
+    ui::ResolutionEase ease;       // the automatic resolution lowered on a card that can't keep up
+    uint32_t eased_from = 0;       // the lines it began from (update_aspect)
+    bool scale_wanted = false;     // another is due (ease)
     ui::HeldBackWatch held_back;  // what holds the frame rate back, for the counter (long_frames)
     double paced_ms = 0;          // the last frame's wait for its time (frame_pacing)
     bool saves_power = false;                            // the phone saves its battery, as last looked at (Window::saves_power)
@@ -163,6 +169,10 @@ struct Device {
     // The flat draws' extents in the frame buffer (x0, x1, y0, y1, the
     // game's pixels), this frame's and the last's: a line of text the game
     // draws in pieces moves as one when the HUD is re-anchored.
+    bool loading = false;         // a loading page, paced by its work (loading_page)
+    bool riding = false;          // the player was on a horse in the last frame
+    uint32_t loading_frames = 0;  // the page's so far, and since when
+    std::chrono::steady_clock::time_point loading_from{}, loading_shown{};  // (shown: one of its frames last presented)
     std::vector<std::array<float, 4>> flat_now, flat_before;  // the last Swap's present (the frame rate counter)  // when the last early acquire returned (the display's refresh)
     // The last frame's flat draws joined where they touch or overlap, any
     // height (x0, x1, y0, y1): a page laid out as one (a menu's frame of
@@ -704,6 +714,17 @@ void frame_pacing(rt::Context& c, Device& d) {
     using Rate = platform::Settings::FrameRate;
     using Clock = std::chrono::steady_clock;
     host::sched::spare_processor(d.frame_rate != Rate::Original);
+    if (d.loading) {
+        // A millisecond a step, so the game's clock moves in each, and the
+        // threads that read the disc and mix the sound have their turns.
+        const auto next = Clock::now() + std::chrono::milliseconds(1);
+        host::sched::yield_until(next);
+        host::sched::precise_wait_until(next);
+        d.next_frame = Clock::now();
+        mirror_device(c, d);
+        run_vblanks(c, d, std::max(d.vblanks, vblanks_elapsed(d)), true);
+        return;
+    }
     if (d.frame_rate == Rate::Original) {
         const uint32_t target = std::max(d.vblanks + d.interval, vblanks_elapsed(d) + 1);
         host::report_game_work(int64_t(1e9 * std::max(d.interval, 1u) / kVblankHz));
@@ -1872,6 +1893,14 @@ void apply_settings(Device& d, const platform::Settings& s) {
         in->set_phone_rumble(s.phone_rumble);
         in->set_rumble_strength(s.rumble_strength);
         in->set_stick_deadzone(s.stick_deadzone);
+        in->set_stick_sensitivity(s.stick_sensitivity);
+        in->set_trigger_deadzone(s.trigger_deadzone);
+        in->set_keyboard_steering(s.keyboard_steering);
+        in->set_tilt_steering(s.tilt_steering);
+        in->set_second_keys(s.second_keys);
+        in->set_face_letters(s.face_letters);
+        in->set_latch(s.stays_down);
+        in->set_keyboard_port(s.keyboard_player - 1);
     }
 }
 
@@ -1885,9 +1914,9 @@ void apply_settings(Device& d, const platform::Settings& s) {
 void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     const platform::Settings* s = d.config.settings;
     const bool rescaled = d.renderer->resolution_scale_x() != d.scale_x || d.renderer->resolution_scale_y() != d.scale_y;
-    if (!s || (!settings_changed && !rescaled && d.aspect && d.swaps % 64)) return;
+    if (!s || (!settings_changed && !rescaled && !d.scale_wanted && d.aspect && d.swaps % 64)) return;
     const float screen = d.config.window ? d.config.window->screen_aspect() : 0.0f;
-    if (settings_changed) set_game_draw_distance(mem(c), s->draw_distance, true);
+    if (settings_changed) set_game_draw_distance(mem(c), s->draw_distance, true), set_field_of_view(mem(c), s->field_of_view, true);
     const float aspect = game_aspect_ratio(platform::aspect_ratio(*s, screen));
     if (aspect != d.aspect) {
         set_game_aspect(mem(c), aspect, true);
@@ -1906,6 +1935,16 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     }
     uint32_t sx = 1, sy = 1;
     platform::resolution_scale(*s, aspect, shown, &sx, &sy);
+    const uint32_t from = !s->resolution && s->ease_resolution ? sy : 0;
+    if (from != std::exchange(d.eased_from, from)) d.ease.restart();
+    if (const uint32_t steps = std::min(d.ease.steps(), sy - 1); from && steps) {
+        platform::Settings lower = *s;
+        lower.resolution = sy - steps;
+        platform::resolution_scale(lower, aspect, shown, &sx, &sy);
+    }
+    if (std::exchange(d.scale_wanted, false))
+        qilin::log_out(d.ease.steps() && sy < d.scale_y ? "qilin_run: the graphics card was the limit for three seconds: the automatic resolution is now %ux%u\n"
+                                                        : "qilin_run: a lower resolution didn't help: back to %ux%u\n", 640 * sx, 480 * sy);
     const auto& current = d.renderer->config();
     // More than the graphics card's images or memory hold: refused, or less
     // in use. Not asked for again (each time stopped the render thread) until
@@ -2013,7 +2052,7 @@ bool parked_now(Device& d) {
 // again at the next present (the renderer's park).
 void park_in_background(Device& d) {
     if (!parked_now(d)) return;
-    if (d.config.input) d.config.input->stop_rumble();
+    if (d.config.input) d.config.input->pause_rumble(true);
     const auto paused = host::clock::now();
     pause_audio(true);
     host::game_clock_pause(true);  // the time-stamp counter and KeTickCount
@@ -2023,7 +2062,7 @@ void park_in_background(Device& d) {
     }
     host::game_clock_pause(false);
     pause_audio(false);
-    if (d.config.input) d.config.input->resume_rumble();  // what the game had the motors doing
+    if (d.config.input) d.config.input->pause_rumble(false);  // what the game had the motors doing
     d.epoch += host::clock::now() - paused;
     d.last_shown = {};
     d.frame_began = {};
@@ -2047,14 +2086,14 @@ void app_away(bool away) {
         if (d.menu) d.menu->keep();
         clocks = !host::game_clock_paused();
         if (!clocks) return;
-        if (d.config.input) d.config.input->stop_rumble();
+        if (d.config.input) d.config.input->pause_rumble(true);
         since = host::clock::now();
         host::game_clock_pause(true);
         pause_audio(true);
     } else if (clocks) {
         pause_audio(false);
         host::game_clock_pause(false);
-        if (d.config.input) d.config.input->resume_rumble();
+        if (d.config.input) d.config.input->pause_rumble(false);
         d.epoch += host::clock::now() - since;
         d.last_shown = {};
         d.frame_began = {};
@@ -2085,6 +2124,12 @@ void long_frames(Device& d, std::chrono::steady_clock::time_point present_from, 
             const double hz = double(d.config.window->refresh_rate());
             double target = d.frame_rate == Rate::Original ? double(kVblankHz) / std::max(d.interval, 1u) : d.frame_rate == Rate::Sixty ? 60.0 : d.picture.vsync || d.frame_rate == Rate::Display ? hz : 0.0;
             if (d.frame_limit && d.frame_rate != Rate::Original && d.frame_rate != Rate::Sixty) target = target > 0 ? std::min(target, double(d.frame_limit)) : double(d.frame_limit);
+            const platform::Settings* const s = d.config.settings;
+            if (movie || !s || s->resolution || !s->ease_resolution || host::clock::is_virtual()) {
+                d.ease.interrupted();
+            } else if (d.ease.frame(total, costs.card_wait_ms, d.paced_ms, target, d.scale_y)) {
+                d.scale_wanted = true;
+            }
             if (movie) d.held_back.restart();
             else d.held_back.frame(total, costs.card_wait_ms, d.paced_ms, target);
         }
@@ -2144,7 +2189,7 @@ void graphics_anew(Device& d) {
     const bool under_menu = d.menu && d.menu->open();  // (they stand still already)
     const auto paused = host::clock::now();
     if (!under_menu) {
-        if (d.config.input) d.config.input->stop_rumble();
+        if (d.config.input) d.config.input->pause_rumble(true);
         pause_audio(true);
         host::game_clock_pause(true);
     }
@@ -2177,7 +2222,7 @@ void graphics_anew(Device& d) {
     if (!under_menu) {
         host::game_clock_pause(false);
         pause_audio(false);
-        if (d.config.input) d.config.input->resume_rumble();
+        if (d.config.input) d.config.input->pause_rumble(false);
         d.epoch += host::clock::now() - paused;
         d.last_shown = {}, d.frame_began = {};
     }
@@ -2196,6 +2241,19 @@ void menu_anew(Device& d) {
 // nothing and FINISH flips (0x174750: the copy is for a copy-swap device's
 // separate front buffer). The game ends each frame with Swap(1), then Swap(4).
 void next_fsr3_frame(Device& d);  // FSR 3's scene, at a Swap (with issue_draw)
+
+// The loading pages (game_hooks.cpp). The game looks once a frame whether the
+// next piece has come and asks for the one after it, so a page kept to 60
+// frames a second kept the disc waiting; what it took goes to the log.
+bool loading_page(Device& d) {
+    const bool loading = take_game_loading();
+    if (loading) {
+        if (!d.loading_frames++) d.loading_from = std::chrono::steady_clock::now();
+    } else if (const uint32_t frames = std::exchange(d.loading_frames, 0)) {
+        qilin::log_out("qilin_run: loading took %.2f s (%u frames)\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - d.loading_from).count(), frames);
+    }
+    return loading;
+}
 
 void swap(rt::Context& c) {
     Device& d = device("D3DDevice_Swap");
@@ -2221,11 +2279,22 @@ void swap(rt::Context& c) {
         std::fprintf(stderr, "qilin: %s\n", note.c_str());
         if (d.menu) d.menu->banner(std::move(note));
     }
+    if (d.menu && !d.config.first_notice.empty()) d.menu->banner(std::exchange(d.config.first_notice, {}));
     if (d.menu) d.menu->tick();  // what's drawn over this frame (the hint, the frame rate counter)
     const auto present_from = std::chrono::steady_clock::now();
     next_fsr3_frame(d);
     show_movie_shape(d, false);  // the game's own frame again: its shape
-    d.renderer->present();
+    // A loading page's steps come faster than a display shows them: the
+    // picture is shown sixty times a second at most, never waited for.
+    d.riding = take_game_riding();
+    if (d.config.input) d.config.input->steering_wanted(d.riding);
+    // (QILIN_LOADING_PACED=0: pages kept to the frame rate, to compare.)
+    static const bool paced = [] { const char* v = std::getenv("QILIN_LOADING_PACED"); return !v || *v != '0'; }();
+    d.loading = loading_page(d) && paced && d.frame_rate != platform::Settings::FrameRate::Original && !host::clock::is_virtual();
+    loading_fast(d.loading);
+    const bool shown = !d.loading || present_from - d.loading_shown >= std::chrono::milliseconds(17);
+    if (shown) d.loading_shown = present_from;
+    d.renderer->present(shown);
     // The flip as this build's Swap does it (0x174600): the surface objects
     // keep their roles and the memory moves, each object's Data and the
     // field after it (+4, +8) going one place along the array, the back
@@ -2261,6 +2330,7 @@ void swap(rt::Context& c) {
             if (const auto held = d.held_back.answer(); held != ui::HeldBack::Nothing) details.push_back(ui::held_back_text(held));
             details.push_back(hz > 0 ? strf("target: %s  (display %.0f Hz)", rate, double(hz)) : strf("target: %s", rate));
             if (d.frame_limit && (d.frame_rate == Rate::Display || d.frame_rate == Rate::Unlimited)) details.push_back(strf("at most %u a second", d.frame_limit));
+            details.push_back(ui::drawn_text(d.renderer->resolution_scale_x(), d.renderer->resolution_scale_y(), d.eased_from && d.renderer->resolution_scale_y() < d.eased_from));
             details.push_back(strf("vsync %s%s", d.picture.vsync ? "on" : "off", d.picture.vsync && d.picture.low_latency ? ", low latency" : ""));
             // The game's time step (game_hooks.cpp), 1 a frame at 60 frames a second.
             if (const float step = host::game_step(); step > 0) details.push_back(strf("game step %.3f (%.0f a second)", double(step), 60.0 / double(step)));
@@ -2285,15 +2355,16 @@ void swap(rt::Context& c) {
                                                 d.settings_changed = true;
                                             }, d.config.input);
         if (m->ok()) d.menu = std::move(m);
+        if (d.menu) d.menu->back_up_saves = [&d] { return save_box::back_up_at_start(qilin::native_path(d.config.settings_folder)); };
     }
     if (const uint32_t sleeps = host::times_slept(host::clock::now()); std::exchange(d.sleeps_seen, sleeps) != sleeps && d.menu) d.menu->computer_slept();
-    if (const bool saves = d.config.window && (d.config.window->saves_power() || d.config.window->hot()); d.config.settings && std::exchange(d.saves_power, saves) != saves)
+    if (const bool saves = d.config.window && platform::spares_power(d.config.window->saves_power() || d.config.window->hot(), d.config.window->on_battery(), d.config.settings && d.config.settings->battery_sixty); d.config.settings && std::exchange(d.saves_power, saves) != saves)
         apply_settings(d, *d.config.settings);
     // The menu open: the game stands still under it. Its frame is shown again
     // with the menu over it until it closes; the time it was open is taken off
     // the game's clock (its vblanks) and the sound's, so nothing jumps.
     if (d.menu && d.menu->open()) {
-        if (d.config.input) d.config.input->stop_rumble();  // the game paused: its motors stop with it
+        if (d.config.input) d.config.input->pause_rumble(true);  // the game paused: its motors stop with it
         const auto paused = host::clock::now();
         pause_audio(true);
         host::game_clock_pause(true);  // the time-stamp counter and KeTickCount: the game's frame timer
@@ -2317,11 +2388,12 @@ void swap(rt::Context& c) {
         if (d.config.window) d.config.window->set_waiting(false);
         host::game_clock_pause(false);
         pause_audio(false);
-        if (d.config.input) d.config.input->resume_rumble();  // the game's motors as it left them (XInputSetState holds)
+        if (d.config.input) d.config.input->pause_rumble(false);  // the game's motors as it left them (XInputSetState holds)
         d.epoch += host::clock::now() - paused;  // (in virtual time, the pauses' time)
         d.last_shown = {};
         d.menu->restart_frame_times();
         d.held_back.restart();
+        d.ease.interrupted();
         d.frame_began = {};
     }
     update_aspect(c, d, std::exchange(d.settings_changed, false));
@@ -2336,7 +2408,7 @@ void swap(rt::Context& c) {
     const auto pacing_from = std::chrono::steady_clock::now();
     frame_pacing(c, d);
     d.paced_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pacing_from).count();
-    long_frames(d, present_from);
+    long_frames(d, present_from, d.loading);
     // QILIN_FPS=1: frames per second, and the game's time step, once a second.
     static const bool fps = std::getenv("QILIN_FPS") != nullptr;
     if (fps) {
@@ -5272,6 +5344,11 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // setting but "stretched", which only moves them.
     const bool squeeze_hud = hs && hs->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f;
     const bool custom_hud = hs && hs->hud_placement == platform::Settings::HudPlacement::Custom;
+    // Riding without the HUD (Settings::hide_hud): its flat pieces, not a
+    // fade across the picture. The pause and every other page have theirs.
+    if (flat && hs && hs->hide_hud && d.riding && hud::riding_piece(flat_x0, flat_x1, flat_y0, flat_y1, float(target_w), float(target_h)) &&
+        std::ranges::find(d.frame_buffers, ld(c, dev + kDevRenderTarget)) != d.frame_buffers.end())
+        return;
     hud::Offset hud_offset;
     if (flat && (squeeze_hud || custom_hud)) {
         const uint32_t target = ld(c, dev + kDevRenderTarget);
@@ -6632,7 +6709,17 @@ D3dConfig& config_storage() {
 
 const D3dConfig& d3d_config() { return config_storage(); }
 
-float game_frame_limit() { return g_game_frame_limit.load(std::memory_order_relaxed); }
+namespace {
+std::atomic<bool> g_loading_drawn{false}, g_riding_seen{false}, g_loading_fast{false};
+}
+// (A loading page's steps go as fast as the work is done: 1000 is the game's own word for no limit.)
+float game_frame_limit() { return g_loading_fast.load(std::memory_order_relaxed) ? 1000.0f : g_game_frame_limit.load(std::memory_order_relaxed); }
+void game_loading() { g_loading_drawn.store(true, std::memory_order_relaxed); }
+void game_riding() { g_riding_seen.store(true, std::memory_order_relaxed); }
+bool opening_films_wanted() { return !config_storage().settings || config_storage().settings->opening_films; }
+bool take_game_loading() { return g_loading_drawn.exchange(false, std::memory_order_relaxed); }
+bool take_game_riding() { return g_riding_seen.exchange(false, std::memory_order_relaxed); }
+void loading_fast(bool on) { g_loading_fast.store(on, std::memory_order_relaxed); }
 void set_game_step(float step) { g_game_step.store(step, std::memory_order_relaxed); }
 float game_step() { return g_game_step.load(std::memory_order_relaxed); }
 
@@ -6655,7 +6742,16 @@ void shutdown_d3d() {
 }
 
 void shutdown_player() {
+    // What the end takes goes to the log, step by step, where it is more than half a second.
+    const auto from = std::chrono::steady_clock::now();
+    auto last = from;
+    std::string steps;
+    const auto step = [&](const char* what) {
+        const auto now = std::chrono::steady_clock::now();
+        if (const double s = std::chrono::duration<double>(now - std::exchange(last, now)).count(); s >= 0.05) steps += strf("%s%s %.2f s", steps.empty() ? "" : ", ", what, s);
+    };
     finish_file_work();  // the files the game wrote, closed (kernel_io.cpp's Closer)
+    step("files");
     // The run's file-call waits, as the long-frame log gives them per frame.
     if (const sched::Contention w = sched::contention_totals(); w.released || w.lock_waits) {
         const AsyncReads a = async_reads();
@@ -6668,8 +6764,12 @@ void shutdown_player() {
     }
     if (platform::Input* input = config_storage().input) input->stop_rumble();
     shutdown_dsound();  // the mixer joined and a --dump-audio file finished, before the sound device goes
+    step("sound");
     shutdown_d3d();     // before the window and the controllers
+    step("graphics");
     platform::file_writes().wait();  // (settings the menu's close just changed)
+    step("settings");
+    if (const double s = std::chrono::duration<double>(last - from).count(); s >= 0.5) qilin::log_out("qilin_run: the end took %.2f s: %s\n", s, steps.c_str());
     quit_done();        // a Windows sign-out waits no longer for the game
 }
 

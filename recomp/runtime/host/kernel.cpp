@@ -389,6 +389,7 @@ struct Setting {
 // Digital (2 | 0x10000) when the sound device takes 5.1, so the game and
 // DirectSound's 3D calculator pan to the back speakers (set_audio_surround).
 uint32_t g_audio_flags = 0;
+uint32_t g_text_language = 1;
 uint32_t g_language = 1;  // XC_LANGUAGE_ENGLISH; the settings' [console] language
 // XC_VIDEO_FLAGS_WIDESCREEN (0x10000) beside the 60 Hz flag: the game draws
 // for a 16:9 screen (squeezed into its 640×480 frame, as on a 16:9 TV).
@@ -1373,7 +1374,11 @@ void preload_section(rt::Context& c, uint32_t header) {
 
 bool audio_surround() { return g_audio_flags != 0; }
 void set_audio_surround(bool surround) { g_audio_flags = surround ? 0x00010002u : 0u; }
-void set_console_language(uint32_t language) { g_language = language; }
+void set_console_language(uint32_t language) {
+    g_text_language = language;
+    g_language = language <= 6 ? language : 1;
+}
+uint32_t text_language() { return g_text_language; }
 uint32_t console_language() { return g_language; }
 void set_console_widescreen(bool widescreen) { g_widescreen = widescreen; }
 

@@ -165,6 +165,7 @@ struct D3dConfig {
     platform::Window* window = nullptr;  // where frames are shown; none with --headless
     platform::Input* input = nullptr;    // controllers, whose events the window's pump passes on
     platform::Settings* settings = nullptr;  // wildhorserescue.ini (the settings menu changes and saves it)
+    std::string first_notice;  // shown once over the game's first picture
     std::string settings_folder;             // where it's kept
 };
 void register_d3d(const D3dConfig& config);
@@ -178,6 +179,7 @@ bool audio_surround();
 // 4 French, 5 Spanish, 6 Italian).
 void set_console_language(uint32_t language);
 uint32_t console_language();
+uint32_t text_language();  // the settings': the console's number, or 7, Dutch, which the console hasn't
 // The console's widescreen setting (16:9) the game reads.
 void set_console_widescreen(bool widescreen);
 // The shape the game draws for (aspect.cpp): 4:3 is the console's 4:3
@@ -189,6 +191,8 @@ constexpr float kMaxGameAspect = 4.0f;
 float game_aspect_ratio(float requested);  // what set_game_aspect makes of it: 0 → 16:9, clamped to 4:3–4
 void set_game_aspect(const rt::Mem& m, float aspect, bool running);
 void set_game_draw_distance(const rt::Mem& m, uint32_t multiplier, bool running);
+// How wide the cameras see, across and up, in percent of the game's own (80-140).
+void set_field_of_view(const rt::Mem& m, uint32_t percent, bool running);
 // After the engine builds its projection (game_hooks.cpp): widens it.
 void projection_built(rt::Context& c);
 // The most frames a second the game's own main loop may make (game_hooks.cpp
@@ -199,6 +203,13 @@ void projection_built(rt::Context& c);
 float game_frame_limit();
 void set_game_step(float step);
 float game_step();
+// What the game is at, from its own functions (game_hooks.cpp): a loading page drawn, the player on a horse, since the last look.
+void game_loading();
+void game_riding();
+bool take_game_loading();
+bool take_game_riding();
+void loading_fast(bool on);   // the game's own limit of frames a second left out (game_frame_limit)
+bool opening_films_wanted();  // the settings': the makers' films before the title screen
 // The volume of what's played (0 to 1), and pausing the sound with the game
 // (the settings menu): nothing is mixed and the audio clock stands still.
 void set_output_volume(float volume);
@@ -321,6 +332,7 @@ struct IoConfig {
     std::filesystem::path disc, data;
     bool warm_disc = false;  // read the disc's files through once in the background, so the system has them in memory
     uint64_t warm_limit = UINT64_MAX;  // at most so many bytes of them
+    std::filesystem::path mods{};      // the players' mods (platform/mods.hpp); empty: none looked for
 };
 void register_kernel_io(const IoConfig& cfg);
 // Nanoseconds spent reading the game's files since the last call (the long-frame log's).
@@ -351,6 +363,12 @@ void at_stop(void (*action)());
 // Windows, where the game was started without the launcher and nobody sees
 // stderr (stderr_seen); nothing elsewhere (crash.cpp).
 void show_stop_reason(const char* why);
+// A crash or another stop in the middle of a game leaves its report (what the
+// log says of it) in `folder`, from now on; not before, and not on Android and
+// iOS, whose apps tell of it themselves. The next start takes it: the name of
+// the report, its own file until the next one, or empty.
+void keep_crash_report(const std::filesystem::path& folder);
+std::string take_crash_report(const std::filesystem::path& folder);
 // Whether what's written to stderr can be read after the run: it goes to a
 // file or a pipe (the launcher's), or to a console the game shares with the
 // shell it was typed in. A console of the game's own closes with it.

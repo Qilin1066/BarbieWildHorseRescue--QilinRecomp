@@ -21,7 +21,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <filesystem>
 #include <initializer_list>
 #include <new>
 #include <string>
@@ -31,6 +33,8 @@
 #include "build_line.hpp"
 #include "file_worker.hpp"
 #include "host.hpp"
+#include "log.hpp"
+#include "menu_text.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -41,6 +45,7 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -57,6 +62,33 @@ namespace qilin::host {
 namespace {
 std::atomic<std::thread::id> g_reporting{};  // the thread whose report is being written
 std::atomic<bool> g_box_up{false};           // show_stop_reason's box waits for its OK
+
+constexpr const char *kNewReport = "crash-report-new.txt", *kOldReport = "crash-report.txt";
+std::atomic<const std::filesystem::path*> g_kept{nullptr};  // never freed: a handler reads it
+std::atomic<bool> g_keeping{false};                         // the build's line is in it
+
+// Into the report kept (keep_crash_report), what the log gets. From a signal
+// handler too: opened, written and closed each time, no more.
+void keep(const char* text, size_t size) {
+    const std::filesystem::path* const name = g_kept.load();
+    if (!name || !size) return;
+    const bool first = !g_keeping.exchange(true);
+    const auto put = [&](auto&& write_some) {
+        if (first && g_build_line_size) write_some(g_build_line, g_build_line_size), write_some("\n", size_t(1));
+        write_some(text, size);
+    };
+#if defined(_WIN32)
+    const HANDLE f = CreateFileW(name->c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, first ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    put([&](const char* t, size_t n) { DWORD done = 0; WriteFile(f, t, DWORD(n), &done, nullptr); });
+    CloseHandle(f);
+#else
+    const int f = open(name->c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | (first ? O_TRUNC : 0), 0644);
+    if (f < 0) return;
+    put([&](const char* t, size_t n) { [[maybe_unused]] const ssize_t done = write(f, t, n); });
+    close(f);
+#endif
+}
 }  // namespace
 
 bool claim_report() {
@@ -80,6 +112,7 @@ void say_calls([[maybe_unused]] const CONTEXT& from) {
 #if defined(_M_X64) || defined(__x86_64__)
     CONTEXT c = from;
     std::fputs("  called from:\n", stderr);
+    keep("  called from:\n", 15);
     for (int k = 0; k < 24 && c.Rip; ++k) {
         DWORD64 image = 0;
         if (PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &image, nullptr)) {
@@ -105,9 +138,12 @@ void say_calls([[maybe_unused]] const CONTEXT& from) {
                 if (*p == '\\' || *p == '/') base = p + 1;
         uintptr_t past = 0;
         const uint32_t fn = g_lifted_function_at ? g_lifted_function_at(uintptr_t(c.Rip), &past) : 0;
-        std::fprintf(stderr, "    %s+0x%llX", base, static_cast<unsigned long long>(c.Rip - uintptr_t(module)));
-        if (fn) std::fprintf(stderr, " (the game's %08X +0x%llX)", fn, static_cast<unsigned long long>(past));
-        std::fputs("\n", stderr);
+        char line[MAX_PATH + 80];
+        const int n = fn ? std::snprintf(line, sizeof line, "    %s+0x%llX (the game's %08X +0x%llX)\n", base, static_cast<unsigned long long>(c.Rip - uintptr_t(module)),
+                                         fn, static_cast<unsigned long long>(past))
+                         : std::snprintf(line, sizeof line, "    %s+0x%llX\n", base, static_cast<unsigned long long>(c.Rip - uintptr_t(module)));
+        std::fputs(line, stderr);
+        keep(line, size_t(std::clamp(n, 0, int(sizeof line) - 1)));
         std::fflush(stderr);
     }
 #endif
@@ -165,7 +201,9 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
         std::fprintf(stderr, "qilin: %s\n", why);
         // The game's function the code was in, and the guest's registers.
         char where[512];
-        std::fwrite(where, 1, describe_fault(where, sizeof where, uintptr_t(at)), stderr);
+        const size_t described = describe_fault(where, sizeof where, uintptr_t(at));
+        std::fwrite(where, 1, described, stderr);
+        keep(why, std::strlen(why)), keep("\n", 1), keep(where, described);
         std::fflush(stderr);
         settle_file_work();   // a save the game was writing keeps its history's copy, and settings just changed are written
         std::fflush(stdout);  // the log's last lines: the system ends the process without the C runtime's exit
@@ -211,7 +249,10 @@ void crashed(int sig, siginfo_t* info, void* context) {
     // The address above is the memory's (or the instruction's, for SIGILL
     // and SIGFPE); the code's, and the game's function, are what find it.
     char where[512];
-    [[maybe_unused]] const ssize_t place = write(2, where, describe_fault(where, sizeof where, fault_pc(context)));
+    const size_t described = describe_fault(where, sizeof where, fault_pc(context));
+    [[maybe_unused]] const ssize_t place = write(2, where, described);
+    const size_t skip = g_build_line_size ? 1 : 0;  // (its own line's end is in the report already)
+    keep(line + skip, n - skip), keep(where, described);
     settle_file_work();  // a save the game was writing keeps its history's copy
     // guest_ram.cpp's handler calls this one for a fault outside guest
     // memory and returns: the default taken back here, so the fault, coming
@@ -335,6 +376,21 @@ void report_crashes() {
     guard_thread_stack();
 }
 
+void keep_crash_report(const std::filesystem::path& folder) {
+#if !defined(__ANDROID__) && !defined(QILIN_IOS)
+    g_kept = new std::filesystem::path(folder / kNewReport);
+#else
+    (void)folder;
+#endif
+}
+
+std::string take_crash_report(const std::filesystem::path& folder) {
+    std::error_code ec;
+    if (!std::filesystem::exists(folder / kNewReport, ec)) return {};
+    std::filesystem::rename(folder / kNewReport, folder / kOldReport, ec);
+    return ec ? std::string() : std::string(kOldReport);  // (a folder that can't be written to: it would be said at every start)
+}
+
 bool stderr_seen() {
 #if defined(_WIN32)
     const HANDLE out = GetStdHandle(STD_ERROR_HANDLE);
@@ -359,16 +415,18 @@ DWORD WINAPI stop_box(void* why) {
         MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), int(w.size()));
         return w;
     };
-    std::string text = static_cast<const char*>(why);
-    text += "\n\nThis version: ";
+    // In the player's language, as the log has it in English.
+    std::string text = qilin::text::say(static_cast<const char*>(why));
+    text += "\n\n" + qilin::text::say("This version:") + " ";
     text += g_build_line;
-    MessageBoxW(nullptr, wide(text).c_str(), L"The game has stopped", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    MessageBoxW(nullptr, wide(text).c_str(), wide(qilin::text::say("The game has stopped")).c_str(), MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
     return 0;
 }
 }  // namespace
 #endif
 
 void show_stop_reason(const char* why) {
+    if (!g_keeping) keep("stopped: ", 9), keep(why, std::strlen(why)), keep("\n", 1);
 #if defined(_WIN32)
     if (stderr_seen()) return;
     // One box: another thread that stops meanwhile waits for the first to

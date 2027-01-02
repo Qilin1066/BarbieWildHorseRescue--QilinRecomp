@@ -38,6 +38,9 @@
 #include <thread>
 #include <vector>
 
+#include "found_files.hpp"
+#include "log.hpp"
+#include "mods.hpp"
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -327,6 +330,12 @@ std::map<std::string, std::string>& disc_fallbacks() {
     return f;
 }
 
+// The files that stand in for the disc's (platform/mods.hpp), read as the run begins.
+platform::ModFiles& mod_files() {
+    static platform::ModFiles m;
+    return m;
+}
+
 // A path component the host could read as something other than one name
 // inside its directory: a host separator ('/' anywhere, "C:" on Windows,
 // whose ':' also names an NTFS stream), a NUL the host would end the name
@@ -407,6 +416,8 @@ std::optional<Resolved> resolve(std::string name, const std::string& root, uint3
         if (!d.writable && !fs::exists(p, ec))
             if (const auto it = disc_fallbacks().find(lower(qilin::utf8_path(p.filename()))); it != disc_fallbacks().end())
                 p = child(p.parent_path(), it->second);
+        if (!d.writable)
+            if (const auto* mod = mod_files().find(DiscOrder::name(p, d.root)); mod && fs::exists(mod->path, ec)) p = mod->path;
         r.host = p;
         return r;
     }
@@ -881,7 +892,8 @@ void recover_cut_save(const fs::path& root, const fs::path& history, const fs::p
             std::fprintf(stderr, "qilin: %s was cut off when the last run ended and can't be put back now; tried again at the next start\n", name.c_str());
             return save_notes().keep(folder);
         }
-        std::fprintf(stderr, "qilin: %s was cut off when the last run ended; its last whole state is back\n", name.c_str());
+        qilin::log_error("qilin: %s was cut off when the last run ended; its last whole state is back\n", name.c_str());
+        saves::unread_saves().say_of(save, " was cut off as the game ended the last time. Its last whole state is back.");
     }
     save_notes().forget(folder);
 }
@@ -911,7 +923,8 @@ void put_earlier_save_back(const fs::path& data) {
     const auto files = platform::earlier_files(data, *asked, &why);
     platform::cancel_restore(data);  // (once: a copy that can't be put back isn't tried at every start)
     if (!files) {
-        std::fprintf(stderr, "qilin: the earlier save asked for wasn't put back: %s\n", why.c_str());
+        qilin::log_error("qilin: the earlier save asked for wasn't put back: %s\n", why.c_str());
+        saves::unread_saves().say_of_save("The earlier save couldn't be put back. The save is as it was.");
         return;
     }
     const fs::path root = data / "partition1", history = data / "save-history" / "partition1";
@@ -932,7 +945,8 @@ void put_earlier_save_back(const fs::path& data) {
         written.push_back(std::move(was));
     }
     if (ok) {
-        std::printf("qilin: the save %s is back as it was until %s (%zu files)\n", asked->folder.c_str(), asked->when.c_str(), files->size());
+        qilin::log_out("qilin: the save %s is back as it was until %s (%zu files)\n", asked->folder.c_str(), asked->when.c_str(), files->size());
+        saves::unread_saves().say_of_save((asked->name.empty() ? asked->folder : asked->name) + " is back as it was until " + asked->when + ".");
         return;
     }
     for (const Was& was : written) {
@@ -940,7 +954,8 @@ void put_earlier_save_back(const fs::path& data) {
         if (was.there) platform::atomic_write(was.file, was.bytes);
         else fs::remove(was.file, ec);
     }
-    std::fprintf(stderr, "qilin: the earlier save asked for couldn't be put back; the save is as it was\n");
+    qilin::log_error("qilin: the earlier save asked for couldn't be put back; the save is as it was\n");
+    saves::unread_saves().say_of_save("The earlier save couldn't be put back. The save is as it was.");
 }
 
 // The status the change waits on: kSuccess, or the refusal (the disk full,
@@ -2410,7 +2425,39 @@ AsyncReads async_reads() {
             g_async_reads[2].load(std::memory_order_relaxed)};
 }
 
+namespace {
+// The files of the player's mods (platform/mods.hpp), and what they came to, for the log and the menu.
+void open_mods(const IoConfig& cfg) {
+    const auto on_disc = [&](const std::string& name) {
+        fs::path p = cfg.disc;
+        for (const fs::path& part : native_path(name)) p = child(p, qilin::utf8_path(part));
+        std::error_code none;
+        return fs::is_regular_file(p, none);
+    };
+    platform::found_files().new_mods();
+    for (const std::string& name : platform::archives_in(cfg.mods))
+        qilin::log_error("qilin: mods: %s is an archive, which isn't read: unpack it into a folder of its own there\n", name.c_str());
+    mod_files().open(cfg.mods, on_disc);
+    struct Came {
+        size_t files = 0, strange = 0;
+        std::string names;  // of those the disc has none of
+    };
+    std::map<std::string, Came> said;
+    for (const auto& [name, file] : mod_files().all()) {
+        Came& mod = said[file.mod];
+        ++mod.files;
+        if (!on_disc(name)) mod.names += (mod.names.empty() ? "" : ", ") + name, ++mod.strange;
+    }
+    for (const auto& [mod, came] : said) {
+        platform::found_files().mod(mod, came.files, came.strange);
+        qilin::log_out("qilin_run: mod \"%s\": %zu files in place of the disc's%s%s\n", mod.c_str(), came.files - came.strange,
+                       came.names.empty() ? "" : "; the disc has no ", came.names.c_str());
+    }
+}
+}  // namespace
+
 void register_kernel_io(const IoConfig& cfg) {
+    saves::given_name = [](const fs::path& path) { return platform::given_name(path.parent_path() / "SaveMeta.xbx"); };
     // (Kept only where the disc is read ahead: a test's run says nothing of a player's.)
     const fs::path order = cfg.warm_disc ? cfg.data / "disc-order.txt" : fs::path();
     disc_order().begin(order);
@@ -2421,6 +2468,7 @@ void register_kernel_io(const IoConfig& cfg) {
     made_roots().clear();
     closer().wait_closed({});  // (a test's earlier run)
     save_notes().new_run();
+    open_mods(cfg);
     recover_cut_saves(cfg.data);
     put_earlier_save_back(cfg.data);
     devices().push_back({"\\device\\cdrom0", cfg.disc, false, -1, {}});

@@ -36,6 +36,7 @@
 
 #include "clock.hpp"
 #include "crypto.hpp"
+#include "dds_read.hpp"
 #include "disc_order.hpp"
 #include "earlier_saves.hpp"
 #include "path.hpp"
@@ -51,6 +52,8 @@
 #include "host.hpp"
 #include "held_save.hpp"
 #include "input.hpp"
+#include "found_files.hpp"
+#include "mods.hpp"
 #include "hud_placement.hpp"
 #include "polygon_offset.hpp"
 #include "scene_motion.hpp"
@@ -144,8 +147,14 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Riding without the HUD: its pieces go, a fade over the picture (or a player's half) stays.
+    CHECK(qilin::host::hud::riding_piece(520, 630, 80, 100, 640, 480));
+    CHECK(qilin::host::hud::riding_piece(0, 640, 400, 430, 640, 480));
+    CHECK(!qilin::host::hud::riding_piece(0, 640, 0, 480, 640, 480) && !qilin::host::hud::riding_piece(0, 320, 0, 480, 640, 480) &&
+          !qilin::host::hud::riding_piece(NAN, 1, 0, 1, 640, 480));
     host::test::tell_crashes();
     if (argc > 1 && std::string_view(argv[1]) == "--fall") {  // (this program again: see below)
+        if (argc > 2) host::keep_crash_report(argv[2]);
 #if defined(_WIN32)
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);  // meant to fall: no box of Windows', and no wait for its report
 #endif
@@ -176,6 +185,23 @@ int main(int argc, char** argv) {
         std::string said;
         char part[256];
         while (f && std::fgets(part, sizeof part, f)) said += part;
+        // Its report is kept for the next start, which takes it once.
+        namespace fs = std::filesystem;
+        const fs::path folder = fs::temp_directory_path() / ("qilin-crash-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(folder);
+        CHECK(host::take_crash_report(folder).empty());
+#if defined(_WIN32)
+        (void)std::system((std::string("\"\"") + argv[0] + "\" --fall \"" + folder.string() + "\" >NUL 2>&1\"").c_str());
+#else
+        [[maybe_unused]] const int fell = std::system((std::string("'") + argv[0] + "' --fall '" + folder.string() + "' >/dev/null 2>&1").c_str());
+#endif
+        CHECK(host::take_crash_report(folder) == "crash-report.txt" && host::take_crash_report(folder).empty());
+        {
+            std::ifstream kept(folder / "crash-report.txt");
+            const std::string report((std::istreambuf_iterator<char>(kept)), {});
+            CHECK(report.find("crashed: ") != std::string::npos);
+        }
+        fs::remove_all(folder);
 #if defined(_WIN32)
         CHECK(f && _pclose(f) != 0);
         CHECK(said.find("exception C0000005 on the tests' own thread") != std::string::npos);
@@ -362,6 +388,108 @@ int main(int argc, char** argv) {
         CHECK(host::set_input_script("", &why));  // none: no scripted controller
     }
 
+    {
+        uint32_t w = 0, h = 0;
+        uint64_t hash = 0;
+        // DDS: DXT1 with a clear texel, DXT5's alpha, 32-bit BGRX, and what can't be read says why.
+        {
+            const auto dds = [](uint32_t dw, uint32_t dh, const char* code, std::initializer_list<uint8_t> body) {
+                std::vector<uint8_t> f(128);
+                const auto put = [&](size_t at, uint32_t given) { std::memcpy(&f[at], &given, 4); };
+                std::memcpy(f.data(), "DDS ", 4), put(4, 124), put(12, dh), put(16, dw);
+                if (*code) put(80, 4), std::memcpy(&f[84], code, 4);
+                else put(80, 0x40), put(88, 32), put(92, 0xFF0000), put(96, 0xFF00), put(100, 0xFF);
+                f.insert(f.end(), body);
+                return f;
+            };
+            std::vector<uint32_t> rgba;
+            std::string why;
+            // c0 (0) <= c1 (red): texels 0, 1, 2, 3 of the first row take each of the four; 3 is clear.
+            CHECK(host::dds_pixels(dds(3, 1, "DXT1", {0, 0, 0x00, 0xF8, 0xE4, 0, 0, 0}), w, h, rgba, why) && w == 3 && h == 1);
+            CHECK(rgba == std::vector<uint32_t>({0xFF000000u, 0xFF0000FFu, 0xFF00007Fu}));
+            CHECK(host::dds_pixels(dds(4, 1, "DXT1", {0, 0, 0x00, 0xF8, 0xE4, 0, 0, 0}), w, h, rgba, why) && rgba[3] == 0);
+            // DXT5: alpha 255 and 0, texel 1 the second, texel 2 a seventh down; blue throughout.
+            CHECK(host::dds_pixels(dds(3, 1, "DXT5", {255, 0, 0x88, 0, 0, 0, 0, 0, 0x1F, 0, 0x1F, 0, 0, 0, 0, 0}), w, h, rgba, why));
+            CHECK(rgba == std::vector<uint32_t>({0xFFFF0000u, 0x00FF0000u, 0xDAFF0000u}));
+            {   // BC7 (DXGI 98), mode 6 with both its ends the same: one plain red; and one it can't read.
+                std::vector<uint8_t> f = dds(3, 2, "DX10", {98, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0});
+                const uint64_t low = 0x40 | uint64_t(0x3FFF) << 7 | uint64_t(0x3FFF) << 49 | uint64_t(1) << 63;
+                for (int k = 0; k < 8; ++k) f.push_back(uint8_t(low >> (8 * k)));
+                f.push_back(1), f.resize(f.size() + 7);
+                CHECK(host::dds_pixels(f, w, h, rgba, why) && rgba == std::vector<uint32_t>(6, 0xFF0101FFu));
+                f[128] = 95;
+                CHECK(!host::dds_pixels(f, w, h, rgba, why) && why.contains("BC7"));
+            }
+            CHECK(host::dds_pixels(dds(1, 1, "", {1, 2, 3, 0}), w, h, rgba, why) && rgba == std::vector<uint32_t>({0xFF010203u}));
+            CHECK(!host::dds_pixels(dds(8, 8, "DXT1", {0, 0, 0, 0, 0, 0, 0, 0}), w, h, rgba, why) && why == "it is cut short");
+            CHECK(!host::dds_pixels(dds(4, 4, "ATI2", {}), w, h, rgba, why) && why.contains("DXT5"));
+            CHECK(!host::dds_pixels(std::vector<uint8_t>(200), w, h, rgba, why) && why.contains("isn't a DDS"));
+            CHECK(host::pack_hash("64x32_0123456789abcdef.dds", w, h, hash) && w == 64);
+        }
+
+    }
+    {   // A save's trouble is told by the name the player gave it: the file is "save.dat" whichever it is.
+        const auto fs_scratch = std::filesystem::temp_directory_path() / ("qilin-" + std::to_string(std::random_device{}()));
+        (void)qilin::saves::unread_saves().take_note();
+            {  // An Xbox save's file is "save.dat" whichever save it is: it is told by the name the player gave it.
+                const std::filesystem::path of = fs_scratch / "qilin_host_tests_named";
+                std::filesystem::create_directories(of);
+                std::ofstream(of / "SaveMeta.xbx", std::ios::binary) << std::string("\xFF\xFEN\0a\0m\0e\0=\0B\0a\0r\0t\0\r\0\n\0", 24);
+                qilin::saves::unread_saves().failed(of / "save.dat", "the disk is full");
+                qilin::saves::unread_saves().failed(of / "SaveMeta.xbx", "the disk is full");
+                CHECK(qilin::saves::unread_saves().take_note().starts_with("\"Bart\" couldn't be saved (the disk is full)."));
+                std::error_code gone;
+                std::filesystem::remove_all(of, gone);
+            }
+        std::error_code gone_too;
+        std::filesystem::remove_all(fs_scratch, gone_too);
+    }
+    // Mods: a folder's files in the place of the disc's, whatever the case, the first by name before the next;
+    // one switched off, the program and hidden files don't count; the disc's are back without them.
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = std::filesystem::temp_directory_path() / ("qilin_host_tests_mods-" + std::to_string(std::random_device{}()));
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        const auto put = [&](const fs::path& name, const char* text) {
+            fs::create_directories((root / name).parent_path());
+            std::ofstream(root / name, std::ios::binary) << text;
+        };
+        put("disc/Sound/Music.rcf", "disc"), put("disc/Sound/Talk.rcf", "disc"), put("disc/default.xbe", "disc"), put("disc/fe.rcf", "disc");
+        put("mods/b second/sound/MUSIC.rcf", "second!"), put("mods/b second/SOUND/talk.rcf", "second!");
+        put("mods/A first/sound/music.rcf", "first"), put("mods/A first/default.xbe", "first"), put("mods/A first/.git/fe.rcf", "first");
+        put("mods/A first/sound/new.rcf", "first");
+        put("mods/off/fe.rcf", "off"), put("mods/off/off.txt", "");
+        const auto read = [&](const char* name) -> std::string {
+            Guest g;
+            const uint32_t handle = g.alloc(4), iosb = g.alloc(8), buf = g.alloc(64);
+            const std::string full = std::string("\\Device\\CdRom0\\") + name;
+            if (g.call("NtOpenFile", {handle, 0x80100000, g.attributes(full.c_str()), iosb, 1, 0x60})) return "none";
+            CHECK(g.call("NtReadFile", {g.u32(handle), 0, 0, 0, iosb, buf, 64, 0}) == 0);
+            const std::string text(reinterpret_cast<const char*>(g.ram.get() + buf), g.u32(iosb + 4));
+            CHECK(g.call("NtClose", {g.u32(handle)}) == 0);
+            return text;
+        };
+        host::register_kernel_io({.disc = root / "disc", .data = root / "hdd", .mods = root / "mods"});
+        CHECK(read("SOUND\\music.RCF") == "first" && read("sound\\Talk.rcf") == "second!" && read("sound\\new.rcf") == "first");
+        CHECK(read("default.xbe") == "disc" && read("fe.rcf") == "disc");
+        auto mods = platform::mods_in(root / "mods");
+        CHECK(mods.size() == 3 && mods[0].name == "A first" && mods[0].on && mods[2].name == "off" && !mods[2].on);
+        CHECK(platform::switch_mod(mods[0], false) && platform::switch_mod(mods[2], true));
+        host::register_kernel_io({.disc = root / "disc", .data = root / "hdd", .mods = root / "mods"});
+        CHECK(read("sound\\music.rcf") == "second!" && read("fe.rcf") == "off" && read("sound\\new.rcf") == "none");
+        // A mod in a folder of its own inside (as archives are packed) is found; one that replaces nothing, and an archive, are told.
+        CHECK(platform::switch_mod(mods[2], false) && platform::switch_mod(mods[1], false));
+        put("mods/packed/My pack v2/fe.rcf", "inner"), put("mods/packed/read me.txt", "hello"), put("mods/strange/other/thing.bin", "x"), put("mods/New.ZIP", "");
+        host::register_kernel_io({.disc = root / "disc", .data = root / "hdd", .mods = root / "mods"});
+        CHECK(read("fe.rcf") == "inner" && read("sound\\music.rcf") == "disc");
+        CHECK(!platform::found_files().mod_does_nothing("packed") && platform::found_files().mod_does_nothing("strange") && !platform::found_files().mod_does_nothing("off"));
+        CHECK(platform::archives_in(root / "mods") == std::vector<std::string>{"New.ZIP"});
+        host::register_kernel_io({root / "disc", root / "hdd"});
+        CHECK(read("sound\\music.rcf") == "disc" && read("fe.rcf") == "disc");
+        fs::remove_all(root, ec);
+    }
+
     // The picture's shape (aspect.cpp): the engine's projection at 0x28F5B0
     // widened after each build by k = (4/3)/A about the viewport's centre
     // (x column: k*x + (1-k)*tx*w, tx the viewport matrix's x offset at
@@ -404,6 +532,21 @@ int main(int argc, char** argv) {
         host::set_game_aspect(pm, 32.0f / 9.0f, true);
         CHECK(widened(32.0f / 9.0f));
         host::set_game_aspect(pm, 4.0f / 3.0f, true);  // back to 4:3: the build exactly
+        for (uint32_t i = 0; i < 16; ++i) CHECK(get(kProjection + 4 * i) == built[i]);
+        // The field of view: both ways about the viewport's middle, at any shape, and back whole.
+        put(kViewportX + 4, 0.5f);
+        for (const float aspect : {4.0f / 3.0f, 21.0f / 9.0f}) {
+            host::set_game_aspect(pm, aspect, true);
+            host::set_field_of_view(pm, 125, true);
+            const float across = (4.0f / 3.0f) / aspect * 0.8f, down = 0.8f;
+            for (uint32_t i = 0; i < 16; i += 4) {
+                CHECK(std::fabs(get(kProjection + 4 * i) - (across * built[i] + (1.0f - across) * 0.5f * built[i + 3])) <= 1e-5f);
+                CHECK(std::fabs(get(kProjection + 4 * i + 4) - (down * built[i + 1] + (1.0f - down) * 0.5f * built[i + 3])) <= 1e-5f);
+                CHECK(get(kProjection + 4 * i + 8) == built[i + 2] && get(kProjection + 4 * i + 12) == built[i + 3]);
+            }
+        }
+        host::set_field_of_view(pm, 100, true);
+        host::set_game_aspect(pm, 4.0f / 3.0f, true);
         for (uint32_t i = 0; i < 16; ++i) CHECK(get(kProjection + 4 * i) == built[i]);
     }
     {
@@ -760,8 +903,10 @@ int main(int argc, char** argv) {
         host::finish_file_work();
         CHECK(!fs::exists(note) && bytes_of(save) == "second save");
         write("thi");
+        (void)qilin::saves::unread_saves().take_note();  // (the checks' before this)
         start();
         CHECK(bytes_of(save) == "second save" && bytes_of(history / "cut-off.bin") == "thi" && !fs::exists(note));
+        CHECK(qilin::saves::unread_saves().take_note() == "cut.dat was cut off as the game ended the last time. Its last whole state is back.");
         // As long as before, but never written: zeros.
         write("third save.");
         host::register_kernel_io({root, root / "elsewhere"});  // (the handle dropped; this folder not looked at)
@@ -1159,6 +1304,7 @@ int main(int argc, char** argv) {
             std::ofstream(held_file, std::ios::binary) << "progress";
             const auto hold = [&] { return CreateFileW(held_file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr); };
             const uint32_t held_name = g.attributes("\\Device\\Harddisk0\\Partition1\\held.dat");
+            (void)qilin::saves::unread_saves().take_note();  // (the checks' before this)
             HANDLE scanner = hold();
             CHECK(scanner != INVALID_HANDLE_VALUE);
             std::thread lets_go([scanner] {
@@ -1921,6 +2067,23 @@ int main(int argc, char** argv) {
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         const std::string name = host::pack_name(4, 2, key);
+        // A picture 6x3: every level down to one pixel too. (It had the largest alone, and glittered.)
+        {
+            std::filesystem::create_directories(dir);
+            const std::string odd = host::pack_name(4, 4, 5);
+            host::TexturePacks packs;
+            packs.configure({}, dir);
+            (void)packs.update();
+            packs.dump(odd, 6, 3, std::vector<uint32_t>(18, 0xFF336699u));
+            packs.wait_idle();
+            packs.configure(dir, {});
+            CHECK(packs.update() && !packs.replacement(odd, true));
+            packs.wait_idle();
+            (void)packs.update();
+            const host::PackImage* p = packs.replacement(odd, true);
+            CHECK(p && p->width == 6 && p->levels == 3 && p->pixels == std::vector<uint32_t>(18 + 3 + 1, 0xFF336699u));
+        }
+        std::filesystem::remove_all(dir, ec);
         {
             host::TexturePacks packs;
             CHECK(!packs.update() && !packs.active());
@@ -1953,8 +2116,14 @@ int main(int argc, char** argv) {
             packs.wait_idle();
             CHECK(!packs.update() && packs.low_memory() == 0 && packs.ready(name));  // (not drawn yet: it stays)
             // Reload: what was read is dropped, the folder read again.
+            std::ofstream(dir / "load" / "pack.7z") << "packed";
+            std::ofstream(dir / "load" / "grass.png") << "no name of a texture's";
             packs.reload();
             CHECK(packs.update() && !packs.has(name) && !packs.ready(name) && packs.generation() == 4);
+            {
+                const auto found = platform::found_files().textures();
+                CHECK(found.read && found.used == 1 && found.misnamed == 1 && found.archives == std::vector<std::string>{"pack.7z"});
+            }
             packs.wait_idle();
             CHECK(packs.update() && packs.has(name) && !packs.ready(name) && packs.generation() == 5);
             // A file that isn't a PNG: said in the log, the game's own texture stays.
