@@ -107,12 +107,12 @@ void remove_staging_file(const std::filesystem::path& path) {
 
 // `write(FILE*)` fills a new temporary beside `destination`, which replaces it
 // only once the write, flush, sync and close have all succeeded.
-enum class WriteMode { Replace, Create };
+enum class WriteMode { Replace, Create, ReplaceUnsynced };
 
 #ifdef _WIN32
 bool publish_windows(const std::filesystem::path& source, const std::filesystem::path& destination,
-                     bool replace) {
-    const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+                     bool replace, bool synced) {
+    const DWORD flags = (synced ? MOVEFILE_WRITE_THROUGH : 0) | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
     // A read-only file in the way (a save or the settings copied from a disc,
     // an archive or another PC keeps the attribute) is replaced as elsewhere,
     // where a rename doesn't ask the file it replaces: here it was refused for
@@ -208,6 +208,7 @@ bool publish_file(const std::filesystem::path& requested, WriteMode mode, Write 
         if (!file && errno != EEXIST) break;
     }
     if (!file) return false;
+    const bool synced = mode != WriteMode::ReplaceUnsynced;
     bool ok = false;
     try {
         ok = write(file) && std::fflush(file) == 0 && std::ferror(file) == 0;
@@ -217,23 +218,23 @@ bool publish_file(const std::filesystem::path& requested, WriteMode mode, Write 
         throw;
     }
 #ifdef _WIN32
-    if (ok) ok = _commit(_fileno(file)) == 0;
+    if (ok && synced) ok = _commit(_fileno(file)) == 0;
 #else
-    if (ok) ok = sync_descriptor(fileno(file));
+    if (ok && synced) ok = sync_descriptor(fileno(file));
 #endif
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
 #ifdef _WIN32
-        ok = publish_windows(temporary, destination, mode == WriteMode::Replace);
+        ok = publish_windows(temporary, destination, mode != WriteMode::Create, synced);
 #else
         std::error_code ec;
-        if (mode == WriteMode::Replace) {
+        if (mode != WriteMode::Create) {
             std::filesystem::rename(temporary, destination, ec);
             ok = !ec;
         } else {
             ok = publish_new(temporary, destination);
         }
-        if (ok) {  // the rename itself on disk: the directory synced
+        if (ok && synced) {  // the rename itself on disk: the directory synced
             const std::filesystem::path parent = destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
             const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
             if (directory >= 0) {
@@ -251,6 +252,10 @@ bool publish_file(const std::filesystem::path& requested, WriteMode mode, Write 
 
 bool atomic_write(const std::filesystem::path& destination, std::string_view text) {
     return publish_file(destination, WriteMode::Replace, [&](std::FILE* file) { return std::fwrite(text.data(), 1, text.size(), file) == text.size(); });
+}
+
+bool cache_write(const std::filesystem::path& destination, std::string_view text) {
+    return publish_file(destination, WriteMode::ReplaceUnsynced, [&](std::FILE* file) { return std::fwrite(text.data(), 1, text.size(), file) == text.size(); });
 }
 
 bool atomic_create(const std::filesystem::path& destination, std::string_view text) {

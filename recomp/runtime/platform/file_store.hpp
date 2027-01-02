@@ -21,6 +21,10 @@ bool read_file(const std::filesystem::path& path, std::string& bytes);
 bool read_file_waiting(const std::filesystem::path& path, std::string& bytes);
 // `text` as the whole of `destination`, through the checked replacement.
 bool atomic_write(const std::filesystem::path& destination, std::string_view text);
+// The same without waiting for the disk, for a cache whose reader tells a torn
+// file from a whole one: a program killed leaves the old file or the new one,
+// a power cut may leave neither.
+bool cache_write(const std::filesystem::path& destination, std::string_view text);
 // Publish a complete new file only if no entry already exists at the destination.
 bool atomic_create(const std::filesystem::path& destination, std::string_view text);
 // `text` kept beside `file`, in a file of its own named after it with `suffix`,
