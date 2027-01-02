@@ -138,6 +138,14 @@ inline bool corner_placement(Rect group, std::span<const Rect> layout, float wid
     return true;
 }
 
+// A row of pieces nearly as wide as the frame that hangs from one side of it and ends before the other: the title's
+// name on its rope, from the tree at the left (-34 to 542 of 640). -1: from the left, 1: from the right, 0: neither
+// (a backdrop goes past both sides).
+inline int hangs_from(float x0, float x1, float width) {
+    const bool left = x0 <= 0.01f * width, right = x1 >= 0.99f * width;
+    return left && x1 < 0.95f * width ? -1 : right && x0 > 0.05f * width ? 1 : 0;
+}
+
 // A piece of the HUD as the player rides, not a colour or a picture across the frame (or across a player's half of it).
 inline bool riding_piece(float x0, float x1, float y0, float y1, float width, float height) {
     if (!std::isfinite(x0) || !std::isfinite(x1) || !std::isfinite(y0) || !std::isfinite(y1)) return false;

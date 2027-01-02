@@ -21,6 +21,7 @@ float Window::refresh_rate() const { return 60.0f; }
 bool Window::fullscreen_keys(const SDL_Event&) { return false; }
 std::vector<std::string> Window::screens(int* current) const { return *current = 0, std::vector<std::string>{"Dell Inc. AW3423DWF (DisplayPort)", "LG TV"}; }
 bool Window::fullscreen() const { return false; }
+float Window::screen_aspect() const { return 16.0f / 9.0f; }
 bool Window::room(int* width, int* height) const { return *width = 3440, *height = 1440, true; }
 void Window::request_fullscreen(bool) {}
 bool Window::take_fullscreen_switch(bool*) { return false; }

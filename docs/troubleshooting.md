@@ -77,8 +77,6 @@ Tick **Original** in the settings menu (F1). If the fault goes, one of the displ
 
 - To go back to an earlier day with all your saves: **Go back to older saves** on the launcher's More page, which has the last 30 backups (the data folder's `save-backups`).
 - To take your saves to another computer: **Back up the saves** on the launcher's More page makes a .zip of them, **Take in saves** on the other computer reads it. A folder copied from an Xbox works too.
-- To go back to an earlier day with all your saves: **Go back to older saves** on the launcher's More page, which has the last 30 backups (the data folder's `save-backups`).
-- To take your saves to another computer: **Back up the saves** on the launcher's More page makes a .zip of them, **Take in saves** on the other computer reads it. A folder copied from an Xbox works too.
 - A box or notice says that a save couldn't be written: the drive is full, the folder can't be written to, or another program holds the file. The message names the reason. The save is kept in memory and tried again while the game runs, so put it right before you end the game.
 
 ## Reporting a problem

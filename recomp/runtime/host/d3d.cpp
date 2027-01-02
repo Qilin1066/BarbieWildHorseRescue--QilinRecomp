@@ -5391,12 +5391,14 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
             }
             // A row of pieces across the whole frame is a backdrop drawn in
             // tiles (this game's menus): it stays across the whole picture.
-            if (page || hi - lo < 0.9f * w) {
+            const int hangs = page ? 0 : hi - lo < 0.9f * w ? 0 : hud::hangs_from(lo, hi, w);
+            if (page || hi - lo < 0.9f * w || hangs) {
                 const float centre = (lo + hi) * 0.5f;
                 const float k = squeeze_hud ? (4.0f / 3.0f) / d.aspect : 1.0f;
                 float about = hs->hud == platform::Settings::Hud::Middle ? w * 0.5f : centre < w / 3 ? 0.0f : centre > w * 2 / 3 ? w : w * 0.5f;
+                if (hangs) about = hangs < 0 ? 0.0f : w;
                 hud::Placement p;
-                if (custom_hud && hud::corner_placement({lo, hi, flat_y0, flat_y1}, d.flat_before, w, float(target_h), k, hs->hud_inset_x,
+                if (custom_hud && !hangs && hud::corner_placement({lo, hi, flat_y0, flat_y1}, d.flat_before, w, float(target_h), k, hs->hud_inset_x,
                                                         hs->hud_inset_y, &p))
                     about = p.about, hud_offset = p.offset;
                 vsu[gfx::nv2a::kVsPixels * 4 + 1] = k;

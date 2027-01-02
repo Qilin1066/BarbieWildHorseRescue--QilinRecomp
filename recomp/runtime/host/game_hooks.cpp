@@ -112,13 +112,15 @@ void signature_ended(rt::Context& c) {
 
 // 0x31390 (thiscall, one argument): whether a word is on the command line.
 // With "nointro" (0x20E838) there the game goes to its title screen without
-// the makers' logos and films; that is what the setting says.
-constexpr uint32_t kNoIntro = 0x20E838;
+// the makers' logos and films; that is what the setting says. The third to
+// ask (returning to 0x39F1D) is the film that opens a new adventure: the
+// story's, which stays.
+constexpr uint32_t kNoIntro = 0x20E838, kStoryFilm = 0x39F1D;
 bool g_films_asked = false;
 
 void word_begins(rt::Context& c) {
     const rt::Mem m{c.mem, c.mem_size};
-    g_films_asked = rt::ld32(m, c.esp + 4, 0) == kNoIntro;
+    g_films_asked = rt::ld32(m, c.esp + 4, 0) == kNoIntro && rt::ld32(m, c.esp, 0) != kStoryFilm;
 }
 void word_ended(rt::Context& c) {
     if (std::exchange(g_films_asked, false) && !opening_films_wanted()) c.eax = 1;

@@ -147,6 +147,9 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The title's name hangs from the left; the land behind it goes past both sides, the page's foot across.
+    CHECK(qilin::host::hud::hangs_from(-34, 542, 640) == -1 && qilin::host::hud::hangs_from(98, 674, 640) == 1);
+    CHECK(qilin::host::hud::hangs_from(-162, 734, 640) == 0 && qilin::host::hud::hangs_from(1, 641, 640) == 0);
     // Riding without the HUD: its pieces go, a fade over the picture (or a player's half) stays.
     CHECK(qilin::host::hud::riding_piece(520, 630, 80, 100, 640, 480));
     CHECK(qilin::host::hud::riding_piece(0, 640, 400, 430, 640, 480));
