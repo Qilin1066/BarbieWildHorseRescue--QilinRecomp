@@ -19,8 +19,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Riding without the HUD, for screenshots and videos (Game page).
 - The settings menu is in Dutch too.
 - "21:9 ultrawide" is 21:9 exactly. It was a hair wider.
-- On wide pictures the title's name keeps its shape, and the counter of hearts stays in line with the others at the left edge. It stood nearer the middle. The counter of presents no longer jumps to the middle while a gate asks its question, and the loading pages keep their shape.
-- On wide pictures the rings of the sun's glare lie on one line with the sun again.
+- On wide pictures the title's name keeps its shape, and the counter of hearts stays in line with the others at the left edge. It stood nearer the middle. The counter of presents no longer jumps to the middle while a gate asks its question, the girl you choose for a mini game stands under her name, and the loading pages keep their shape.
 - The frame rate counter's (F3) slowest moments are those of the last 20 seconds at any frame rate.
 - On a graphics card that can't keep up with 60 frames a second, the automatic render resolution goes down a step by itself, and back up if that brought nothing (Display page; it can be switched off).
 - Render resolutions of 5x and 6x the original (up to 2880 lines), for large screens and the smoothest edges.
