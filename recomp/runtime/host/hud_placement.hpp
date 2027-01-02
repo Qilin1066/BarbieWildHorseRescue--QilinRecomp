@@ -140,8 +140,9 @@ inline bool corner_placement(Rect group, std::span<const Rect> layout, float wid
 
 // Whether two flat pieces that touch belong to one panel. Tiles of a frame share an edge's whole length, and what lies
 // in a box overlaps it; two boxes that only brush against each other are two parts of the HUD (the hearts' counter and
-// the stamina bar beside it, the presents' counter and the corner of a question's box): joined, they all went to the
-// middle of a wide picture, out of line with the counters above and below.
+// the stamina bar beside it): joined, both went to the middle of a wide picture, out of line with the counters below.
+// (Not mended by this: the presents' counter while a question's box brushes against it; the box's corner is a small
+// piece of its own, and small pieces always join.)
 inline bool one_panel(const Rect& a, const Rect& b, float width) {
     if (!(a[0] <= b[1] + 1 && b[0] <= a[1] + 1 && a[2] <= b[3] + 1 && b[2] <= a[3] + 1)) return false;
     const float wa = a[1] - a[0], wb = b[1] - b[0], ha = a[3] - a[2], hb = b[3] - b[2];
