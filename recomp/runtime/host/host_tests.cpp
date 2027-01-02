@@ -147,6 +147,14 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Panels: tiles that share an edge and a box's contents are one, boxes that brush against each other aren't.
+    {
+        using qilin::host::hud::one_panel;
+        const qilin::host::hud::Rect hearts{44, 226, 50, 102}, bar{225, 417, 50, 86}, number{100, 120, 60, 80}, gift{44, 226, 198, 250}, question{187, 453, 249, 440};
+        CHECK(!one_panel(hearts, bar, 640) && !one_panel(gift, question, 640) && one_panel(hearts, number, 640));
+        CHECK(one_panel({100, 300, 50, 60}, {100, 300, 60, 200}, 640) && one_panel({100, 200, 50, 60}, {200, 300, 50, 60}, 640) && one_panel({100, 300, 50, 200}, {120, 280, 60, 190}, 640));
+        CHECK(!one_panel(hearts, {300, 400, 300, 320}, 640));
+    }
     // The title's name hangs from the left; the land behind it goes past both sides, the page's foot across.
     CHECK(qilin::host::hud::hangs_from(-34, 542, 640) == -1 && qilin::host::hud::hangs_from(98, 674, 640) == 1);
     CHECK(qilin::host::hud::hangs_from(-162, 734, 640) == 0 && qilin::host::hud::hangs_from(1, 641, 640) == 0);

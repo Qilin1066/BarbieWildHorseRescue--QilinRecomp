@@ -166,13 +166,13 @@ struct Device {
     std::chrono::steady_clock::time_point next_frame{};  // the next frame's time, pacing without vsync
     std::chrono::steady_clock::time_point last_refresh{};
     std::chrono::steady_clock::time_point last_shown{};
-    // The flat draws' extents in the frame buffer (x0, x1, y0, y1, the
-    // game's pixels), this frame's and the last's: a line of text the game
-    // draws in pieces moves as one when the HUD is re-anchored.
     bool loading = false;         // a loading page, paced by its work (loading_page)
     bool riding = false;          // the player was on a horse in the last frame
     uint32_t loading_frames = 0;  // the page's so far, and since when
     std::chrono::steady_clock::time_point loading_from{}, loading_shown{};  // (shown: one of its frames last presented)
+    // The flat draws' extents in the frame buffer (x0, x1, y0, y1, the
+    // game's pixels), this frame's and the last's: a line of text the game
+    // draws in pieces moves as one when the HUD is re-anchored.
     std::vector<std::array<float, 4>> flat_now, flat_before;  // the last Swap's present (the frame rate counter)  // when the last early acquire returned (the display's refresh)
     // The last frame's flat draws joined where they touch or overlap, any
     // height (x0, x1, y0, y1): a page laid out as one (a menu's frame of
@@ -1962,7 +1962,7 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
 // the menu's Quit, stops the runtime.
 // Joins the last frame's flat draws that touch or overlap (within a pixel)
 // into panels, kept where there are several pieces (see the HUD placement).
-void join_flat_panels(Device& d) {
+void join_flat_panels(Device& d, float width) {
     const auto& f = d.flat_before;
     d.flat_panels.clear();
     if (f.size() < 2 || f.size() > 4096) return;
@@ -1974,7 +1974,7 @@ void join_flat_panels(Device& d) {
     };
     for (uint32_t i = 0; i < f.size(); ++i)
         for (uint32_t j = i + 1; j < f.size(); ++j)
-            if (f[i][0] <= f[j][1] + 1 && f[j][0] <= f[i][1] + 1 && f[i][2] <= f[j][3] + 1 && f[j][2] <= f[i][3] + 1)
+            if (hud::one_panel(f[i], f[j], width))
                 up[root(i)] = root(j);
     std::vector<std::array<float, 4>> box(f.size(), {INFINITY, -INFINITY, INFINITY, -INFINITY});
     std::vector<uint32_t> count(f.size());
@@ -2399,7 +2399,7 @@ void swap(rt::Context& c) {
     update_aspect(c, d, std::exchange(d.settings_changed, false));
     d.flat_before.swap(d.flat_now);
     d.flat_now.clear();
-    join_flat_panels(d);
+    join_flat_panels(d, 640);
     if (d.swaps % 64 == 0) sweep_vertex_runs(d, 120);  // runs not drawn for 4 seconds leave the vertex arena
     if (d.swaps % 128 == 0) sweep_textures(d);
     if (d.swaps % 16 == 0)  // a run not drawn again within 16 frames starts over as new

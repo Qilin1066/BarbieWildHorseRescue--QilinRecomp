@@ -138,6 +138,20 @@ inline bool corner_placement(Rect group, std::span<const Rect> layout, float wid
     return true;
 }
 
+// Whether two flat pieces that touch belong to one panel. Tiles of a frame share an edge's whole length, and what lies
+// in a box overlaps it; two boxes that only brush against each other are two parts of the HUD (the hearts' counter and
+// the stamina bar beside it, the presents' counter and the corner of a question's box): joined, they all went to the
+// middle of a wide picture, out of line with the counters above and below.
+inline bool one_panel(const Rect& a, const Rect& b, float width) {
+    if (!(a[0] <= b[1] + 1 && b[0] <= a[1] + 1 && a[2] <= b[3] + 1 && b[2] <= a[3] + 1)) return false;
+    const float wa = a[1] - a[0], wb = b[1] - b[0], ha = a[3] - a[2], hb = b[3] - b[2];
+    if (wa <= 0.1f * width || wb <= 0.1f * width) return true;
+    const auto same = [](float x0, float x1, float y0, float y1) { return std::fabs(x0 - y0) <= 2 && std::fabs(x1 - y1) <= 2; };
+    if (same(a[0], a[1], b[0], b[1]) || same(a[2], a[3], b[2], b[3])) return true;
+    const float over = std::max(0.0f, std::min(a[1], b[1]) - std::max(a[0], b[0])) * std::max(0.0f, std::min(a[3], b[3]) - std::max(a[2], b[2]));
+    return over >= 0.15f * std::min(wa * ha, wb * hb);
+}
+
 // A row of pieces nearly as wide as the frame that hangs from one side of it and ends before the other: the title's
 // name on its rope, from the tree at the left (-34 to 542 of 640). -1: from the left, 1: from the right, 0: neither
 // (a backdrop goes past both sides).
