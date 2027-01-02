@@ -138,4 +138,11 @@ inline bool corner_placement(Rect group, std::span<const Rect> layout, float wid
     return true;
 }
 
+// A piece of the HUD as the player rides, not a colour or a picture across the frame (or across a player's half of it).
+inline bool riding_piece(float x0, float x1, float y0, float y1, float width, float height) {
+    if (!std::isfinite(x0) || !std::isfinite(x1) || !std::isfinite(y0) || !std::isfinite(y1)) return false;
+    const bool across = x1 - x0 >= 0.9f * width, down = y1 - y0 >= 0.45f * height, half = x1 - x0 >= 0.45f * width && y1 - y0 >= 0.9f * height;
+    return !(across && down) && !half;
+}
+
 }  // namespace qilin::host::hud

@@ -240,8 +240,10 @@ public:
                        uint32_t stencil) = 0;
 
     // Ends the frame: the back buffer becomes the front buffer (a flip, as
-    // D3D's Swap), and the oldest buffer becomes the new back buffer.
-    virtual void present() = 0;
+    // D3D's Swap), and the oldest buffer becomes the new back buffer. With
+    // `shown` false the window keeps the picture it has (a loading page
+    // drawn faster than the display shows it).
+    virtual void present(bool shown = true) = 0;
     // Shows the front buffer again, with the overlay (a paused game's
     // frame under the menu); no flip.
     virtual void present_again() = 0;

@@ -38,6 +38,7 @@ constexpr float k43 = 4.0f / 3.0f;
 float g_aspect = k43;                // the shape being drawn for
 bool g_have = false;                 // a projection has been built since start
 uint32_t g_draw_distance = 1;
+float g_view = 1.0f;                 // the settings' field of view: how much more the cameras see, across and up
 float g_near = 0, g_game_far = 0, g_built_far = 0, g_written_far = 0;
 std::array<uint32_t, 16> g_built{};  // the builder's own matrix, as it left it
 
@@ -64,12 +65,16 @@ void apply_far_plane(const rt::Mem& m) {
 void write_widened(const rt::Mem& m) {
     for (uint32_t i = 0; i < 16; ++i) rt::st32(m, kProjection + 4 * i, g_built[i], 0);
     apply_far_plane(m);
-    if (std::fabs(g_aspect - k43) <= 1e-4f) return;
-    const float k = k43 / g_aspect;
+    if (std::fabs(g_aspect - k43) <= 1e-4f && g_view == 1.0f) return;
+    const float ky = 1.0f / g_view, k = k43 / g_aspect * ky;
     const float tx = ldf(m, kViewport + 4 * 12);  // row 3, column 0: the viewport's x offset
+    const float ty = ldf(m, kViewport + 4 * 13);
     for (uint32_t r = 0; r < 4; ++r) {
         const float x = std::bit_cast<float>(g_built[4 * r]), w = std::bit_cast<float>(g_built[4 * r + 3]);
         rt::st32(m, kProjection + 16 * r, std::bit_cast<uint32_t>(k * x + (1.0f - k) * tx * w), 0);
+        if (g_view == 1.0f) continue;
+        const float y = std::bit_cast<float>(g_built[4 * r + 1]);
+        rt::st32(m, kProjection + 16 * r + 4, std::bit_cast<uint32_t>(ky * y + (1.0f - ky) * ty * w), 0);
     }
 }
 
@@ -94,6 +99,13 @@ void set_game_draw_distance(const rt::Mem& m, uint32_t multiplier, bool running)
     const uint32_t distance = std::clamp(multiplier, 1u, 16u);
     if (distance == g_draw_distance) return;
     g_draw_distance = distance;
+    if (running && g_have) write_widened(m);
+}
+
+void set_field_of_view(const rt::Mem& m, uint32_t percent, bool running) {
+    const float view = float(std::clamp(percent, 80u, 140u)) / 100.0f;
+    if (view == g_view) return;
+    g_view = view;
     if (running && g_have) write_widened(m);
 }
 

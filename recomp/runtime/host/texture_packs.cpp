@@ -3,6 +3,7 @@
 // host/image.cpp does).
 #include "texture_packs.hpp"
 
+#include "dds_read.hpp"
 #include "png_read.hpp"
 #include "short_memory.hpp"
 
@@ -22,6 +23,7 @@
 #include <system_error>
 
 #include "../platform/file_store.hpp"
+#include "../platform/found_files.hpp"
 #include "path.hpp"
 
 namespace qilin::host {
@@ -112,6 +114,21 @@ NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t 
     if (error.empty()) error = "Could not publish PNG: " + qilin::utf8_path(file);
     return NewPng::failed;
 }
+// A DDS or a PNG, by its name.
+bool load_png(const std::filesystem::path& requested, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba, std::string& error);
+bool load_picture(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba, std::string& error) {
+    const std::string kind = qilin::utf8_path(file.extension());
+    if (kind != ".dds" && kind != ".DDS") return load_png(file, width, height, rgba, error);
+    std::error_code ec;
+    if (const auto size = std::filesystem::file_size(file, ec); ec || size > (uint64_t{2} << 30)) return error = ec ? ec.message() : "it is larger than 2 GB", false;
+    std::string bytes;
+    if (!qilin::platform::read_file(file, bytes)) return error = "the system can't read it", false;
+    try {
+        return dds_pixels(std::span(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()), width, height, rgba, error);
+    } catch (const std::bad_alloc&) {
+        return error = "there isn't the memory for it", false;
+    }
+}
 bool load_png(const std::filesystem::path& requested, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba,
               std::string& error) {
     if (!valid_png_path(requested)) return error = "Invalid PNG source path", false;
@@ -194,7 +211,8 @@ std::string pack_name(uint32_t width, uint32_t height, uint64_t hash) {
 bool pack_hash(const std::string& name, uint32_t& width, uint32_t& height, uint64_t& hash) {
     const auto x = name.find('x'), underscore = name.find('_');
     if (x == 0 || x > 5 || underscore <= x + 1 || underscore > x + 6 ||
-        name.size() - underscore != 21 || (!name.ends_with(".png") && !name.ends_with(".PNG")))
+        name.size() - underscore != 21 ||
+        (!name.ends_with(".png") && !name.ends_with(".PNG") && !name.ends_with(".dds") && !name.ends_with(".DDS")))
         return false;
     const auto parse = [](std::string_view text, auto& value, int base) {
         const auto end = text.data() + text.size();
@@ -279,6 +297,9 @@ std::unordered_map<std::string, std::filesystem::path> index_folder(const std::f
     std::unordered_map<std::string, std::filesystem::path> found;
     std::error_code ec;
     if (!std::filesystem::is_directory(load, ec)) return found;
+    size_t misnamed = 0;  // pictures no texture is named as
+    std::vector<std::string> archives;
+    std::string first_misnamed;
     for (auto it = std::filesystem::recursive_directory_iterator(load, std::filesystem::directory_options::skip_permission_denied, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
         if (stop.load(std::memory_order_relaxed)) return {};
@@ -287,7 +308,12 @@ std::unordered_map<std::string, std::filesystem::path> index_folder(const std::f
         uint32_t w = 0, h = 0;
         uint64_t hash = 0;
         const std::string file = qilin::utf8_path(it->path().filename());
-        if (!pack_hash(file, w, h, hash)) continue;
+        if (platform::is_archive(file)) archives.push_back(file);
+        if (!pack_hash(file, w, h, hash)) {
+            if (const std::string kind = qilin::utf8_path(it->path().extension()); kind == ".png" || kind == ".PNG" || kind == ".dds" || kind == ".DDS")
+                if (!misnamed++) first_misnamed = file;
+            continue;
+        }
         const std::string name = pack_name(w, h, hash);
         if (const auto [at, fresh] = found.emplace(name, it->path()); !fresh) {
             auto ignored = it->path();
@@ -300,6 +326,11 @@ std::unordered_map<std::string, std::filesystem::path> index_folder(const std::f
     }
     if (ec) std::fprintf(stderr, "qilin: texture packs: can't read all of %s: %s\n", qilin::utf8_path(load).c_str(), ec.message().c_str());
     std::fprintf(stderr, "qilin: texture packs: %zu replacements in %s\n", found.size(), qilin::utf8_path(load).c_str());
+    if (misnamed)
+        std::fprintf(stderr, "qilin: texture packs: %zu pictures there aren't named as a texture (<width>x<height>_<16 digits>) and aren't used, %s first\n",
+                     misnamed, first_misnamed.c_str());
+    if (!archives.empty()) std::fprintf(stderr, "qilin: texture packs: %s is an archive, which isn't read: unpack it there\n", archives.front().c_str());
+    platform::found_files().textures({.read = true, .used = found.size(), .misnamed = misnamed, .archives = std::move(archives)});
     return found;
 }
 }  // namespace
@@ -368,6 +399,7 @@ bool TexturePacks::update() {
 
             index_.clear(), ready_.clear(), requested_.clear(), gone_.clear(), ready_bytes_ = 0;
             std::error_code ec;
+            platform::found_files().textures({});  // (the worker tells what it finds)
             if (!load_.empty()) {
                 {
                     const std::lock_guard jobs(m_);
@@ -528,9 +560,9 @@ void TexturePacks::run() {
             continue;
         }
         auto image = std::make_unique<PackImage>();
-        if (load_png(job.file, image->width, image->height, image->pixels, error)) {
-            const bool halves = !(image->width & (image->width - 1)) && !(image->height & (image->height - 1));
-            image->levels = job.mipmapped && halves ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
+        if (load_picture(job.file, image->width, image->height, image->pixels, error)) {
+            // (Sizes that aren't powers of two as well: without the smaller levels such a picture glittered in the distance.)
+            image->levels = job.mipmapped ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
             if (!mip_chain(image->pixels, image->width, image->height, image->levels)) image->levels = 1;
         } else {
             // (Null: the game's own texture stays.)

@@ -45,6 +45,7 @@
 #include "fsr3/fsr3_upscale.hpp"
 #include "fsr3/fsr3_fg.hpp"
 #include "gfx.hpp"
+#include "log.hpp"
 #include "nv2a_shaders.hpp"
 #include "build_line.hpp"
 #include "cache_seal.hpp"
@@ -336,7 +337,7 @@ public:
     bool device_lost() const { return ask_fence_ && vkGetFenceStatus(device_, ask_fence_) == VK_ERROR_DEVICE_LOST; }  // (from any thread)
     std::string fault_text() const;  // of a lost device only
     void clear(const Rect* rects, uint32_t count, uint32_t flags, const float rgba[4], float depth, uint32_t stencil) override;
-    void present() override;
+    void present(bool shown) override;
     uint64_t frames_presented() const override { return frames_; }
     uint32_t back_index() const override { return back_; }
     uint32_t front_index() const override { return front_; }
@@ -1344,6 +1345,11 @@ int& surfaces_to_lose() {
     static int left = left_of("QILIN_LOSE_SURFACES");
     return left;
 }
+// QILIN_LOSE_FIRST_SURFACES=N (the tests): the window's first N surfaces are lost before a graphics card is chosen.
+int& first_surfaces_to_lose() {
+    static int left = left_of("QILIN_LOSE_FIRST_SURFACES");
+    return left;
+}
 std::string fault_text() {
     const VulkanRenderer* now = g_running.load();
     return now ? now->fault_text() : std::string();
@@ -1487,6 +1493,36 @@ bool VulkanRenderer::create_instance(std::string* error) {
 // A discrete GPU beats an integrated one, which beats a software renderer
 // (best_device). Not one of `refused`, whose drivers wouldn't start (init).
 bool VulkanRenderer::pick_device(std::span<const VkPhysicalDevice> refused, std::string* error) {
+    // The window's surface can be lost this early as well (the screen changes
+    // its mode as the game starts): no card could then show the window, and
+    // the start ended. Another is asked for, for ten seconds at most.
+    if (surface_) {
+        uint32_t cards = 0;
+        vkEnumeratePhysicalDevices(instance_, &cards, nullptr);
+        std::vector<VkPhysicalDevice> all(cards);
+        vkEnumeratePhysicalDevices(instance_, &cards, all.data());
+        all.resize(cards);
+        const auto lost = [&] {
+            if (first_surfaces_to_lose() > 0) return --first_surfaces_to_lose(), true;
+            return std::ranges::any_of(all, [&](VkPhysicalDevice device) {
+                VkBool32 presents = VK_FALSE;
+                return vkGetPhysicalDeviceSurfaceSupportKHR(device, 0, surface_, &presents) == VK_ERROR_SURFACE_LOST_KHR;
+            });
+        };
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (bool told = false; !surface_ || lost();) {
+            if (!std::exchange(told, true)) qilin::log_error("qilin: Vulkan: the window's surface was lost before the first picture; making it again\n");
+            if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
+            surface_ = VK_NULL_HANDLE;
+            if (std::chrono::steady_clock::now() > until) {
+                if (error->empty()) *error = "the window's surface was lost again and again";
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            surface_ = VkSurfaceKHR(config_.surface.create(instance_, error));
+        }
+        error->clear();
+    }
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(instance_, &n, nullptr);
     std::vector<VkPhysicalDevice> devices(n);
@@ -2041,13 +2077,23 @@ bool VulkanRenderer::init(const Config& config, std::string* error) {
 
 void VulkanRenderer::destroy() {
     const Catching none(Catches::None);  // (nothing is thrown out of here)
+    // An end that takes more than half a second says which step did.
+    auto last = std::chrono::steady_clock::now();
+    const auto step = [&last](const char* what) {
+        const auto now = std::chrono::steady_clock::now();
+        if (const double s = std::chrono::duration<double>(now - std::exchange(last, now)).count(); s >= 0.5) log_out("qilin_run: the renderer's end: %s took %.2f s\n", what, s);
+    };
     VulkanRenderer* self = this;
     g_save_at_exit.compare_exchange_strong(self, nullptr);
     if (device_) {
         if (plane_maker_.joinable()) plane_maker_.join();
+        step("the first use of its memory");
         stop_library();
+        step("the pipelines made ahead");
         stop_builder();
+        step("the pipelines being made");
         stop_saver();
+        step("a cache being written");
     }
     // (Those threads ask through it whether the device is lost: only now.)
     const VulkanRenderer *running = this, *gone = this;
@@ -2056,6 +2102,7 @@ void VulkanRenderer::destroy() {
     bool keep_device = false;
     if (device_) {
         vkDeviceWaitIdle(device_);
+        step("the graphics card's work");
         for (const Target& t : color_) destroy_target(t);
         for (const Target& t : fsr_images_) destroy_target(t);
         for (const Target& t : smaa_images_) destroy_target(t);
@@ -2104,7 +2151,9 @@ void VulkanRenderer::destroy() {
         for (PoolBlock& b : texture_blocks_)
             if (b.memory) vkFreeMemory(device_, b.memory, nullptr);
         texture_blocks_.clear();
+        step("its images and memory");
         if (!given_up_) save_pipeline_cache();
+        step("writing the pipeline cache");
         if (pipeline_cache_) vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
         for (auto& [k, pl] : pipelines_) vkDestroyPipeline(device_, pl, nullptr);
         for (auto& [k, m] : shaders_) vkDestroyShaderModule(device_, m, nullptr);
@@ -2160,6 +2209,7 @@ void VulkanRenderer::destroy() {
     if (messenger_) vkDestroyDebugUtilsMessengerEXT(instance_, messenger_, nullptr);
     if (instance_ && !keep_device) let_go_of_instance(instance_);
     instance_ = VK_NULL_HANDLE;
+    step("the driver's own end");
 }
 
 void VulkanRenderer::record() {
@@ -2638,7 +2688,11 @@ bool VulkanRenderer::write_pipeline_cache() try {
     std::filesystem::create_directories(to.parent_path(), ec);
     const auto seal = cache_seal({bytes, size});
     std::ranges::copy(seal, data.begin());
-    if (ec || !platform::atomic_write(to, {data.data(), kCacheSealBytes + size})) return false;
+    // Not waited for on the disk: the seal tells a torn file, and the sync held
+    // the end of a run up for seconds on a hard disk. (QILIN_SYNC_CACHE=1: waited for, to compare.)
+    const std::string_view whole(data.data(), kCacheSealBytes + size);
+    static const bool synced = std::getenv("QILIN_SYNC_CACHE") != nullptr;
+    if (ec || !(synced ? platform::atomic_write(to, whole) : platform::cache_write(to, whole))) return false;
     cache_written_ = now;
     return true;
 } catch (const std::bad_alloc&) {
@@ -2882,14 +2936,14 @@ void VulkanRenderer::save_when_due(bool resting) {
     unsaved_pipelines_ = 0;
 }
 
-void VulkanRenderer::present() {
+void VulkanRenderer::present(bool shown) {
     if (pretend_loss()) fatal(kPretended, VK_ERROR_DEVICE_LOST);
     save_when_due(false);
     if (scene_.active && !scene_.ended) finish_scene(nullptr);  // the game's side said nothing: no motion known
     end_pass(EndWhy::Present);
     fg_pair_ = false;
-    if (std::exchange(fg_due_, false) && surface_) make_frame_between();
-    if (surface_ || surface_lost_) show(color_[back_]);  // (show makes a lost one again)
+    if (std::exchange(fg_due_, false) && surface_ && shown) make_frame_between();
+    if ((surface_ || surface_lost_) && shown) show(color_[back_]);  // (show makes a lost one again)
     else submit();
     front_ = back_;
     back_ = (back_ + 1) % uint32_t(color_.size());

@@ -201,8 +201,8 @@ public:
         b.cmds.push_back(k);
     }
 
-    void present() override {
-        cur_->cmds.push_back({Op::Present});
+    void present(bool shown) override {
+        cur_->cmds.push_back({Op::Present, uint32_t(shown)});
         front_ = back_, back_ = (back_ + 1) % buffers_;
         ++frames_;
         queue_present();
@@ -744,7 +744,7 @@ private:
                 r_->clear(rects, k.a, k.b, args.rgba, args.depth, k.c);
                 break;
             }
-            case Op::Present: r_->present(); break;
+            case Op::Present: r_->present(k.a != 0); break;
             case Op::PresentAgain: r_->present_again(); break;
             case Op::ShowFront: r_->show_front(); break;
             case Op::SetPicture: {
