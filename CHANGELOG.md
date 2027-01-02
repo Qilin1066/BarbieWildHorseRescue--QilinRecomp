@@ -17,8 +17,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Mods: a folder in the data folder's `mods`, laid out as the disc is, has its files read in place of the disc's. The Game page lists them, each with a switch.
 - The field of view can be set (Game page).
 - Riding without the HUD, for screenshots and videos (Game page).
+- The settings menu is in Dutch too.
 - "21:9 ultrawide" is 21:9 exactly. It was a hair wider.
-- On wide pictures the title's name keeps its shape, and the counter of hearts stays in line with the others at the left edge. It stood nearer the middle.
+- On wide pictures the title's name keeps its shape, and the counter of hearts stays in line with the others at the left edge. It stood nearer the middle. The counter of presents no longer jumps to the middle while a gate asks its question, and the loading pages keep their shape.
+- On wide pictures the rings of the sun's glare lie on one line with the sun again.
 - The frame rate counter's (F3) slowest moments are those of the last 20 seconds at any frame rate.
 - On a graphics card that can't keep up with 60 frames a second, the automatic render resolution goes down a step by itself, and back up if that brought nothing (Display page; it can be switched off).
 - Render resolutions of 5x and 6x the original (up to 2880 lines), for large screens and the smoothest edges.
@@ -41,7 +43,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Nintendo controllers: A, B, X and Y can count by their letters instead of by their places (Controls page).
 - A window surface lost in the moment the graphics card is chosen no longer ends the start of the game.
 - The game says so when it puts back a save that was cut off by a crash or a power cut, and when an earlier save you chose is in place, or couldn't be.
-- The boxes that come before the game's window opens, or as it stops, are in German, French, Spanish and Italian too.
+- The boxes that come before the game's window opens, or as it stops, are in German, French, Spanish, Italian and Dutch too.
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
 - The launcher says where the unpacked disc and the compiled files go as you choose your disc, and lets you pick another folder there.
 - Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb, and leave to open the controller, which the `steam-devices` rules give).

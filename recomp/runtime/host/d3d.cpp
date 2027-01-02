@@ -167,7 +167,8 @@ struct Device {
     std::chrono::steady_clock::time_point last_refresh{};
     std::chrono::steady_clock::time_point last_shown{};
     bool loading = false;         // a loading page, paced by its work (loading_page)
-    bool riding = false;          // the player was on a horse in the last frame
+    hud::RidingHud riding_hud;    // whether the player rides, for a picture without the HUD:
+    bool no_hud = false;          // its answer at the last Swap
     uint32_t loading_frames = 0;  // the page's so far, and since when
     std::chrono::steady_clock::time_point loading_from{}, loading_shown{};  // (shown: one of its frames last presented)
     // The flat draws' extents in the frame buffer (x0, x1, y0, y1, the
@@ -178,6 +179,7 @@ struct Device {
     // height (x0, x1, y0, y1): a page laid out as one (a menu's frame of
     // tiles with its buttons, panel and text) moves as one.
     std::vector<std::array<float, 4>> flat_panels;
+    std::vector<std::array<float, 4>> portraits_now, portraits_before;  // hud::portrait_side's views, this frame and the last
     std::vector<uint32_t> frame_buffers;  // guest surfaces; frame_buffers[i] is the renderer's buffer i
     // Frame buffers the CPU locked (cpu_frames.cpp below): the renderer's
     // buffer index and the hash of guest memory as the image was copied there.
@@ -228,7 +230,7 @@ struct Device {
     uint64_t frames_shown = 0;  // presented by Swap or by an overlay update (--dump-frames, --frames)
     gfx::Image overlay_base;
     uint32_t overlay_base_swaps = ~0u;
-    bool movie_shape = false;  // the overlay's frames are being shown at 4:3 (show_movie_shape)
+    bool movie_shape = false;  // the overlay's frames, or a loading page, are being shown at 4:3 (show_movie_shape)
     // Bumped whenever the CPU may have changed a resource's memory: a lock
     // or a destroy (both reach D3D_BlockOnResource), or a CopyRects. A
     // render target's memory is compared again only after one of these,
@@ -588,7 +590,8 @@ void run_vblanks(rt::Context& c, Device& d, uint32_t until, bool swap_done) {
 // writes guest memory once at that frame (to unlock a place the script
 // can't reach yet); QILIN_POKE=ms:T:addr=value[,...] at T ms of the
 // script's clock instead (from the first controller poll, as an ms: press
-// script counts), the same moment at any frame rate. Neither is set in
+// script counts), the same moment at any frame rate. Several moments, one
+// after the other, are separated by semicolons. Neither is set in
 // normal use.
 void debug_memory(rt::Context& c, const Device& d) {
     static const char* dump = std::getenv("QILIN_DUMP_RAM");
@@ -649,7 +652,7 @@ void debug_memory(rt::Context& c, const Device& d) {
     if (poke && (poke_ms ? script_ms >= 0 && uint64_t(script_ms) >= poke_at : d.frames_shown >= poke_at)) {
         const char* p = std::strchr(poke + (poke_ms ? 3 : 0), ':');
         if (!p) unmodelled("QILIN_POKE", "a value without frame:");
-        for (++p; *p;) {
+        for (++p; *p && *p != ';';) {
             char* end = nullptr;
             // *PTR+OFF=value: the word at PTR (a static pointer) plus OFF,
             // for heap data whose address moves with the frame rate (the
@@ -664,9 +667,14 @@ void debug_memory(rt::Context& c, const Device& d) {
             const uint32_t value = uint32_t(std::strtoul(end + 1, &end, 16));
             rt::st32(mem(c), addr, value, 0);
             p = *end == ',' ? end + 1 : end;
+            if (*end == ';') break;
             if (*end && *end != ',') unmodelled("QILIN_POKE", "entries not separated by commas");
         }
-        poke = nullptr;
+        // The next moment's, keeping the ms: form.
+        const char* const semi = std::strchr(poke, ';');
+        static std::string rest;
+        rest = semi ? (poke_ms ? "ms:" : "") + std::string(semi + 1) : std::string();
+        poke = semi ? rest.c_str() : nullptr;
     }
 }
 
@@ -1076,6 +1084,7 @@ void long_frames(Device& d, std::chrono::steady_clock::time_point present_from, 
 // 21:9 screen). So the frames an overlay update shows are shown at 4:3, with
 // bars at the sides, and the game's next Swap (or EnableOverlay taking the
 // overlay off) goes back to the game's shape. Stretch scaling still stretches.
+// A loading page is one picture with its words on it, and is shown the same way (swap).
 // show_picture: the settings' picture to the renderer, at the movie's shape
 // while one is showing (settings changed in the menu over a paused movie).
 void show_picture(Device& d) {
@@ -1962,7 +1971,7 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
 // the menu's Quit, stops the runtime.
 // Joins the last frame's flat draws that touch or overlap (within a pixel)
 // into panels, kept where there are several pieces (see the HUD placement).
-void join_flat_panels(Device& d, float width) {
+void join_flat_panels(Device& d) {
     const auto& f = d.flat_before;
     d.flat_panels.clear();
     if (f.size() < 2 || f.size() > 4096) return;
@@ -1974,7 +1983,7 @@ void join_flat_panels(Device& d, float width) {
     };
     for (uint32_t i = 0; i < f.size(); ++i)
         for (uint32_t j = i + 1; j < f.size(); ++j)
-            if (hud::one_panel(f[i], f[j], width))
+            if (hud::one_panel(f[i], f[j]))
                 up[root(i)] = root(j);
     std::vector<std::array<float, 4>> box(f.size(), {INFINITY, -INFINITY, INFINITY, -INFINITY});
     std::vector<uint32_t> count(f.size());
@@ -2283,14 +2292,18 @@ void swap(rt::Context& c) {
     if (d.menu) d.menu->tick();  // what's drawn over this frame (the hint, the frame rate counter)
     const auto present_from = std::chrono::steady_clock::now();
     next_fsr3_frame(d);
-    show_movie_shape(d, false);  // the game's own frame again: its shape
+    // The game's own frame again: its shape. A loading page keeps the one it was painted for, as a movie does:
+    // across a 21:9 picture its people were 1.75 times too wide. (Not with the HUD "as the game draws it".)
+    const bool page = loading_page(d);
+    show_movie_shape(d, page && (!d.config.settings || d.config.settings->hud != platform::Settings::Hud::Stretched));
     // A loading page's steps come faster than a display shows them: the
     // picture is shown sixty times a second at most, never waited for.
-    d.riding = take_game_riding();
-    if (d.config.input) d.config.input->steering_wanted(d.riding);
+    const bool riding = take_game_riding();
+    d.no_hud = d.riding_hud(std::chrono::duration<double>(host::clock::now().time_since_epoch()).count(), page, riding);
+    if (d.config.input) d.config.input->steering_wanted(riding);
     // (QILIN_LOADING_PACED=0: pages kept to the frame rate, to compare.)
     static const bool paced = [] { const char* v = std::getenv("QILIN_LOADING_PACED"); return !v || *v != '0'; }();
-    d.loading = loading_page(d) && paced && d.frame_rate != platform::Settings::FrameRate::Original && !host::clock::is_virtual();
+    d.loading = page && paced && d.frame_rate != platform::Settings::FrameRate::Original && !host::clock::is_virtual();
     loading_fast(d.loading);
     const bool shown = !d.loading || present_from - d.loading_shown >= std::chrono::milliseconds(17);
     if (shown) d.loading_shown = present_from;
@@ -2399,7 +2412,9 @@ void swap(rt::Context& c) {
     update_aspect(c, d, std::exchange(d.settings_changed, false));
     d.flat_before.swap(d.flat_now);
     d.flat_now.clear();
-    join_flat_panels(d, 640);
+    d.portraits_before.swap(d.portraits_now);
+    d.portraits_now.clear();
+    join_flat_panels(d);
     if (d.swaps % 64 == 0) sweep_vertex_runs(d, 120);  // runs not drawn for 4 seconds leave the vertex arena
     if (d.swaps % 128 == 0) sweep_textures(d);
     if (d.swaps % 16 == 0)  // a run not drawn again within 16 frames starts over as new
@@ -5342,15 +5357,34 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // pieces together, to the insets asked for from the screen's edges,
     // squeezed about their own side (hud::corner_placement), at any HUD
     // setting but "stretched", which only moves them.
-    const bool squeeze_hud = hs && hs->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f;
-    const bool custom_hud = hs && hs->hud_placement == platform::Settings::HudPlacement::Custom;
+    // (A loading page has its shape whole: swap.)
+    const bool page_drawn = game_loading_drawn();
+    const bool squeeze_hud = hs && !page_drawn && hs->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f;
+    const bool custom_hud = hs && !page_drawn && hs->hud_placement == platform::Settings::HudPlacement::Custom;
     // Riding without the HUD (Settings::hide_hud): its flat pieces, not a
     // fade across the picture. The pause and every other page have theirs.
-    if (flat && hs && hs->hide_hud && d.riding && hud::riding_piece(flat_x0, flat_x1, flat_y0, flat_y1, float(target_w), float(target_h)) &&
+    if (flat && hs && hs->hide_hud && d.no_hud && !lens_flares_drawn() && hud::riding_piece(flat_x0, flat_x1, flat_y0, flat_y1, float(target_w), float(target_h)) &&
         std::ranges::find(d.frame_buffers, ld(c, dev + kDevRenderTarget)) != d.frame_buffers.end())
         return;
     hud::Offset hud_offset;
-    if (flat && (squeeze_hud || custom_hud)) {
+    if (!flat && squeeze_hud) {  // the girl to choose, beside her name
+        const float x = float(ld(c, dev + kDevViewport)), y = float(ld(c, dev + kDevViewport + 4));
+        const hud::Rect view{x, x + float(ld(c, dev + kDevViewport + 8)), y, y + float(ld(c, dev + kDevViewport + 12))};
+        if (const int side = hud::portrait_side(view, float(target_w), float(target_h));
+            side && std::ranges::find(d.frame_buffers, ld(c, dev + kDevRenderTarget)) != d.frame_buffers.end()) {
+            if (std::ranges::find(d.portraits_now, view) == d.portraits_now.end()) d.portraits_now.push_back(view);
+            hud_offset.x = hud::portrait_shift(view, (4.0f / 3.0f) / d.aspect, hs->hud == platform::Settings::Hud::Middle ? float(target_w) * 0.5f : side < 0 ? 0.0f : float(target_w));
+        }
+    }
+    if (flat && lens_flares_drawn()) {
+        // A lens flare's rings lie on the line from the sun through the picture's middle, as the 3D camera sees it: they
+        // stay there, each in its own shape. (Taken for the HUD's, each went towards the edge or the middle it was
+        // nearest to, away from the sun.)
+        if (d.aspect > 4.0f / 3.0f + 1e-3f) {
+            vsu[gfx::nv2a::kVsPixels * 4 + 1] = (4.0f / 3.0f) / d.aspect;
+            vsu[gfx::nv2a::kVsPixels * 4 + 2] = (flat_x0 + flat_x1) * 0.5f;
+        }
+    } else if (flat && (squeeze_hud || custom_hud)) {
         const uint32_t target = ld(c, dev + kDevRenderTarget);
         const bool frame_buffer = std::find(d.frame_buffers.begin(), d.frame_buffers.end(), target) != d.frame_buffers.end();
         const float w = float(target_w);
@@ -5397,6 +5431,10 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                 const float k = squeeze_hud ? (4.0f / 3.0f) / d.aspect : 1.0f;
                 float about = hs->hud == platform::Settings::Hud::Middle ? w * 0.5f : centre < w / 3 ? 0.0f : centre > w * 2 / 3 ? w : w * 0.5f;
                 if (hangs) about = hangs < 0 ? 0.0f : w;
+                if (hs->hud != platform::Settings::Hud::Middle)
+                    for (const auto& b : d.portraits_before)
+                        if (lo >= b[0] - 1 && hi <= b[1] + 1 && flat_y0 >= b[2] - 1 && flat_y1 <= b[3] + 1)
+                            about = hud::portrait_side(b, w, float(target_h)) < 0 ? 0.0f : w;
                 hud::Placement p;
                 if (custom_hud && !hangs && hud::corner_placement({lo, hi, flat_y0, flat_y1}, d.flat_before, w, float(target_h), k, hs->hud_inset_x,
                                                         hs->hud_inset_y, &p))
@@ -6719,6 +6757,10 @@ float game_frame_limit() { return g_loading_fast.load(std::memory_order_relaxed)
 void game_loading() { g_loading_drawn.store(true, std::memory_order_relaxed); }
 void game_riding() { g_riding_seen.store(true, std::memory_order_relaxed); }
 bool opening_films_wanted() { return !config_storage().settings || config_storage().settings->opening_films; }
+bool g_flares = false;  // (the guest's one processor)
+void lens_flares(bool drawn) { g_flares = drawn; }
+bool lens_flares_drawn() { return g_flares; }
+bool game_loading_drawn() { return g_loading_drawn.load(std::memory_order_relaxed); }
 bool take_game_loading() { return g_loading_drawn.exchange(false, std::memory_order_relaxed); }
 bool take_game_riding() { return g_riding_seen.exchange(false, std::memory_order_relaxed); }
 void loading_fast(bool on) { g_loading_fast.store(on, std::memory_order_relaxed); }

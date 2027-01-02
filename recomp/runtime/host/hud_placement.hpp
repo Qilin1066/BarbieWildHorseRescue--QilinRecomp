@@ -141,16 +141,16 @@ inline bool corner_placement(Rect group, std::span<const Rect> layout, float wid
 // Whether two flat pieces that touch belong to one panel. Tiles of a frame share an edge's whole length, and what lies
 // in a box overlaps it; two boxes that only brush against each other are two parts of the HUD (the hearts' counter and
 // the stamina bar beside it): joined, both went to the middle of a wide picture, out of line with the counters below.
-// (Not mended by this: the presents' counter while a question's box brushes against it; the box's corner is a small
-// piece of its own, and small pieces always join.)
-inline bool one_panel(const Rect& a, const Rect& b, float width) {
+// Half of the smaller one, as a picture's edge is often empty: the corner of a question's frame (177-209, 252-268) lies
+// with a third of it in the empty foot of the presents' counter (37-229, 194-258), which jumped to the middle with the
+// question while it was up.
+inline bool one_panel(const Rect& a, const Rect& b) {
     if (!(a[0] <= b[1] + 1 && b[0] <= a[1] + 1 && a[2] <= b[3] + 1 && b[2] <= a[3] + 1)) return false;
     const float wa = a[1] - a[0], wb = b[1] - b[0], ha = a[3] - a[2], hb = b[3] - b[2];
-    if (wa <= 0.1f * width || wb <= 0.1f * width) return true;
     const auto same = [](float x0, float x1, float y0, float y1) { return std::fabs(x0 - y0) <= 2 && std::fabs(x1 - y1) <= 2; };
     if (same(a[0], a[1], b[0], b[1]) || same(a[2], a[3], b[2], b[3])) return true;
     const float over = std::max(0.0f, std::min(a[1], b[1]) - std::max(a[0], b[0])) * std::max(0.0f, std::min(a[3], b[3]) - std::max(a[2], b[2]));
-    return over >= 0.15f * std::min(wa * ha, wb * hb);
+    return over >= 0.5f * std::min(wa * ha, wb * hb);
 }
 
 // A row of pieces nearly as wide as the frame that hangs from one side of it and ends before the other: the title's
@@ -160,6 +160,33 @@ inline int hangs_from(float x0, float x1, float width) {
     const bool left = x0 <= 0.01f * width, right = x1 >= 0.99f * width;
     return left && x1 < 0.95f * width ? -1 : right && x0 > 0.05f * width ? 1 : 0;
 }
+
+// A view of its own at one side of a page, not a player's half of the game: the girl whose turn it is to be chosen in the
+// mini games, standing between two arrows under her name (0-360 across, 189-480 down). -1: at the left, 1: at the right,
+// 0: another view. What is drawn there goes to the page's edge with the name, as a piece of it; the arrows too.
+inline int portrait_side(const Rect& view, float width, float height) {
+    if (!(view[1] > view[0] && view[3] > view[2]) || view[3] - view[2] >= 0.9f * height || view[1] - view[0] >= 0.75f * width) return 0;
+    const bool left = view[0] <= 0.02f * width, right = view[1] >= 0.98f * width;
+    return left == right ? 0 : left ? -1 : 1;
+}
+
+// How far such a view moves as the flat pieces beside it are squeezed by `squeeze` about `about`.
+inline float portrait_shift(const Rect& view, float squeeze, float about) {
+    const float centre = (view[0] + view[1]) * 0.5f;
+    return about + (centre - about) * squeeze - centre;
+}
+
+// Whether the picture is one without its HUD, asked once a frame: the player rides, or a loading page has just ended and
+// the horse isn't under way yet (the game holds the rider still for a moment, and the counters showed until then). Two
+// seconds of that at most: who arrives on foot has the HUD.
+struct RidingHud {
+    double until = 0;  // seconds of the run's clock
+    bool operator()(double now, bool loading, bool riding) {
+        if (loading) until = now + 2;
+        else if (riding) until = 0;
+        return riding || (!loading && now < until);
+    }
+};
 
 // A piece of the HUD as the player rides, not a colour or a picture across the frame (or across a player's half of it).
 inline bool riding_piece(float x0, float x1, float y0, float y1, float width, float height) {

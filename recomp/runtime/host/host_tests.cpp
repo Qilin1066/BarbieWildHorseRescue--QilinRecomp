@@ -151,13 +151,32 @@ int main(int argc, char** argv) {
     {
         using qilin::host::hud::one_panel;
         const qilin::host::hud::Rect hearts{44, 226, 50, 102}, bar{225, 417, 50, 86}, number{100, 120, 60, 80}, gift{44, 226, 198, 250}, question{187, 453, 249, 440};
-        CHECK(!one_panel(hearts, bar, 640) && !one_panel(gift, question, 640) && one_panel(hearts, number, 640));
-        CHECK(one_panel({100, 300, 50, 60}, {100, 300, 60, 200}, 640) && one_panel({100, 200, 50, 60}, {200, 300, 50, 60}, 640) && one_panel({100, 300, 50, 200}, {120, 280, 60, 190}, 640));
-        CHECK(!one_panel(hearts, {300, 400, 300, 320}, 640));
+        CHECK(!one_panel(hearts, bar) && !one_panel(gift, question) && one_panel(hearts, number));
+        CHECK(one_panel({100, 300, 50, 60}, {100, 300, 60, 200}) && one_panel({100, 200, 50, 60}, {200, 300, 50, 60}) && one_panel({100, 300, 50, 200}, {120, 280, 60, 190}));
+        CHECK(!one_panel(hearts, {300, 400, 300, 320}));
+        // The gifts' counter and the question beside it as the game draws them (21:9, the stables' gate): the frame's corner
+        // lies in the counter's empty foot and is no part of it; frame, box and letters are one panel, counter, icon and number another.
+        const qilin::host::hud::Rect counter{37, 229, 194, 258}, icon{51, 115, 194, 258}, zero{149, 160, 213, 238}, box{189, 453, 261, 451},
+            corner{177, 209, 252, 268}, top{209, 241, 252, 268}, side{177, 209, 268, 284}, letter{212, 226, 309, 337};
+        CHECK(!one_panel(counter, corner) && !one_panel(corner, counter) && !one_panel(counter, top) && !one_panel(counter, box));
+        CHECK(one_panel(counter, icon) && one_panel(zero, counter) && one_panel(corner, top) && one_panel(corner, side) && one_panel(side, box) && one_panel(letter, box));
+    }
+    // The girl to choose in the mini games goes with her name; a player's half of the picture, or the whole of it, stays.
+    {
+        using qilin::host::hud::portrait_side, qilin::host::hud::portrait_shift;
+        CHECK(portrait_side({0, 360, 189, 480}, 640, 480) == -1 && portrait_side({280, 640, 189, 480}, 640, 480) == 1);
+        CHECK(!portrait_side({0, 640, 0, 480}, 640, 480) && !portrait_side({0, 320, 0, 480}, 640, 480) && !portrait_side({0, 640, 0, 240}, 640, 480) && !portrait_side({100, 300, 100, 300}, 640, 480));
+        CHECK(portrait_shift({0, 360, 189, 480}, 0.5f, 0) == -90 && portrait_shift({280, 640, 189, 480}, 0.5f, 640) == 90 && portrait_shift({0, 360, 189, 480}, 1, 0) == 0);
     }
     // The title's name hangs from the left; the land behind it goes past both sides, the page's foot across.
     CHECK(qilin::host::hud::hangs_from(-34, 542, 640) == -1 && qilin::host::hud::hangs_from(98, 674, 640) == 1);
     CHECK(qilin::host::hud::hangs_from(-162, 734, 640) == 0 && qilin::host::hud::hangs_from(1, 641, 640) == 0);
+    // And from the loading page on, until the horse goes: two seconds of it at most, as who arrives on foot has the HUD.
+    {
+        qilin::host::hud::RidingHud none;
+        CHECK(!none(0.0, false, false) && !none(1.0, true, false) && none(1.1, false, false) && none(1.5, false, true) && !none(1.6, false, false));
+        CHECK(!none(9.0, true, false) && none(9.5, false, false) && !none(11.1, false, false));
+    }
     // Riding without the HUD: its pieces go, a fade over the picture (or a player's half) stays.
     CHECK(qilin::host::hud::riding_piece(520, 630, 80, 100, 640, 480));
     CHECK(qilin::host::hud::riding_piece(0, 640, 400, 430, 640, 480));
